@@ -1,6 +1,8 @@
 # Typewriter patches on wasmCloud 2.14.0
 
 Base: upstream `v2.14.0`, commit `d1ffd08c4`.
+
+One version change on top: Wasmtime 48.0.12 instead of 48.0.11, for RUSTSEC-2026-0691, 0692 and 0693. Drop it once upstream has it.
 Previous published fork: tag `typewriter-v2.12.2-1` (base `v2.12.2`, commit `a8da8ac34`).
 
 The fork provides native `wasmcloud:nats@0.1.4`, upstream's interface without additions, and accepts compatible `0.1.0` imports through upstream interface matching. Typewriter components import Core NATS and JetStream and export `core-handler`.
