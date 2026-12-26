@@ -129,7 +129,37 @@ fn should_link_component_import(
     import_name: &str,
     plugin_bound_instances: &HashSet<String>,
 ) -> bool {
+    // Binding records the names an item actually imports (see
+    // `WorkloadMetadata::plugin_bound_import_names`), so an exact match is
+    // the whole question.
     !plugin_bound_instances.contains(import_name)
+}
+
+/// How many components other than `item_id` export every interface of
+/// `imported` at exactly its version: the exporters the link step's export
+/// map (see [`build_export_map`]) would find for the import's name.
+fn sibling_exporters(
+    imported: &WitInterface,
+    item_id: &str,
+    component_worlds: &[(Arc<str>, Arc<str>, WitWorld)],
+) -> usize {
+    component_worlds
+        .iter()
+        .filter(|(id, _, world)| id.as_ref() != item_id && exports_exactly(world, imported))
+        .count()
+}
+
+/// Whether `world` exports every interface of `imported` at exactly its
+/// version.
+fn exports_exactly(world: &WitWorld, imported: &WitInterface) -> bool {
+    imported.interfaces.iter().all(|interface| {
+        world.exports.iter().any(|ex| {
+            ex.namespace == imported.namespace
+                && ex.package == imported.package
+                && ex.version == imported.version
+                && ex.interfaces.contains(interface)
+        })
+    })
 }
 
 /// Metadata associated with components and services within a workload.
@@ -182,10 +212,16 @@ pub struct WorkloadMetadata {
     /// The remediation hints this workload deploy has already logged. One set
     /// is shared by every component of a deploy, so a redeploy starts fresh.
     pub(crate) trap_hints: Arc<crate::engine::trap_remediation::TrapHints>,
+    /// The teardown flag of the run this component belongs to (see
+    /// [`ResolvedWorkload::begin_teardown`]). Stores built for the run refuse
+    /// egress once it is set.
+    pub(crate) run_released: Arc<std::sync::atomic::AtomicBool>,
     /// Linked component ids
     linked_components: HashSet<Arc<str>>,
     /// Workload annotations
     pub(crate) annotations: Arc<HashMap<String, String>>,
+    /// The controller the workload belongs to, which grants name it by.
+    pub(crate) owner: Option<crate::types::WorkloadOwner>,
     /// Top-level imports already supplied by host plugins.
     plugin_bound_instances: HashSet<String>,
     /// Keeps the engine reusing this compile for any workload that loads the
@@ -284,8 +320,18 @@ impl WorkloadMetadata {
     /// Returns the stable workload name across replicas, if a deployment,
     /// daemonset or replicaset annotation was supplied by the orchestrator.
     /// Falls back to `workload_name`.
+    ///
+    /// It groups replicas, as into a queue group, and is no authority: any
+    /// workload can carry the annotations it reads. Match grants on
+    /// [`Self::workload_owner`].
     pub fn stable_workload_name(&self) -> &str {
         stable_name(&self.annotations, &self.workload_name)
+    }
+
+    /// The controller the workload belongs to, as its control plane verified
+    /// it, or `None` when it was not told one.
+    pub fn workload_owner(&self) -> Option<&crate::types::WorkloadOwner> {
+        self.owner.as_ref()
     }
 
     /// Returns the workload's annotations.
@@ -506,6 +552,83 @@ impl WorkloadMetadata {
         crate::engine::targets_wasip3(&self.component)
     }
 
+    /// The import names a plugin holds once it binds `entry` here.
+    ///
+    /// A labelled entry is held by its label alone, whatever it names. An
+    /// unlabelled entry naming interfaces is held by its own names. Beyond
+    /// those, an unlabelled entry is held by the names this item actually
+    /// imports it under, matched the way binding matched them (same package
+    /// at a compatible version), because the entry's name carries the entry's
+    /// version (or none) while the import carries the component's own.
+    ///
+    /// An import is held under its own name only if `plugin_world` provides
+    /// it at that version, and not if exactly one sibling exports it and this
+    /// item does not: the link step resolves that import to the sibling, as
+    /// it does on its own. An entry naming a package and no interface binds
+    /// the whole package (see [`WitWorld::uses`]), whatever part of it the
+    /// plugin serves, so it is held by these import names only.
+    fn plugin_bound_import_names(
+        &self,
+        entry: &WitInterface,
+        plugin_world: &WitWorld,
+        component_worlds: &[(Arc<str>, Arc<str>, WitWorld)],
+    ) -> Vec<String> {
+        let package_wide = entry.interfaces.is_empty();
+        let mut names = if package_wide && entry.name.is_none() {
+            Vec::new()
+        } else {
+            plugin_bound_instance_names(entry)
+        };
+        if entry.name.is_some() {
+            return names;
+        }
+
+        let own_world = self.world();
+        let imports = self
+            .component
+            .component_type()
+            .imports(self.component.engine())
+            .filter(|(name, item)| {
+                item.implements.is_none()
+                    && matches!(item.ty, ComponentItem::ComponentInstance(_))
+                    && name.contains(':')
+                    && name.contains('/')
+            })
+            .map(|(name, _)| name.to_string())
+            .collect::<Vec<_>>();
+        for name in imports {
+            let imported = WitInterface::from(name.as_str());
+            if !entry.same_package(&imported) {
+                continue;
+            }
+            // The plugin's world states what it serves in `imports` (see
+            // [`WitWorld::provides`]); an interface it only calls on a
+            // workload, or a version it does not serve, is not its to hold.
+            // This relies on a plugin's `on_workload_item_bind` linking what
+            // its world provides: a held import is skipped by both the
+            // ambiguity check and the link step, so one the plugin does not
+            // define is left to fail at instantiation.
+            if !plugin_world.provides(&imported) {
+                continue;
+            }
+            // The export map the link step resolves from counts every
+            // component, this one included, so a lone sibling exporter is
+            // only unambiguous while this item does not export it too.
+            let sibling_serves = sibling_exporters(&imported, &self.id, component_worlds) == 1
+                && !exports_exactly(&own_world, &imported);
+            let held = !sibling_serves
+                && (package_wide
+                    || imported
+                        .interfaces
+                        .iter()
+                        .all(|interface| entry.interfaces.contains(interface)));
+            if held && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
     /// Computes and returns the [`WitWorld`] of this component.
     pub fn world(&self) -> WitWorld {
         let mut imports = HashMap::new();
@@ -630,8 +753,10 @@ impl WorkloadService {
                 guest_memory: Arc::default(),
                 store_settings: Default::default(),
                 trap_hints: Arc::default(),
+                run_released: Arc::default(),
                 linked_components: Default::default(),
                 annotations: Arc::default(),
+                owner: None,
                 plugin_bound_instances: Default::default(),
                 compiled: None,
             },
@@ -646,6 +771,12 @@ impl WorkloadService {
         annotations: impl Into<Arc<HashMap<String, String>>>,
     ) -> Self {
         self.metadata.annotations = annotations.into();
+        self
+    }
+
+    /// Attach the controller the workload belongs to.
+    pub fn with_owner(mut self, owner: Option<crate::types::WorkloadOwner>) -> Self {
+        self.metadata.owner = owner;
         self
     }
 
@@ -758,8 +889,10 @@ impl WorkloadComponent {
                 guest_memory: Arc::default(),
                 store_settings: Default::default(),
                 trap_hints: Arc::default(),
+                run_released: Arc::default(),
                 linked_components: Default::default(),
                 annotations: Arc::default(),
+                owner: None,
                 plugin_bound_instances: Default::default(),
                 compiled: None,
             },
@@ -774,6 +907,12 @@ impl WorkloadComponent {
         annotations: impl Into<Arc<HashMap<String, String>>>,
     ) -> Self {
         self.metadata.annotations = annotations.into();
+        self
+    }
+
+    /// Attach the controller the workload belongs to.
+    pub fn with_owner(mut self, owner: Option<crate::types::WorkloadOwner>) -> Self {
+        self.metadata.owner = owner;
         self
     }
 
@@ -911,6 +1050,20 @@ impl DerefMut for WorkloadService {
     }
 }
 
+/// Closes a workload's published ports when dropped. Moved into the task that
+/// runs the service, so the ports close once the service has exited for good,
+/// whether it finished, ran out of restarts, or was aborted by teardown.
+struct ClosePublishedPortsOnExit(Arc<std::sync::Mutex<Vec<crate::host::ports::PublishedPort>>>);
+
+impl Drop for ClosePublishedPortsOnExit {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
 /// A fully resolved workload ready for execution.
 ///
 /// A `ResolvedWorkload` contains all components that have been validated,
@@ -962,11 +1115,20 @@ pub struct ResolvedWorkload {
     /// Native bindings retained after a successful start so a cancelled stop
     /// can resume the same per-plugin teardown journal.
     teardown_bindings: Arc<[PendingBinding]>,
+    /// Every plugin bound to this workload, in bind order, with exactly the
+    /// interfaces its `on_workload_bind` received. [`Self::unbind_all_plugins`]
+    /// hands each the same set back, once per workload.
+    plugin_bindings: Arc<[PendingBinding]>,
     /// TLS provider override for `wasi:tls` client connections in this workload.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
     /// Where this workload's `emptyDir` volumes live; removed on release.
     scratch: Option<Arc<crate::engine::scratch::ScratchDir>>,
+    /// Real ports the host published for this workload's service. Shared by
+    /// every clone and emptied by [`Self::begin_teardown`], so stopping the
+    /// workload closes the listeners and releases their reservations even
+    /// while a plugin still holds a clone.
+    published_ports: Arc<std::sync::Mutex<Vec<crate::host::ports::PublishedPort>>>,
 }
 
 impl std::fmt::Debug for ResolvedWorkload {
@@ -1072,6 +1234,22 @@ fn build_trigger_ingresses(
     (ingresses, http_tx, messaging_tx)
 }
 
+/// Pause before the first retry of a restarted trigger service whose ingresses
+/// could not be re-registered. Each consecutive refusal waits one step longer,
+/// up to [`REREGISTRATION_BACKOFF_MAX`], so a host that refuses for a moment
+/// gets that moment instead of the budget being spent in a tight loop.
+const REREGISTRATION_BACKOFF_STEP: std::time::Duration = std::time::Duration::from_millis(200);
+/// Upper bound on the pause between re-registration attempts.
+const REREGISTRATION_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long to wait after the `refusals`-th consecutive refused
+/// re-registration before trying again.
+fn reregistration_backoff(refusals: u32) -> std::time::Duration {
+    REREGISTRATION_BACKOFF_STEP
+        .saturating_mul(refusals)
+        .min(REREGISTRATION_BACKOFF_MAX)
+}
+
 /// What a restart needs to register its service's ingresses again.
 struct ServiceIngressRegistration {
     http_handler: Arc<dyn crate::host::http::HostHandler>,
@@ -1083,9 +1261,27 @@ struct ServiceIngressRegistration {
     released: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// How registering a restarted service's ingresses ended.
+enum Reregistration {
+    /// Every ingress is registered: the service may run again.
+    Registered,
+    /// The host refused an ingress, so this restart cannot serve what the
+    /// service was started with. The attempt counts against the restart
+    /// budget, as a fault would.
+    Refused(anyhow::Error),
+    /// The workload began teardown meanwhile: the service must not run again.
+    Released,
+}
+
 impl ServiceIngressRegistration {
     /// Register a restarted service's ingresses, then undo that if the workload
-    /// began teardown meanwhile. Returns whether the service may run again.
+    /// began teardown meanwhile.
+    ///
+    /// Ingresses register in the order the first start registers them, and the
+    /// first one refused ends the attempt, as it ends the first start. Any that
+    /// registered before it are not unbound: their receivers are dropped with
+    /// the attempt, which closes them, and the next attempt replaces them with
+    /// fresh channels.
     ///
     /// Teardown sets `released` before it unbinds the workload. So if this reads
     /// it unset after registering, teardown's unbind comes later and removes this
@@ -1100,7 +1296,7 @@ impl ServiceIngressRegistration {
         self,
         http_tx: Option<tokio::sync::mpsc::Sender<crate::host::http::ServiceHttpJob>>,
         messaging_tx: Option<tokio::sync::mpsc::Sender<crate::host::trigger_service::MessagingJob>>,
-    ) -> bool {
+    ) -> Reregistration {
         let Self {
             http_handler,
             workload_id,
@@ -1109,34 +1305,33 @@ impl ServiceIngressRegistration {
             ingress_routes,
             released,
         } = self;
-        if let Some(http_tx) = http_tx
-            && let Err(e) = http_handler
-                .on_service_http_resolved(&workload_id, &ingress_routes, http_tx)
-                .await
-        {
-            error!(
-                workload.id = %workload_id,
-                workload.namespace = %workload_namespace,
-                workload.name = %workload_name,
-                err = %e,
-                "failed to re-register service HTTP handler on restart"
-            );
+        let registered = async {
+            if let Some(http_tx) = http_tx {
+                http_handler
+                    .on_service_http_resolved(&workload_id, &ingress_routes, http_tx)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("failed to re-register service HTTP handler: {e:#}")
+                    })?;
+            }
+            if let Some(messaging_tx) = messaging_tx {
+                http_handler
+                    .on_trigger_service_messaging_resolved(&workload_id, messaging_tx)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "failed to re-register trigger service messaging handler: {e:#}"
+                        )
+                    })?;
+            }
+            anyhow::Ok(())
         }
-        if let Some(messaging_tx) = messaging_tx
-            && let Err(e) = http_handler
-                .on_trigger_service_messaging_resolved(&workload_id, messaging_tx)
-                .await
-        {
-            error!(
-                workload.id = %workload_id,
-                workload.namespace = %workload_namespace,
-                workload.name = %workload_name,
-                err = %e,
-                "failed to re-register trigger service messaging handler on restart"
-            );
-        }
+        .await;
         if !released.load(std::sync::atomic::Ordering::SeqCst) {
-            return true;
+            return match registered {
+                Ok(()) => Reregistration::Registered,
+                Err(e) => Reregistration::Refused(e),
+            };
         }
         debug!(
             workload.id = %workload_id,
@@ -1151,7 +1346,7 @@ impl ServiceIngressRegistration {
                 "failed to unbind a service re-registered during teardown"
             );
         }
-        false
+        Reregistration::Released
     }
 }
 
@@ -1199,7 +1394,11 @@ impl ResolvedWorkload {
             .instantiate_async(&mut store)
             .await
             .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))?;
+        // Closes the published ports when the service is done for good,
+        // so a client is refused rather than accepted and then reset.
+        let close_ports = ClosePublishedPortsOnExit(Arc::clone(&self.published_ports));
         let handle = tokio::spawn(async move {
+            let _close_ports = close_ports;
             loop {
                 match instance.wasi_cli_run().call_run(&mut store).await {
                     Ok(Ok(())) => {
@@ -1280,7 +1479,11 @@ impl ResolvedWorkload {
                     crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
                 })
                 .context("failed to instantiate P3 service")?;
+            // Closes the published ports when the service is done for good,
+            // so a client is refused rather than accepted and then reset.
+            let close_ports = ClosePublishedPortsOnExit(Arc::clone(&self.published_ports));
             let handle = tokio::spawn(async move {
+                let _close_ports = close_ports;
                 loop {
                     let result = store
                         .run_concurrent(async move |accessor| {
@@ -1424,9 +1627,16 @@ impl ResolvedWorkload {
 
         // Each restart gets a fresh store and replaces the ingress senders.
         let needs_handler = serves_http || serves_messaging;
+        // Closes the published ports when the service is done for good,
+        // so a client is refused rather than accepted and then reset.
+        let close_ports = ClosePublishedPortsOnExit(Arc::clone(&self.published_ports));
         let handle = tokio::spawn(async move {
+            let _close_ports = close_ports;
             let mut first = Some(first);
             let mut restarts = max_restarts;
+            // Consecutive restarts the host refused to re-register, which
+            // paces the next attempt.
+            let mut refusals = 0u32;
             loop {
                 let result = match first.take() {
                     Some(first) => first.run(&mut store, cli_run_error).await,
@@ -1463,8 +1673,52 @@ impl ResolvedWorkload {
                                 .reregister(http_tx, messaging_tx),
                             )
                             .await;
-                            if !matches!(reregistered, Ok(true)) {
-                                break;
+                            match reregistered {
+                                Ok(Reregistration::Registered) => refusals = 0,
+                                // A refused ingress would leave the service
+                                // running without it, or, when it was the
+                                // only one, end the service as if it had
+                                // exited. Neither is what the restart was
+                                // for, so the attempt is spent as a failed
+                                // restart and retried while budget remains.
+                                Ok(Reregistration::Refused(e)) => {
+                                    // Dropping this attempt's receivers closes
+                                    // any ingress it did register; the next
+                                    // attempt registers fresh channels. Its
+                                    // store was never instantiated, so the
+                                    // next attempt can still use it.
+                                    drop(ingresses);
+                                    if restarts == 0 {
+                                        error!(
+                                            workload.id = %workload_id,
+                                            workload.namespace = %workload_namespace,
+                                            workload.name = %workload_name,
+                                            err = %e,
+                                            "trigger service could not re-register its \
+                                             ingresses; max restarts reached"
+                                        );
+                                        break;
+                                    }
+                                    refusals = refusals.saturating_add(1);
+                                    let backoff = reregistration_backoff(refusals);
+                                    warn!(
+                                        workload.id = %workload_id,
+                                        workload.namespace = %workload_namespace,
+                                        workload.name = %workload_name,
+                                        err = %e,
+                                        retries = restarts,
+                                        backoff_ms = backoff.as_millis() as u64,
+                                        "trigger service could not re-register its \
+                                         ingresses; retrying after backoff"
+                                    );
+                                    restarts = restarts.saturating_sub(1);
+                                    tokio::time::sleep(backoff).await;
+                                    continue;
+                                }
+                                // Teardown began, or the registration task
+                                // did not finish: there is nothing to restart
+                                // into.
+                                Ok(Reregistration::Released) | Err(_) => break,
                             }
                         }
                         crate::host::trigger_service::run_trigger_driver(
@@ -1482,18 +1736,28 @@ impl ResolvedWorkload {
                         break;
                     }
                     Err(e) if restarts == 0 => {
-                        error!(err = %e, "trigger service faulted; max restarts reached");
+                        error!(
+                            err = %format_args!("{e:#}"),
+                            "trigger service faulted; max restarts reached"
+                        );
                         break;
                     }
                     Err(e) => {
-                        warn!(err = %e, retries = restarts, "trigger service faulted; restarting");
+                        warn!(
+                            err = %format_args!("{e:#}"),
+                            retries = restarts,
+                            "trigger service faulted; restarting"
+                        );
                         restarts = restarts.saturating_sub(1);
                         // The faulted store cannot re-enter any component
                         // instance; the next incarnation needs a fresh one.
                         match recipe.build().await {
                             Ok(fresh) => store = fresh,
                             Err(e) => {
-                                error!(err = %e, "failed to rebuild trigger service store; giving up");
+                                error!(
+                                    err = %format_args!("{e:#}"),
+                                    "failed to rebuild trigger service store; giving up"
+                                );
                                 break;
                             }
                         }
@@ -1509,17 +1773,57 @@ impl ResolvedWorkload {
         Ok(Some(handle))
     }
 
+    /// The workload's virtual network, if it has a service to own one.
+    ///
+    /// Shared by the service and every component, which is what lets a
+    /// component dial its service on `127.0.0.1`.
+    pub(crate) fn service_loopback(&self) -> Option<Arc<std::sync::Mutex<loopback::Network>>> {
+        self.service
+            .as_ref()
+            .map(|svc| Arc::clone(&svc.metadata.loopback))
+    }
+
+    /// Hand the workload the real listeners the host published for it, so they
+    /// close when it is torn down.
+    pub(crate) fn set_published_ports(&self, ports: Vec<crate::host::ports::PublishedPort>) {
+        *self
+            .published_ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ports;
+    }
+
+    /// Close the real listeners published for this workload without waiting
+    /// for their sockets to close. Idempotent.
+    pub(crate) fn close_published_ports(&self) {
+        self.published_ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Close the real listeners published for this workload, returning once
+    /// their sockets are closed so a replacement can bind the same ports.
+    pub(crate) async fn close_published_ports_and_wait(&self) {
+        let ports = std::mem::take(
+            &mut *self
+                .published_ports
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        crate::host::ports::close_all(ports).await;
+    }
+
     /// Remove this workload's `emptyDir` volumes. Called on release, not left
     /// to whichever clone of this workload happens to drop last.
-    pub(crate) fn remove_scratch(&self) {
+    pub(crate) async fn remove_scratch(&self) {
         if let Some(scratch) = &self.scratch {
-            scratch.remove();
+            scratch.remove_on_blocking_pool().await;
         }
     }
 
     /// Let go of everything this workload is running, as the first step of
-    /// tearing it down (see `crate::host::release`, the one funnel every
-    /// teardown path goes through).
+    /// tearing it down (see [`WorkloadResources::release`] and
+    /// [`Self::release_unjournaled`], the two teardown paths).
     ///
     /// Dispatch stops here rather than when the plugins are unbound: a plugin
     /// still holding a [`DispatchTarget`] must not build — or park — an
@@ -1527,11 +1831,38 @@ impl ResolvedWorkload {
     pub(crate) fn begin_teardown(&self) {
         self.released
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Stop the published listeners accepting before the service stops, so
+        // a client is refused instead of waiting out a readiness window the
+        // stopping service can never meet. The async teardown paths then wait
+        // for the sockets to close.
+        for port in self
+            .published_ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            port.abort();
+        }
         // Close the dispatch ingress too, so a plugin mid-delivery to the
         // service is told now rather than waiting on a reply from a driver that
         // is about to be aborted.
         self.service_calls.shutdown();
         self.stop_service();
+    }
+
+    /// Unbind plugins and HTTP, then remove the scratch; a failed unbind is logged, not retried.
+    /// Keep the workload id reserved over the call; see [`crate::host::HostApi::workload_stop`].
+    pub(crate) async fn release_unjournaled(&self) {
+        self.begin_teardown();
+        self.close_published_ports_and_wait().await;
+        if let Err(e) = self.unbind_all_plugins().await {
+            warn!(
+                workload_id = %self.id,
+                error = ?e,
+                "error unbinding plugins during teardown, continuing"
+            );
+        }
+        self.remove_scratch().await;
     }
 
     /// The service, for one of the few writes after resolution. Copies it
@@ -1676,6 +2007,29 @@ impl ResolvedWorkload {
                         continue;
                     }
                     let (interface, label) = resolve_import(import_name, import_item.implements);
+                    // An import a plugin already bound is the host's (see
+                    // `served_within_workload`): the link step skips it, so it
+                    // has no exporter to depend on or disambiguate. `bind_plugins`
+                    // has run by now, so this is the same answer the link step
+                    // reaches through `should_link_component_import`; recording
+                    // an edge here anyway would order the graph around a link
+                    // that never happens, and can manufacture a false
+                    // circular-dependency bail.
+                    if !should_link_component_import(
+                        import_name,
+                        &component.metadata.plugin_bound_instances,
+                    ) {
+                        if exports.ambiguous.contains(interface) {
+                            debug!(
+                                component_id = %component_id,
+                                import = import_name,
+                                interface,
+                                "a plugin holds this import, so the sibling components \
+                                 that export the interface are not considered for it"
+                            );
+                        }
+                        continue;
+                    }
                     match label {
                         // For labeled imports without a labeled exporter, we
                         // record no dependency, as resolution will happen
@@ -1685,18 +2039,7 @@ impl ResolvedWorkload {
                         // exporter, then we must record the exporter as a
                         // dependency.
                         Some(l) => {
-                            // A label a plugin already bound is the host's (see
-                            // `served_within_workload`), so it is not an
-                            // intra-workload dependency. `bind_plugins` has run
-                            // by now, so this is the same answer the link step
-                            // reaches through `should_link_component_import`;
-                            // recording an edge here anyway would order the
-                            // graph around a link that never happens, and can
-                            // manufacture a false circular-dependency bail.
-                            if should_link_component_import(
-                                import_name,
-                                &component.metadata.plugin_bound_instances,
-                            ) && let Some((labelled, _)) =
+                            if let Some((labelled, _)) =
                                 labelled_exporter(&exports.exporters, interface, l)?
                                 && labelled != component_id
                             {
@@ -1859,6 +2202,7 @@ impl ResolvedWorkload {
                         );
                         continue;
                     }
+                    let (interface, label) = resolve_import(import_name, import_item.implements);
                     let mut all_components = self.components.write().await;
                     let (
                         plugin_component,
@@ -1867,8 +2211,6 @@ impl ResolvedWorkload {
                         nested_linked_component_ids,
                         plugin_engine,
                     ) = {
-                        let (interface, label) =
-                            resolve_import(import_name, import_item.implements);
                         // A labelled import resolves ONLY through its label. It
                         // must not fall back to the unlabelled single-exporter
                         // route: a label that names no component here is one the
@@ -2044,6 +2386,7 @@ impl ResolvedWorkload {
                                     func_idx,
                                     param_tys: Arc::default(),
                                     target,
+                                    is_cli_run: WitInterface::from(interface).is_cli_run(),
                                 };
 
                                 linked_components.insert(inv.plugin_component_id.clone());
@@ -2795,6 +3138,7 @@ impl ResolvedWorkload {
                     plugin_component_id: Arc::clone(&component_id),
                     func_idx,
                     param_tys: Arc::default(),
+                    is_cli_run: WitInterface::from(interface).is_cli_run(),
                     target: LinkedTarget::Ephemeral(Arc::new(EphemeralLinkedCall {
                         pre: pre.clone(),
                         invocation: self.invocation.clone(),
@@ -2884,6 +3228,7 @@ impl ResolvedWorkload {
                     plugin_component_id: Arc::clone(&service_id),
                     func_idx,
                     param_tys: Arc::default(),
+                    is_cli_run: false,
                     target: LinkedTarget::Service(Arc::new(ServiceExportCall {
                         calls: Arc::clone(claim.calls()),
                         param_tys: func.param_tys.into(),
@@ -2898,7 +3243,8 @@ impl ResolvedWorkload {
         Ok(invocations)
     }
 
-    /// Unbind all plugins from all components in this workload.
+    /// Unbind every plugin bound to this workload, once each, with the
+    /// interfaces it was bound with.
     ///
     /// This should be called when stopping a workload to ensure proper cleanup
     /// of plugin resources. Errors from individual plugin unbind operations are
@@ -2918,41 +3264,25 @@ impl ResolvedWorkload {
             // building one right now. Calls still in flight own their own
             // stores and are unaffected.
             component.instances.close();
+        }
 
-            if let Some(plugins) = component.plugins() {
-                for (plugin_id, plugin) in plugins.iter() {
-                    trace!(
-                        plugin_id,
-                        component_id = component.id(),
-                        workload_id = self.id.as_ref(),
-                        "unbinding plugin from component"
-                    );
-
-                    // Get the interfaces this plugin was bound to by checking the component's imports
-                    let world = component.world();
-                    let plugin_world = plugin.world();
-
-                    // Find the intersection of what the component imports and what the plugin provides
-                    let bound_interfaces = world
-                        .imports
-                        .iter()
-                        .filter(|import| plugin_world.imports.contains(import))
-                        .cloned()
-                        .collect::<std::collections::HashSet<_>>();
-
-                    if let Err(e) = plugin
-                        .on_workload_unbind(self.id(), WitInterfaces::new(&bound_interfaces))
-                        .await
-                    {
-                        warn!(
-                            plugin_id,
-                            component_id = component.id(),
-                            workload_id = self.id.as_ref(),
-                            error = ?e,
-                            "failed to unbind plugin from workload, continuing cleanup"
-                        );
-                    }
-                }
+        // Newest first, the reverse of bind order, as a failed bind rolls back.
+        for (plugin, interfaces) in self.plugin_bindings.iter().rev() {
+            trace!(
+                plugin_id = plugin.id(),
+                workload_id = self.id.as_ref(),
+                "unbinding plugin from workload"
+            );
+            if let Err(e) = plugin
+                .on_workload_unbind(self.id(), WitInterfaces::new(interfaces))
+                .await
+            {
+                warn!(
+                    plugin_id = plugin.id(),
+                    workload_id = self.id.as_ref(),
+                    error = ?e,
+                    "failed to unbind plugin from workload, continuing cleanup"
+                );
             }
         }
 
@@ -2968,37 +3298,6 @@ impl ResolvedWorkload {
                 error = ?e,
                 "failed to unbind HTTP handler from workload, continuing cleanup"
             );
-        }
-
-        // The service item records plugin bindings just like a component;
-        // unbind them the same way so a plugin bound only to the service is
-        // not left tracking a stopped workload.
-        if let Some(service) = self.service.as_ref()
-            && let Some(plugins) = service.plugins()
-        {
-            for (plugin_id, plugin) in plugins.iter() {
-                let world = service.world();
-                let plugin_world = plugin.world();
-                let bound_interfaces = world
-                    .imports
-                    .iter()
-                    .filter(|import| plugin_world.imports.contains(import))
-                    .cloned()
-                    .collect::<std::collections::HashSet<_>>();
-
-                if let Err(e) = plugin
-                    .on_workload_unbind(self.id(), WitInterfaces::new(&bound_interfaces))
-                    .await
-                {
-                    warn!(
-                        plugin_id,
-                        service_id = service.id(),
-                        workload_id = self.id.as_ref(),
-                        error = ?e,
-                        "failed to unbind plugin from service, continuing cleanup"
-                    );
-                }
-            }
         }
 
         // A trigger service registered its HTTP/messaging handlers at start
@@ -3073,6 +3372,14 @@ pub struct UnresolvedWorkload {
     /// The name the orchestrator gave its replicas, if any. See
     /// [`replica_group`].
     replica_group: Option<Arc<str>>,
+    /// What the last successful bind bound, carried into
+    /// [`ResolvedWorkload::plugin_bindings`].
+    plugin_bindings: Vec<PendingBinding>,
+    /// The controller it belongs to, which owner-qualified grants match.
+    owner: Option<crate::types::WorkloadOwner>,
+    /// Plugin-backed `secrets:` entries whose values this workload receives
+    /// through its `wasmcloud:secrets` imports.
+    plugin_secrets: Vec<crate::plugin::PluginSecretFrom>,
 }
 
 type PendingBinding = (Arc<dyn HostPlugin>, HashSet<WitInterface>);
@@ -3098,6 +3405,9 @@ struct WorkloadResourceState {
     bindings: Vec<Option<PendingBinding>>,
     resolved: Option<ResolvedWorkload>,
     http_unbinds: Vec<PendingHttpUnbind>,
+    /// Pending until removed; kept apart from `resolved`, which goes once HTTP
+    /// is unbound.
+    scratch: Option<Arc<crate::engine::scratch::ScratchDir>>,
 }
 
 impl WorkloadResources {
@@ -3136,6 +3446,7 @@ impl WorkloadResources {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.resolved = Some(workload.clone());
+        state.scratch = workload.scratch.clone();
         state.http_unbinds = vec![PendingHttpUnbind::Workload];
         if workload.service.is_some() {
             state.http_unbinds.extend([
@@ -3149,14 +3460,17 @@ impl WorkloadResources {
         // Record each successful step before another await, so failed or
         // cancelled cleanup resumes without repeating completed callbacks.
         let _release = self.release_lock.lock().await;
-        let state = self
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut failure = None;
-        if let Some(resolved) = &state.resolved {
+        // Taken, so this copy is gone before the scratch removal below: a live
+        // workload holds its volumes open, and Windows cannot remove them.
+        if let Some(resolved) = state.resolved.take() {
             resolved.begin_teardown();
+            resolved.close_published_ports_and_wait().await;
             for component in resolved.components.read().await.values() {
                 component.instances.close();
             }
@@ -3226,6 +3540,23 @@ impl WorkloadResources {
                 }
             }
         }
+        // Last, once HTTP is unbound: a live route still serves from it. A
+        // failed removal stays pending for a retry; it does not fail the stop.
+        let http_unbound = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .http_unbinds
+            .is_empty();
+        if http_unbound
+            && let Some(scratch) = &state.scratch
+            && scratch.remove_on_blocking_pool().await
+        {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .scratch = None;
+        }
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -3276,6 +3607,9 @@ impl UnresolvedWorkload {
             tls_provider: None,
             scratch: None,
             replica_group: None,
+            plugin_bindings: Vec::new(),
+            owner: None,
+            plugin_secrets: Vec::new(),
         }
     }
 
@@ -3307,8 +3641,24 @@ impl UnresolvedWorkload {
         self
     }
 
-    /// The name it keeps across replicas, what a plugin secret's grant
-    /// matches: the orchestrator's for its replicas, else its own.
+    /// Record the controller the workload belongs to.
+    pub(crate) fn with_owner(mut self, owner: Option<crate::types::WorkloadOwner>) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    /// Record the plugin-backed `secrets:` entries this workload references.
+    pub(crate) fn with_plugin_secrets(
+        mut self,
+        plugin_secrets: Vec<crate::plugin::PluginSecretFrom>,
+    ) -> Self {
+        self.plugin_secrets = plugin_secrets;
+        self
+    }
+
+    /// The name it keeps across replicas, what a plugin secret's grant by name
+    /// matches: the orchestrator's for its replicas, else its own. A grant
+    /// that names an owner's kind matches the owner instead.
     pub fn grant_name(&self) -> &str {
         self.replica_group.as_deref().unwrap_or(&self.name)
     }
@@ -3401,11 +3751,14 @@ impl UnresolvedWorkload {
         // Track bound plugins with their matched interfaces for cleanup on failure
         let mut bound_plugins_with_interfaces: Vec<BoundPluginWithInterfaces> = Vec::new();
         let mut bound_plugins: Vec<(Arc<dyn HostPlugin + 'static>, Vec<String>)> = Vec::new();
+        // Whether any plugin bound a `wasmcloud:secrets` interface for this
+        // workload, receiving its `plugin_secrets`.
+        let mut workload_secrets_bound = false;
 
         // Collect all component's required (unmatched) host interfaces
         // This tracks which interfaces each component still needs to be bound
         let mut unmatched_interfaces: HashMap<IdFlavor, HashSet<WitInterface>> = HashMap::new();
-        let host_interfaces = {
+        let mut host_interfaces = {
             // filter out Plugins fulfilled by host. `handler` is the unified
             // WASI P3 http interface (covers both incoming and outgoing);
             // `incoming-handler`/`outgoing-handler` are its P2 equivalents.
@@ -3430,6 +3783,16 @@ impl UnresolvedWorkload {
             .map(|(id, component)| (id.clone(), Arc::from(component.name()), component.world()))
             .collect();
 
+        let service_world = self.service.as_ref().map(|service| service.world());
+
+        if !self.plugin_secrets.is_empty() {
+            synthesize_workload_secrets_interfaces(
+                &mut host_interfaces,
+                service_world.as_ref(),
+                &component_worlds,
+            );
+        }
+
         // A component named after a declared `hostInterfaces` label shadows it.
         // The host wins (see `served_within_workload`), but the manifest reads
         // as though the component should serve that label. Only worth saying
@@ -3451,10 +3814,9 @@ impl UnresolvedWorkload {
             let imported = component_worlds
                 .iter()
                 .any(|(_, _, world)| imports_under_label(entry, world, label))
-                || self
-                    .service
+                || service_world
                     .as_ref()
-                    .is_some_and(|s| imports_under_label(entry, &s.world(), label));
+                    .is_some_and(|world| imports_under_label(entry, world, label));
             if shadowed && imported {
                 warn!(
                     label,
@@ -3464,18 +3826,16 @@ impl UnresolvedWorkload {
             }
         }
 
-        if let Some(service) = self.service.as_ref() {
-            let world = service.world();
-
+        if let Some((service, world)) = self.service.as_ref().zip(service_world.as_ref()) {
             trace!(?world, "comparing service world to host interfaces");
             // An entry this item uses any of, not every name on it: the entry
             // covers what the whole workload uses (see [`WitWorld::uses`]).
             let required_interfaces: HashSet<WitInterface> = host_interfaces
                 .iter()
                 .filter(|wit_interface| world.uses(wit_interface))
-                .filter(|wit_interface| !served_by_host(wit_interface, &world))
+                .filter(|wit_interface| !served_by_host(wit_interface, world))
                 .filter(|wit_interface| {
-                    !served_within_workload(wit_interface, service.id(), &world, &component_worlds)
+                    !served_within_workload(wit_interface, service.id(), world, &component_worlds)
                 })
                 .cloned()
                 .collect();
@@ -3520,14 +3880,13 @@ impl UnresolvedWorkload {
                 if !world.includes_bidirectional(entry) || !p.claims(entry) {
                     continue;
                 }
-                if let Some(service) = &self.service {
-                    let service_world = service.world();
-                    if overrides.imports.iter().any(|o| service_world.uses(o)) {
-                        unmatched_interfaces
-                            .entry(IdFlavor::Service(Arc::from(service.id())))
-                            .or_default()
-                            .insert(entry.clone());
-                    }
+                if let Some((service, world)) = self.service.as_ref().zip(service_world.as_ref())
+                    && overrides.imports.iter().any(|o| world.uses(o))
+                {
+                    unmatched_interfaces
+                        .entry(IdFlavor::Service(Arc::from(service.id())))
+                        .or_default()
+                        .insert(entry.clone());
                 }
                 for (id, _name, component_world) in &component_worlds {
                     if !overrides.imports.iter().any(|o| component_world.uses(o)) {
@@ -3547,7 +3906,35 @@ impl UnresolvedWorkload {
             }
         }
 
-        trace!(?unmatched_interfaces, "resolving unmatched interfaces");
+        // Entries the spec declares that no workload item uses. No item links
+        // them, but declaring one still asks for the plugin serving it, so that
+        // plugin gets the workload-level `on_workload_bind`,
+        // `on_workload_resolved` and `on_workload_unbind`, and no
+        // `on_workload_item_bind`. Built-in WASI packages are the host's, not a
+        // plugin's, and an entry some item already requires (a WASI override's,
+        // say) binds through that item.
+        let mut declared_only: HashSet<WitInterface> = host_interfaces
+            .iter()
+            .filter(|entry| entry.name.is_some() || !entry.is_host_builtin())
+            .filter(|entry| {
+                !service_world
+                    .iter()
+                    .chain(component_worlds.iter().map(|(_, _, world)| world))
+                    .any(|world| world.uses(entry))
+            })
+            .filter(|entry| {
+                !unmatched_interfaces
+                    .values()
+                    .any(|required| required.contains(*entry))
+            })
+            .cloned()
+            .collect();
+
+        trace!(
+            ?unmatched_interfaces,
+            ?declared_only,
+            "resolving unmatched interfaces"
+        );
 
         // Iterate through each plugin first, then check every component for matching worlds.
         //
@@ -3563,9 +3950,70 @@ impl UnresolvedWorkload {
         let mut plugins_in_order: Vec<(&&'static str, &Arc<dyn HostPlugin>)> =
             plugins.iter().collect();
         plugins_in_order.sort_by_key(|(id, p)| (!p.wasi_overrides().imports.is_empty(), **id));
+        // Resolve plain-import routes before any plugin binds, keeping
+        // compatible entries together: see [`plain_default_routes`].
+        let plain_routes = plain_default_routes(plugins, plugin_bindings, &host_interfaces);
         for (plugin_id, p) in plugins_in_order {
             let plugin_interfaces = p.world();
             trace!(plugin_id = plugin_id, plugin_interfaces = ?plugin_interfaces, "checking plugin interfaces");
+
+            // Whether this plugin takes `wit_interface`, by the same routing
+            // rules whether a workload item uses the entry or only the spec
+            // declares it.
+            let plugin_matches = |wit_interface: &WitInterface| -> bool {
+                // A named binding whose name matches a registered plugin
+                // id directly routes to exactly that plugin — the id IS
+                // the routing key, so this bypasses the
+                // named/unnamed `supports_named_instances()` deferral
+                // below entirely (that deferral is for the closed,
+                // native-only multiplexer's own `(implements ..)`
+                // labels, a separate routing axis). A plugin still has to
+                // actually serve the interface to be matched; a name that
+                // doesn't resolve to any registered plugin id falls
+                // through to the existing world-matching path unchanged
+                // (e.g. a `(implements ..)` multiplex label).
+                if let Some(name) = &wit_interface.name
+                    && plugins.contains_key(name.as_str())
+                {
+                    return name.as_str() == *plugin_id
+                        && plugin_interfaces.includes_bidirectional(wit_interface)
+                        && p.claims(wit_interface);
+                }
+                // Check if plugin supports this interface. `claims` is the
+                // plugin's own veto over a world match it cannot serve
+                // (e.g. an entry that pins no version, which matches every
+                // revision); a refusal leaves the interface unmatched so a
+                // sibling plugin gets it.
+                if !plugin_interfaces.includes_bidirectional(wit_interface)
+                    || !p.claims(wit_interface)
+                {
+                    return false;
+                }
+                // An `(implements ..)` label routes to the plugin
+                // whose `host.plugins` entry declares it; failing
+                // that, to one that supports named instances. A plain
+                // import routes to the plugin holding this workload's
+                // default route for it; failing that, it stays with a
+                // plugin that serves it plainly.
+                let defer_to_other = if let Some(label) = wit_interface.name.as_deref() {
+                    match declaring_plugin(plugins, plugin_bindings, label, wit_interface) {
+                        Some(owner) => owner != *plugin_id,
+                        None => {
+                            !p.supports_named_instances()
+                                && other_plugin_serves(plugins, plugin_id, wit_interface, true)
+                        }
+                    }
+                } else {
+                    match plain_routes.get(wit_interface) {
+                        Some(owner) => *owner != *plugin_id,
+                        None => {
+                            p.defers_unnamed_instances()
+                                && other_plugin_serves(plugins, plugin_id, wit_interface, false)
+                        }
+                    }
+                };
+                !defer_to_other
+            };
 
             // Collect bindings for this plugin across all components
             let mut plugin_component_bindings = Vec::new();
@@ -3573,73 +4021,25 @@ impl UnresolvedWorkload {
             // Check each component to see if this plugin matches any of their required interfaces
             for (component_id, required_interfaces) in unmatched_interfaces.iter() {
                 // Find interfaces that this plugin can satisfy for this component
-                let mut matching_interfaces = HashSet::new();
-                for wit_interface in required_interfaces.iter() {
-                    // A named binding whose name matches a registered plugin
-                    // id directly routes to exactly that plugin — the id IS
-                    // the routing key, so this bypasses the
-                    // named/unnamed `supports_named_instances()` deferral
-                    // below entirely (that deferral is for the closed,
-                    // native-only multiplexer's own `(implements ..)`
-                    // labels, a separate routing axis). A plugin still has to
-                    // actually serve the interface to be matched; a name that
-                    // doesn't resolve to any registered plugin id falls
-                    // through to the existing world-matching path unchanged
-                    // (e.g. a `(implements ..)` multiplex label).
-                    if let Some(name) = &wit_interface.name
-                        && plugins.contains_key(name.as_str())
-                    {
-                        if name.as_str() == *plugin_id
-                            && plugin_interfaces.includes_bidirectional(wit_interface)
-                            && p.claims(wit_interface)
-                        {
-                            matching_interfaces.insert(wit_interface.clone());
-                        }
-                        continue;
-                    }
-                    // Check if plugin supports this interface. `claims` is the
-                    // plugin's own veto over a world match it cannot serve
-                    // (e.g. an entry that pins no version, which matches every
-                    // revision); a refusal leaves the interface unmatched so a
-                    // sibling plugin gets it.
-                    if plugin_interfaces.includes_bidirectional(wit_interface)
-                        && p.claims(wit_interface)
-                    {
-                        // An `(implements ..)` label routes to the plugin
-                        // whose `host.plugins` entry declares it; failing
-                        // that, to one that supports named instances. A plain
-                        // import stays with a plugin that serves it plainly.
-                        let defer_to_other = if let Some(label) = wit_interface.name.as_deref() {
-                            match declaring_plugin(plugins, plugin_bindings, label, wit_interface) {
-                                Some(owner) => owner != *plugin_id,
-                                None => {
-                                    !p.supports_named_instances()
-                                        && other_plugin_serves(
-                                            plugins,
-                                            plugin_id,
-                                            wit_interface,
-                                            true,
-                                        )
-                                }
-                            }
-                        } else {
-                            p.defers_unnamed_instances()
-                                && other_plugin_serves(plugins, plugin_id, wit_interface, false)
-                        };
-                        if defer_to_other {
-                            continue;
-                        }
-                        matching_interfaces.insert(wit_interface.clone());
-                    }
-                }
+                let matching_interfaces: HashSet<WitInterface> = required_interfaces
+                    .iter()
+                    .filter(|wit_interface| plugin_matches(wit_interface))
+                    .cloned()
+                    .collect();
 
                 if !matching_interfaces.is_empty() {
                     plugin_component_bindings.push((component_id.clone(), matching_interfaces));
                 }
             }
 
-            // If this plugin matches any components, bind them
-            if !plugin_component_bindings.is_empty() {
+            let declared_matches: HashSet<WitInterface> = declared_only
+                .iter()
+                .filter(|wit_interface| plugin_matches(wit_interface))
+                .cloned()
+                .collect();
+
+            // If this plugin matches any components or spec-only entries, bind it
+            if !plugin_component_bindings.is_empty() || !declared_matches.is_empty() {
                 // The operator's declaration for this plugin, applied before
                 // any of it reaches the plugin, so `on_workload_bind` and
                 // `on_workload_item_bind` see the same resolved map and no
@@ -3658,7 +4058,53 @@ impl UnresolvedWorkload {
                 let requested_interfaces: HashSet<WitInterface> = plugin_component_bindings
                     .iter()
                     .flat_map(|(_, interfaces)| interfaces.clone())
+                    .chain(declared_matches.iter().cloned())
                     .collect();
+                let requesting = crate::plugin::RequestingWorkload {
+                    id: self.id().to_string(),
+                    name: self.grant_name().to_string(),
+                    namespace: self.namespace().to_string(),
+                    owner: self.owner.clone(),
+                };
+                // The secrets a workload names become workload-origin config on
+                // its `wasmcloud-secrets` component/service bindings (not
+                // spec-only entries), so the policy below judges them as it
+                // would a value the manifest wrote.
+                let binds_workload_secrets = !self.plugin_secrets.is_empty()
+                    && p.serves_workload_secret_handles()
+                    && plugin_component_bindings.iter().any(|(_, interfaces)| {
+                        interfaces.iter().any(crate::plugin::is_wasmcloud_secrets)
+                    });
+                let requested_interfaces = if binds_workload_secrets {
+                    match crate::plugin::resolve_workload_secrets(
+                        plugins,
+                        plugin_bindings,
+                        plugin_id,
+                        &requesting,
+                        &self.plugin_secrets,
+                        requested_interfaces,
+                        &schema,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => resolved,
+                        Err(e) => {
+                            unbind_all(
+                                self.id(),
+                                &bound_plugins_with_interfaces,
+                                "plugin secret",
+                                cleanup,
+                            )
+                            .await;
+                            bail!(e.context(format!(
+                                "workload {} cannot bind plugin '{plugin_id}'",
+                                self.id()
+                            )))
+                        }
+                    }
+                } else {
+                    requested_interfaces
+                };
                 // Plugin-backed secrets become operator config before the
                 // policy runs, so it judges them like any other host key. The
                 // plugin checked those layers at host start without the values,
@@ -3667,11 +4113,6 @@ impl UnresolvedWorkload {
                 // plugin's own bind, as it is without secrets. From here on an
                 // error may quote a value or follow from a secret withheld from
                 // this workload, so each goes through `explain`.
-                let requesting = crate::plugin::RequestingWorkload {
-                    id: self.id().to_string(),
-                    name: self.grant_name().to_string(),
-                    namespace: self.namespace().to_string(),
-                };
                 let filled = crate::plugin::resolve_plugin_secrets(
                     plugins,
                     &requesting,
@@ -3731,14 +4172,16 @@ impl UnresolvedWorkload {
                     plugin_component_bindings
                         .iter()
                         .map(|(_, interfaces)| {
-                            declared.apply_resolved(interfaces, &resolved_by_name, &schema)
+                            declared.apply_resolved(interfaces, &resolved_by_name)
                         })
                         .collect();
 
-                // Collect all unique interfaces across all component bindings for on_workload_bind
+                // Collect all unique interfaces across all component bindings
+                // and spec-only entries for on_workload_bind
                 let plugin_matched_interfaces: HashSet<WitInterface> = resolved_component_bindings
                     .iter()
                     .flat_map(Clone::clone)
+                    .chain(declared.apply_resolved(&declared_matches, &resolved_by_name))
                     .collect();
 
                 // A name selects one backend of a package, so two bindings for
@@ -3747,9 +4190,11 @@ impl UnresolvedWorkload {
                 // it delivers one binding's configuration under both names.
                 // The operator declaring names under the plugin's
                 // `host.plugins` entry says it routes them, whatever it
-                // reports on its own.
-                let routes_names =
-                    p.supports_named_instances() || declared.binding_names().next().is_some();
+                // reports on its own. That declaration cannot authorize an
+                // undeclared label to share a restricted unnamed backend,
+                // including when Warn permits resolution to proceed.
+                let declares_names = declared.named_binding_names().next().is_some();
+                let restricts_unnamed = declared.unnamed_binding_restricts(&schema);
                 let mut ns_pkg_bindings: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
                 for iface in &plugin_matched_interfaces {
                     let binding =
@@ -3760,6 +4205,12 @@ impl UnresolvedWorkload {
                         .insert(binding);
                 }
                 for ((ns, pkg), bindings) in ns_pkg_bindings {
+                    let routes_names = p.supports_named_instances()
+                        || (declares_names
+                            && (!restricts_unnamed
+                                || bindings
+                                    .iter()
+                                    .all(|name| declared.permits_binding_name(name, &schema))));
                     if bindings.len() > 1 && !routes_names {
                         let named: Vec<&str> =
                             bindings.iter().copied().filter(|b| !b.is_empty()).collect();
@@ -3874,9 +4325,18 @@ impl UnresolvedWorkload {
                     );
                     // A WASI override redefines names the host already linked; the
                     // linker allows that only for the duration of this bind.
-                    let overriding = !p.wasi_overrides().imports.is_empty();
+                    let overrides = p.wasi_overrides();
+                    let overriding = !overrides.imports.is_empty();
                     let bound = async {
                         if overriding {
+                            #[cfg(feature = "wasm_component_model_implements")]
+                            if workload_item.plugins().as_ref().is_some_and(|plugins| {
+                                plugins.contains_key(
+                                    crate::plugin::wasmcloud_broker::WASMCLOUD_BROKER_ID,
+                                )
+                            }) {
+                                crate::plugin::wasmcloud_broker::check_overrides(&overrides)?;
+                            }
                             workload_item.linker()?.allow_shadowing(true);
                         }
                         let bound = p
@@ -3931,11 +4391,18 @@ impl UnresolvedWorkload {
                             "successfully bound plugin to component"
                         );
                         workload_item.add_plugin(plugin_id, p.clone());
-                        workload_item.plugin_bound_instances.extend(
-                            matching_interfaces
-                                .iter()
-                                .flat_map(plugin_bound_instance_names),
-                        );
+                        let plugin_world = p.world();
+                        let bound_names: Vec<String> = matching_interfaces
+                            .iter()
+                            .flat_map(|interface| {
+                                workload_item.plugin_bound_import_names(
+                                    interface,
+                                    &plugin_world,
+                                    &component_worlds,
+                                )
+                            })
+                            .collect();
+                        workload_item.plugin_bound_instances.extend(bound_names);
                         plugin_component_ids.push(workload_item.id().to_string());
 
                         // Remove matched interfaces from unmatched set
@@ -3947,6 +4414,15 @@ impl UnresolvedWorkload {
                     }
                 }
 
+                // The first plugin to bind a spec-only entry claims it, as an
+                // item's bind claims an interface it uses.
+                for interface in &declared_matches {
+                    declared_only.remove(interface);
+                }
+
+                if binds_workload_secrets {
+                    workload_secrets_bound = true;
+                }
                 // Add this plugin with all its bound component IDs
                 bound_plugins.push((p.clone(), plugin_component_ids.clone()));
                 bound_plugins_with_interfaces.push((
@@ -3957,9 +4433,47 @@ impl UnresolvedWorkload {
             }
         }
 
+        // A workload naming plugin secrets with no `wasmcloud-secrets` binding
+        // would receive none of them.
+        if !self.plugin_secrets.is_empty() && !workload_secrets_bound {
+            unbind_all(
+                self.id(),
+                &bound_plugins_with_interfaces,
+                "unbound plugin secret",
+                cleanup,
+            )
+            .await;
+            let imports_secrets = service_world
+                .iter()
+                .chain(component_worlds.iter().map(|(_, _, world)| world))
+                .any(|world| {
+                    world.imports.iter().any(|import| {
+                        crate::plugin::is_wasmcloud_secrets(import)
+                            && match import.name {
+                                None => import.interfaces.contains("store"),
+                                Some(_) => import.interfaces.contains("secret"),
+                            }
+                    })
+                });
+            if imports_secrets {
+                bail!(
+                    "workload {} names plugin secrets, but the built-in `wasmcloud-secrets` \
+                     plugin did not bind its `wasmcloud:secrets` imports, so nothing would \
+                     receive them",
+                    self.id()
+                )
+            }
+            bail!(
+                "workload {} names plugin secrets, but none of its components import \
+                 `wasmcloud:secrets/store` or a labeled `wasmcloud:secrets/secret`, so nothing \
+                 would receive them",
+                self.id()
+            )
+        }
+
         // Check if all required interfaces were matched
         for (component_id, unmatched) in unmatched_interfaces.iter() {
-            if !unmatched.is_empty() {
+            if unmatched.iter().any(|entry| !asks_for_a_run_caller(entry)) {
                 tracing::error!(
                     component_id = component_id.as_ref(),
                     interfaces = ?unmatched,
@@ -3978,6 +4492,10 @@ impl UnresolvedWorkload {
             }
         }
 
+        self.plugin_bindings = bound_plugins_with_interfaces
+            .into_iter()
+            .map(|(plugin, interfaces, _)| (plugin, interfaces))
+            .collect();
         Ok(bound_plugins)
     }
 
@@ -4024,6 +4542,17 @@ impl UnresolvedWorkload {
         meters: &crate::observability::Meters,
         cleanup: Option<&WorkloadResources>,
     ) -> anyhow::Result<ResolvedWorkload> {
+        // One flag per run, shared with every store the run builds. Guest code
+        // still running after teardown must not egress as a later run that
+        // holds this workload id with other credentials.
+        let released: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        for component in self.components.values_mut() {
+            component.metadata.run_released = Arc::clone(&released);
+        }
+        if let Some(service) = self.service.as_mut() {
+            service.metadata.run_released = Arc::clone(&released);
+        }
+
         // Bind to plugins
         let bound_plugins = if let Some(plugins) = plugins {
             trace!("binding plugins to workload");
@@ -4058,14 +4587,16 @@ impl UnresolvedWorkload {
             components: Arc::new(RwLock::new(self.components)),
             service: self.service.map(Arc::new),
             service_calls: Arc::default(),
-            released: Arc::default(),
+            released,
             host_interfaces: Arc::new(self.host_interfaces),
             teardown_bindings: Arc::default(),
+            plugin_bindings: self.plugin_bindings.into(),
             http_handler: host.clone(),
             invocation: meters.invocation.clone(),
             #[cfg(feature = "wasi-tls")]
             tls_provider: self.tls_provider,
             scratch: self.scratch,
+            published_ports: Arc::default(),
         };
 
         // Link components before plugin resolution
@@ -4079,7 +4610,7 @@ impl UnresolvedWorkload {
                 "failed to link components, unbinding all plugins"
             );
             if cleanup.is_none() {
-                let _ = resolved_workload.unbind_all_plugins().await;
+                resolved_workload.release_unjournaled().await;
             }
             bail!(e);
         }
@@ -4106,7 +4637,7 @@ impl UnresolvedWorkload {
                 "failed to resolve component volume mounts, unbinding all plugins"
             );
             if cleanup.is_none() {
-                let _ = resolved_workload.unbind_all_plugins().await;
+                resolved_workload.release_unjournaled().await;
             }
             bail!(e);
         }
@@ -4123,8 +4654,16 @@ impl UnresolvedWorkload {
                 component_count = component_ids.len(),
                 "notifying plugin of resolved workload"
             );
-            // Call on_workload_resolved for each component this plugin is bound to
-            for component_id in component_ids {
+            // Call on_workload_resolved for each component this plugin is bound
+            // to. A plugin bound only for entries no item uses is told once,
+            // with the workload's id in place of a component's.
+            let workload_id = [resolved_workload.id().to_string()];
+            let targets = if component_ids.is_empty() {
+                &workload_id[..]
+            } else {
+                &component_ids[..]
+            };
+            for component_id in targets {
                 if let Err(e) = plugin
                     .on_workload_resolved(&resolved_workload, component_id.as_str())
                     .await
@@ -4137,7 +4676,7 @@ impl UnresolvedWorkload {
                         "failed to notify plugin of resolved workload, unbinding all plugins"
                     );
                     if cleanup.is_none() {
-                        let _ = resolved_workload.unbind_all_plugins().await;
+                        resolved_workload.release_unjournaled().await;
                     }
                     bail!(e);
                 }
@@ -4156,7 +4695,7 @@ impl UnresolvedWorkload {
                 "failed to notify HTTP handler of resolved workload, unbinding all plugins"
             );
             if cleanup.is_none() {
-                let _ = resolved_workload.unbind_all_plugins().await;
+                resolved_workload.release_unjournaled().await;
             }
             bail!(e);
         }
@@ -4474,13 +5013,77 @@ fn served_within_workload(
     imports_any
 }
 
+/// Synthesize `wasmcloud:secrets` host interfaces for any `wasmcloud:secrets`
+/// imports declared by the workload's components or service that are not
+/// already present in `host_interfaces`, so a workload using `plugin_secrets`
+/// does not have to repeat its components' `wasmcloud:secrets` imports under
+/// `hostInterfaces`.
+fn synthesize_workload_secrets_interfaces(
+    host_interfaces: &mut Vec<WitInterface>,
+    service_world: Option<&WitWorld>,
+    component_worlds: &[(Arc<str>, Arc<str>, WitWorld)],
+) {
+    let mut synthesized: Vec<WitInterface> = Vec::new();
+    for world in service_world
+        .into_iter()
+        .chain(component_worlds.iter().map(|(_, _, world)| world))
+    {
+        for import in &world.imports {
+            if !crate::plugin::is_wasmcloud_secrets(import) {
+                continue;
+            }
+            let receives_secrets = match import.name {
+                None => import.interfaces.contains("store"),
+                Some(_) => import.interfaces.contains("secret"),
+            };
+            if !receives_secrets {
+                continue;
+            }
+            let already_declared = host_interfaces.iter().any(|existing| {
+                existing.same_package(import)
+                    && existing.name == import.name
+                    && (existing.interfaces.is_empty()
+                        || import
+                            .interfaces
+                            .iter()
+                            .all(|iface| existing.interfaces.contains(iface)))
+            });
+            if already_declared {
+                continue;
+            }
+            let candidate = WitInterface {
+                namespace: import.namespace.clone(),
+                package: import.package.clone(),
+                interfaces: import.interfaces.clone(),
+                version: import.version.clone(),
+                config: Default::default(),
+                name: import.name.clone(),
+            };
+            if let Some(existing) = synthesized
+                .iter_mut()
+                .find(|entry| entry.name == candidate.name && entry.version == candidate.version)
+            {
+                existing.interfaces.extend(candidate.interfaces);
+            } else {
+                synthesized.push(candidate);
+            }
+        }
+    }
+    host_interfaces.extend(synthesized);
+}
+
 /// Whether the host links everything `world` uses of an unnamed WASI base
 /// `entry` itself. Judged by the versions and labels `world` actually uses,
 /// since an entry may pin a different compatible version or none, and the host
 /// only defines the plain instance.
+///
+/// An entry naming only `wasi:cli/run` is never the host's: a component
+/// exports `run`, so declaring it asks for whichever plugin calls into that
+/// export (see [`asks_for_a_run_caller`]).
 fn served_by_host(entry: &WitInterface, world: &WitWorld) -> bool {
     entry.name.is_none()
         && entry.is_host_builtin()
+        && !asks_for_a_run_caller(entry)
         && world
             .imports
             .iter()
@@ -4491,6 +5094,15 @@ fn served_by_host(entry: &WitInterface, world: &WitWorld) -> bool {
                         || entry.interfaces.iter().any(|i| used.interfaces.contains(i)))
             })
             .all(|used| used.name.is_none() && used.is_host_builtin())
+}
+
+/// Whether `entry` is an unnamed `wasi:cli/run` entry alone, which binds a
+/// plugin that runs the component exporting it. With no such plugin loaded the
+/// entry is left unmatched and the workload still deploys: nothing calls that
+/// `run`, as before plugins could. A labeled entry names a specific binding, so
+/// it still fails if unmatched.
+fn asks_for_a_run_caller(entry: &WitInterface) -> bool {
+    entry.name.is_none() && entry.interfaces.len() == 1 && entry.is_cli_run()
 }
 
 /// Unbind every plugin already bound for `workload_id`, newest first.
@@ -4572,6 +5184,51 @@ fn declaring_plugin(
             .any(|name| name == label);
         (declares && q.world().includes_bidirectional(iface) && q.claims(iface)).then_some(*id)
     })
+}
+
+/// For each package with a plain (unlabeled) entry, the plugin holding the
+/// workload's default route for it, if any. The plain import's counterpart of
+/// [`declaring_plugin`]: a route somebody declared beats id order and every
+/// plugin's [`HostPlugin::defers_unnamed_instances`]. See
+/// [`HostPlugin::routes_unnamed_instance`].
+///
+/// Shared by compatible entries of a package. A plugin links a package's plain
+/// instances as one set (`store`, `atomics` and `batch` together), so two plain
+/// entries of one package bound to two plugins would define the same instances
+/// twice. If any plain entry of a package routes to a plugin, every plain entry
+/// of that package that it can serve goes there. Incompatible versions retain
+/// their own routing. Plugins are tried lowest id first, so the answer is stable.
+fn plain_default_routes<'e>(
+    plugins: &HashMap<&'static str, Arc<dyn HostPlugin + 'static>>,
+    plugin_bindings: &crate::plugin::PluginBindings,
+    entries: &'e [WitInterface],
+) -> HashMap<&'e WitInterface, &'static str> {
+    let plain: Vec<&WitInterface> = entries.iter().filter(|e| e.name.is_none()).collect();
+    if plain.is_empty() {
+        return HashMap::new();
+    }
+    let mut candidates: Vec<(&&'static str, &Arc<dyn HostPlugin>)> = plugins.iter().collect();
+    candidates.sort_unstable_by_key(|(id, _)| **id);
+    let mut routes = HashMap::new();
+    for entry in &plain {
+        let siblings = || plain.iter().filter(|s| s.same_package(entry));
+        let owner = candidates.iter().find(|(id, q)| {
+            let world = q.world();
+            if !world.includes_bidirectional(entry) || !q.claims(entry) {
+                return false;
+            }
+            let declared = plugin_bindings.for_plugin(id);
+            siblings().any(|s| {
+                world.includes_bidirectional(s)
+                    && q.claims(s)
+                    && q.routes_unnamed_instance(s, &declared)
+            })
+        });
+        if let Some((id, _)) = owner {
+            routes.insert(*entry, **id);
+        }
+    }
+    routes
 }
 
 /// Topologically sort components (Kahn's algorithm) so exporters come before
@@ -4712,6 +5369,19 @@ mod tests {
         ));
         assert!(should_link_component_import("test:other/api@1.0.0", &bound));
     }
+
+    #[test]
+    fn asks_for_a_run_caller_matches_only_unnamed_single_run_entry() {
+        let plain = WitInterface::from("wasi:cli/run@0.3.2");
+        assert!(asks_for_a_run_caller(&plain));
+
+        let mut labeled = plain;
+        labeled.name = Some("cron".to_string());
+        assert!(!asks_for_a_run_caller(&labeled));
+
+        let combined = WitInterface::from("wasi:cli/run,exit@0.3.2");
+        assert!(!asks_for_a_run_caller(&combined));
+    }
     use crate::plugin::HostPlugin;
     use crate::wit::{WitInterface, WitWorld};
     use async_trait::async_trait;
@@ -4727,7 +5397,6 @@ mod tests {
         plugin_id: String,
         method: String,
         component_id: Option<String>,
-        #[allow(unused)]
         interfaces: Vec<String>,
     }
 
@@ -4744,6 +5413,9 @@ mod tests {
         /// Serves labeled and unlabeled imports off one backend, so it never
         /// defers a plain import to a single-backend plugin.
         serves_unnamed_too: bool,
+        /// Takes a plain import when the operator declared its unnamed
+        /// binding, the way a sync multiplexer holds a default route.
+        routes_declared_unnamed: bool,
         /// Minimum version this plugin will claim, mirroring a plugin whose
         /// `world()` cannot express the constraint. `None` claims everything.
         claims_from: Option<semver::Version>,
@@ -4773,6 +5445,7 @@ mod tests {
                 on_workload_resolved_count: Arc::new(AtomicUsize::new(0)),
                 named_instance_support: false,
                 serves_unnamed_too: false,
+                routes_declared_unnamed: false,
                 claims_from: None,
                 host_owned: Vec::new(),
                 bound_interfaces: Arc::new(Mutex::new(Vec::new())),
@@ -4829,6 +5502,13 @@ mod tests {
             self
         }
 
+        /// Take a plain import whose unnamed binding the operator declared on
+        /// this plugin, the way a sync multiplexer holds a default route.
+        fn routing_declared_unnamed(mut self) -> Self {
+            self.routes_declared_unnamed = true;
+            self
+        }
+
         /// Claim only interfaces pinning a version at or above `min`, the way
         /// the async messaging multiplexer claims only `>= 0.3.0`.
         fn claiming_from(mut self, min: &str) -> Self {
@@ -4868,6 +5548,17 @@ mod tests {
 
         fn defers_unnamed_instances(&self) -> bool {
             self.named_instance_support && !self.serves_unnamed_too
+        }
+
+        fn routes_unnamed_instance(
+            &self,
+            _interface: &WitInterface,
+            declared: &crate::plugin::PluginBindingSet,
+        ) -> bool {
+            self.routes_declared_unnamed
+                && declared
+                    .binding_names()
+                    .any(|name| name == crate::plugin::bindings::UNNAMED_BINDING)
         }
 
         fn claims(&self, interface: &WitInterface) -> bool {
@@ -4970,6 +5661,10 @@ mod tests {
 
     #[async_trait]
     impl crate::host::http::HostHandler for RetriedHttpCleanup {
+        fn egress(&self) -> &dyn crate::host::http::HostEgress {
+            &crate::host::http::NullServer {}
+        }
+
         async fn start(&self) -> anyhow::Result<()> {
             Ok(())
         }
@@ -5017,23 +5712,6 @@ mod tests {
                 "messaging already unbound"
             );
             Ok(())
-        }
-
-        fn outgoing_request(
-            &self,
-            workload_id: &str,
-            request: hyper::Request<wasmtime_wasi_http::WasiBody>,
-            options: Option<wasmtime_wasi_http::RequestOptions>,
-            fut: crate::host::http::RequestIoFuture,
-            allowed_hosts: &[crate::host::allowed_hosts::AllowedHost],
-        ) -> crate::host::http::SendFuture {
-            crate::host::http::NullServer::default().outgoing_request(
-                workload_id,
-                request,
-                options,
-                fut,
-                allowed_hosts,
-            )
         }
     }
 
@@ -5442,6 +6120,74 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn services_share_engine_linkers_without_sharing_bindings() -> anyhow::Result<()> {
+        let engine = crate::engine::Engine::builder()
+            .with_pooling_allocator(false)
+            .without_max_process_memory()
+            .build()?;
+        let mut previous_base = None;
+        for http_import in ["", r#"(import "wasi:http/types@0.2.0" (instance))"#] {
+            let bytes = bytes::Bytes::from(wat::parse_str(format!(
+                r#"(component
+                    {http_import}
+                    (import "test:service/probe" (instance (export "probe" (func))))
+                    (instance $run)
+                    (export "wasi:cli/run@0.2.0" (instance $run)))"#,
+            ))?);
+            let input = crate::types::Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
+                name: "shared-linker".into(),
+                namespace: "test".into(),
+                annotations: Default::default(),
+                service: Some(crate::types::Service {
+                    bytes: bytes.clone(),
+                    digest: None,
+                    local_resources: Default::default(),
+                    max_restarts: 0,
+                    ports: Vec::new(),
+                }),
+                components: vec![crate::types::Component {
+                    name: "component".into(),
+                    bytes,
+                    ..Default::default()
+                }],
+                host_interfaces: vec![],
+                volumes: vec![],
+            };
+            let mut first = engine.initialize_workload("first", input.clone()).await?;
+            let second = engine.clone().initialize_workload("second", input).await?;
+            let mut service = first.service.take().unwrap();
+            let sibling = second.service.as_ref().unwrap();
+            let component = first.components.values().next().unwrap();
+            let shared = Arc::clone(open_linker_of(&service.metadata));
+            assert!(Arc::ptr_eq(&shared, open_linker_of(&sibling.metadata)));
+            assert!(Arc::ptr_eq(&shared, linker_of(component)));
+            assert!(service.pre_instantiate_raw().is_err());
+
+            service
+                .metadata
+                .linker()?
+                .instance("test:service/probe")?
+                .func_wrap("probe", |_, (): ()| Ok(()))?;
+            service.pre_instantiate_raw()?;
+            assert!(sibling.pre_instantiate_raw().is_err());
+            assert!(component.pre_instantiate_ref().is_err());
+            assert!(!Arc::ptr_eq(&shared, open_linker_of(&service.metadata)));
+            assert!(Arc::ptr_eq(&shared, open_linker_of(&sibling.metadata)));
+            assert!(Arc::ptr_eq(&shared, linker_of(component)));
+            if let Some(previous) = previous_base {
+                assert!(
+                    !Arc::ptr_eq(&previous, &shared),
+                    "HTTP bindings must have a separate base from WASI-only bindings"
+                );
+            }
+            previous_base = Some(shared);
+        }
+        Ok(())
+    }
+
     /// Whether a link is kept: cached while open, or standing once sealed.
     fn kept_link(component: &WorkloadComponent) -> bool {
         match &component.metadata.link {
@@ -5723,6 +6469,38 @@ mod tests {
         )
     }
 
+    /// A MARKER exporter with a function in it, so a link to it is recorded
+    /// in the importer's `linked_components` (an empty instance links nothing).
+    fn func_marker_exporter(name: &str) -> WorkloadComponent {
+        implements_component_from_wat(
+            name,
+            &format!(
+                r#"(component
+                    (core module $m (func (export "f")))
+                    (core instance $i (instantiate $m))
+                    (func $f (canon lift (core func $i "f")))
+                    (instance $marker (export "f" (func $f)))
+                    (export "{MARKER}" (instance $marker)))"#
+            ),
+        )
+    }
+
+    /// An importer of MARKER's function, once per name in `names`: MARKER
+    /// itself is the unlabelled import, anything else is a label.
+    fn func_marker_importer(name: &str, names: &[&str]) -> WorkloadComponent {
+        let imports = names
+            .iter()
+            .map(|n| match *n {
+                MARKER => format!(r#"(import "{MARKER}" (instance (export "f" (func))))"#),
+                l => format!(
+                    r#"(import "{l}" (implements "{MARKER}") (instance (export "f" (func))))"#
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        implements_component_from_wat(name, &format!("(component {imports})"))
+    }
+
     fn marker_workload(components: Vec<WorkloadComponent>) -> UnresolvedWorkload {
         UnresolvedWorkload::new(
             "local-first".to_string(),
@@ -5734,8 +6512,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn engine_hostcall_fuel_reaches_component_and_service_metadata() {
+    #[tokio::test]
+    async fn engine_hostcall_fuel_reaches_component_and_service_metadata() {
         let engine = crate::engine::Engine::builder()
             .with_pooling_allocator(false)
             .without_max_process_memory()
@@ -5759,6 +6537,8 @@ mod tests {
             .initialize_workload(
                 "hostcall-fuel",
                 crate::types::Workload {
+                    owner: None,
+                    plugin_secrets: Vec::new(),
                     namespace: "ns".into(),
                     name: "hostcall-fuel".into(),
                     annotations: Default::default(),
@@ -5767,6 +6547,7 @@ mod tests {
                         digest: None,
                         local_resources: Default::default(),
                         max_restarts: 0,
+                        ports: Vec::new(),
                     }),
                     components: vec![crate::types::Component {
                         name: "component".into(),
@@ -5777,6 +6558,7 @@ mod tests {
                     volumes: vec![],
                 },
             )
+            .await
             .unwrap();
         assert_eq!(unresolved.components.len(), 1);
         for component in unresolved.components.values() {
@@ -5923,6 +6705,64 @@ mod tests {
         assert!(bound.is_empty(), "no entry, no binding");
     }
 
+    /// The broker denies a managed component's egress on its linker, so a WASI
+    /// override binding after it must not redefine `wasi:http` egress or
+    /// `wasi:sockets` there. Other overrides still bind.
+    #[cfg(feature = "wasm_component_model_implements")]
+    #[tokio::test]
+    async fn a_broker_managed_component_refuses_conflicting_wasi_overrides() {
+        const BROKER_MARKER: &str = "test:probe/broker@0.1.0";
+        async fn bind(overrides: &str) -> anyhow::Result<()> {
+            let component = component_from_wat(
+                "managed",
+                r#"(component
+                     (import "test:probe/broker@0.1.0" (instance))
+                     (import "wasi:http/client@0.3.0" (instance))
+                     (import "wasi:filesystem/types@0.2.12" (instance))
+                   )"#,
+            );
+            let broker = Arc::new(MockPlugin::new(
+                crate::plugin::wasmcloud_broker::WASMCLOUD_BROKER_ID,
+                vec![WitInterface::from(BROKER_MARKER)],
+                vec![],
+            ));
+            let view = Arc::new(
+                MockPlugin::new("view-plugin", vec![WitInterface::from(MARKER)], vec![])
+                    .overriding(overrides),
+            );
+            let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> = HashMap::from([
+                (broker.id(), broker as Arc<dyn HostPlugin>),
+                (view.id(), view as Arc<dyn HostPlugin>),
+            ]);
+            let mut workload = UnresolvedWorkload::new(
+                "local-first".to_string(),
+                "local-first".to_string(),
+                "test-namespace".to_string(),
+                None,
+                vec![component],
+                vec![
+                    WitInterface::from(MARKER),
+                    WitInterface::from(BROKER_MARKER),
+                ],
+            );
+            workload
+                .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
+                .await
+                .map(drop)
+        }
+
+        let refused = bind("wasi:http/client@0.3.0")
+            .await
+            .expect_err("an egress override on a managed component binds");
+        assert!(
+            format!("{refused:#}").contains("conflicts with broker-managed egress"),
+            "{refused:#}"
+        );
+        bind("wasi:filesystem/preopens,types@0.2.0")
+            .await
+            .expect("an override outside egress binds");
+    }
+
     #[tokio::test]
     async fn a_sealed_linker_failure_rolls_back_the_override_plugin() -> anyhow::Result<()> {
         let mut component = component_from_wat(
@@ -6028,6 +6868,112 @@ mod tests {
         assert!(
             bound_component_ids(&bound).contains(&importer_id),
             "an ambiguous sibling export is not a provider, so the plugin keeps the import"
+        );
+    }
+
+    async fn resolve_marker_workload(
+        workload: UnresolvedWorkload,
+        plugins: Option<&HashMap<&'static str, Arc<dyn HostPlugin>>>,
+    ) -> anyhow::Result<ResolvedWorkload> {
+        let http_handler: Arc<dyn crate::host::http::HostHandler> =
+            Arc::new(crate::host::http::NullServer::default());
+        workload
+            .resolve(
+                plugins,
+                &crate::plugin::PluginBindings::new(),
+                &crate::host::HostRef::from_handler(&http_handler),
+                &crate::observability::Meters::new(crate::observability::MeterKind::Off),
+            )
+            .await
+    }
+
+    /// The rest of the path above: once the plugin holds the import, the two
+    /// sibling exporters have nothing left to disambiguate for that importer,
+    /// so the workload resolves, and the importer links to neither sibling.
+    #[tokio::test]
+    async fn a_plugin_bound_import_is_not_ambiguous() {
+        let importer = func_marker_importer("importer", &[MARKER]);
+        let importer_id: Arc<str> = Arc::from(importer.id());
+        let exporter_a = func_marker_exporter("exporter-a");
+        let exporter_b = func_marker_exporter("exporter-b");
+        let exporter_ids: HashSet<Arc<str>> = [exporter_a.id(), exporter_b.id()]
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+
+        let workload = marker_workload(vec![importer, exporter_a, exporter_b]);
+        let resolved = resolve_marker_workload(workload, Some(&marker_plugin()))
+            .await
+            .expect("the plugin serves the import, so the sibling exports are not ambiguous");
+
+        let components = resolved.components();
+        let components = components.read().await;
+        let importer = components.get(&importer_id).expect("importer is resolved");
+        assert!(
+            importer.metadata.plugin_bound_instances.contains(MARKER),
+            "the plugin holds the import"
+        );
+        assert!(
+            importer.linked_components.is_disjoint(&exporter_ids),
+            "a plugin-bound import must not also link to a sibling exporter"
+        );
+    }
+
+    /// The control: with no plugin serving it, an unlabelled import of an
+    /// interface two siblings export is still refused as ambiguous.
+    #[tokio::test]
+    async fn an_unbound_import_of_two_sibling_exports_is_still_ambiguous() {
+        let workload = marker_workload(vec![
+            marker_importer("importer"),
+            marker_exporter("exporter-a"),
+            marker_exporter("exporter-b"),
+        ]);
+        let Err(err) = resolve_marker_workload(workload, None).await else {
+            panic!("two sibling exporters and no plugin is ambiguous");
+        };
+        assert!(
+            format!("{err:#}").contains("exported by multiple components"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// The other half of the guard: a plugin-bound unlabelled import records no
+    /// dependency edge either, even toward a single unambiguous exporter. Each
+    /// component here exports one interface of the entry, so it keeps the
+    /// entry and the plugin binds both of its imports; neither is linked, so
+    /// the A->B and B->A edges main records are a false circular dependency.
+    #[tokio::test]
+    async fn plugin_bound_unlabelled_imports_record_no_dependency_edge() {
+        const X: &str = "test:probe/x@0.1.0";
+        const Y: &str = "test:probe/y@0.1.0";
+        let a = component_from_wat(
+            "a",
+            &format!(
+                r#"(component (import "{X}" (instance)) (instance $y) (export "{Y}" (instance $y)))"#
+            ),
+        );
+        let b = component_from_wat(
+            "b",
+            &format!(
+                r#"(component (import "{Y}" (instance)) (instance $x) (export "{X}" (instance $x)))"#
+            ),
+        );
+        let entry = WitInterface::from("test:probe/x,y@0.1.0");
+        let workload = UnresolvedWorkload::new(
+            "cycle".to_string(),
+            "cycle".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![a, b],
+            vec![entry.clone()],
+        );
+        let plugin = Arc::new(MockPlugin::new("xy-plugin", vec![entry], vec![]));
+        let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
+        let resolved = resolve_marker_workload(workload, Some(&plugins)).await;
+        assert!(
+            resolved.is_ok(),
+            "both imports are the plugin's, so there is no cycle: {:#}",
+            resolved.err().unwrap()
         );
     }
 
@@ -6430,6 +7376,218 @@ mod tests {
             1,
             "a plugin bound before the failing step must be unbound"
         );
+    }
+
+    const OTHER: &str = "test:probe/other@0.1.0";
+
+    /// Resolve `workload` against `plugins`, keeping the HTTP handler the
+    /// resolved workload only holds weakly.
+    async fn resolve_with(
+        workload: UnresolvedWorkload,
+        plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
+    ) -> (ResolvedWorkload, Arc<dyn crate::host::http::HostHandler>) {
+        let http_handler: Arc<dyn crate::host::http::HostHandler> =
+            Arc::new(crate::host::http::NullServer::default());
+        let resolved = workload
+            .resolve(
+                Some(plugins),
+                &crate::plugin::PluginBindings::new(),
+                &crate::host::HostRef::from_handler(&http_handler),
+                &crate::observability::Meters::new(crate::observability::MeterKind::Off),
+            )
+            .await
+            .expect("the workload resolves");
+        (resolved, http_handler)
+    }
+
+    fn plugin_map(plugins: &[&Arc<MockPlugin>]) -> HashMap<&'static str, Arc<dyn HostPlugin>> {
+        plugins
+            .iter()
+            .map(|plugin| (plugin.id(), Arc::clone(plugin) as Arc<dyn HostPlugin>))
+            .collect()
+    }
+
+    /// The interfaces of each `method` call this plugin recorded, sorted.
+    fn recorded(plugin: &MockPlugin, method: &str) -> Vec<Vec<String>> {
+        plugin
+            .get_call_records()
+            .into_iter()
+            .filter(|record| record.method == method)
+            .map(|record| {
+                let mut interfaces = record.interfaces;
+                interfaces.sort();
+                interfaces
+            })
+            .collect()
+    }
+
+    /// A `hostInterfaces` entry no component imports still binds the plugin
+    /// serving it at the workload level. It is told the workload resolved,
+    /// once and under the workload's id, and stopping the workload unbinds
+    /// it. No component links the interface, so no item bind runs.
+    #[tokio::test]
+    async fn a_declared_interface_no_component_imports_binds_and_unbinds_the_plugin() {
+        let plugin = Arc::new(MockPlugin::new(
+            "marker-plugin",
+            vec![WitInterface::from(MARKER)],
+            vec![],
+        ));
+        let workload = marker_workload(vec![component_from_wat("plain", "(component)")]);
+
+        let (resolved, _http) = resolve_with(workload, &plugin_map(&[&plugin])).await;
+
+        assert_eq!(plugin.get_call_count("on_workload_bind"), 1);
+        assert_eq!(plugin.get_call_count("on_workload_item_bind"), 0);
+        let resolved_for: Vec<Option<String>> = plugin
+            .get_call_records()
+            .into_iter()
+            .filter(|record| record.method == "on_workload_resolved")
+            .map(|record| record.component_id)
+            .collect();
+        assert_eq!(resolved_for, [Some(resolved.id().to_string())]);
+
+        resolved.unbind_all_plugins().await.unwrap();
+        assert_eq!(
+            recorded(&plugin, "on_workload_unbind"),
+            recorded(&plugin, "on_workload_bind"),
+        );
+    }
+
+    /// A plugin serving one entry a component imports and one nobody uses is
+    /// bound with both, and unbound with both.
+    #[tokio::test]
+    async fn a_plugin_serving_used_and_declared_entries_unbinds_both() {
+        let plugin = Arc::new(MockPlugin::new(
+            "marker-plugin",
+            vec![WitInterface::from(MARKER), WitInterface::from(OTHER)],
+            vec![],
+        ));
+        let workload = UnresolvedWorkload::new(
+            "mixed".to_string(),
+            "mixed".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![marker_importer("importer")],
+            vec![WitInterface::from(MARKER), WitInterface::from(OTHER)],
+        );
+
+        let (resolved, _http) = resolve_with(workload, &plugin_map(&[&plugin])).await;
+
+        let bound = recorded(&plugin, "on_workload_bind");
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].len(), 2, "bound with both entries: {bound:?}");
+        assert_eq!(plugin.get_call_count("on_workload_item_bind"), 1);
+
+        resolved.unbind_all_plugins().await.unwrap();
+        assert_eq!(recorded(&plugin, "on_workload_unbind"), bound);
+    }
+
+    /// A plugin bound to several components is unbound once per workload.
+    #[tokio::test]
+    async fn a_plugin_shared_by_components_unbinds_once() {
+        let plugin = Arc::new(MockPlugin::new(
+            "marker-plugin",
+            vec![WitInterface::from(MARKER)],
+            vec![],
+        ));
+        let workload = marker_workload(vec![marker_importer("a"), marker_importer("b")]);
+
+        let (resolved, _http) = resolve_with(workload, &plugin_map(&[&plugin])).await;
+        assert_eq!(plugin.get_call_count("on_workload_item_bind"), 2);
+
+        resolved.unbind_all_plugins().await.unwrap();
+        assert_eq!(recorded(&plugin, "on_workload_unbind").len(), 1);
+    }
+
+    /// Two plugins serving one entry nobody uses: the first in id order binds
+    /// it, as it would for an imported entry, and the other is left alone.
+    #[tokio::test]
+    async fn the_first_plugin_claims_a_declared_interface() {
+        let first = Arc::new(MockPlugin::new(
+            "a-plugin",
+            vec![WitInterface::from(MARKER)],
+            vec![],
+        ));
+        let second = Arc::new(MockPlugin::new(
+            "b-plugin",
+            vec![WitInterface::from(MARKER)],
+            vec![],
+        ));
+        let mut workload = marker_workload(vec![component_from_wat("plain", "(component)")]);
+
+        workload
+            .bind_plugins(
+                &plugin_map(&[&first, &second]),
+                &crate::plugin::PluginBindings::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(first.get_call_count("on_workload_bind"), 1);
+        assert_eq!(second.get_call_count("on_workload_bind"), 0);
+    }
+
+    /// An entry a WASI override makes a component require binds through that
+    /// component only. Whichever plugin claims it gets an item bind with it,
+    /// and no plugin is bound for it at the workload level alone.
+    #[tokio::test]
+    async fn an_override_entry_is_not_also_bound_at_the_workload_level() {
+        let fs_user = component_from_wat(
+            "fs-user",
+            r#"(component (import "wasi:filesystem/types@0.2.12" (instance)))"#,
+        );
+        let regular = Arc::new(MockPlugin::new(
+            "a-regular",
+            vec![WitInterface::from(MARKER)],
+            vec![],
+        ));
+        let overriding = Arc::new(
+            MockPlugin::new("view-plugin", vec![WitInterface::from(MARKER)], vec![])
+                .overriding("wasi:filesystem/preopens,types@0.2.0"),
+        );
+        let mut workload = marker_workload(vec![fs_user]);
+
+        workload
+            .bind_plugins(
+                &plugin_map(&[&regular, &overriding]),
+                &crate::plugin::PluginBindings::new(),
+            )
+            .await
+            .unwrap();
+
+        let item_binds = regular.get_call_count("on_workload_item_bind")
+            + overriding.get_call_count("on_workload_item_bind");
+        assert_eq!(item_binds, 1, "the entry binds through the component once");
+        for plugin in [&regular, &overriding] {
+            assert_eq!(
+                plugin.get_call_count("on_workload_bind"),
+                plugin.get_call_count("on_workload_item_bind"),
+                "{} has no workload-level-only bind",
+                plugin.id()
+            );
+        }
+    }
+
+    /// An entry no component imports and no plugin serves is not an error:
+    /// nothing links it, so the workload has nothing missing. A plugin serving
+    /// something else is not bound for it.
+    #[tokio::test]
+    async fn a_declared_interface_no_plugin_serves_is_ignored() {
+        let unrelated = Arc::new(MockPlugin::new(
+            "other-plugin",
+            vec![WitInterface::from(OTHER)],
+            vec![],
+        ));
+        let mut workload = marker_workload(vec![component_from_wat("plain", "(component)")]);
+        let bound = workload
+            .bind_plugins(
+                &plugin_map(&[&unrelated]),
+                &crate::plugin::PluginBindings::new(),
+            )
+            .await
+            .unwrap();
+        assert!(bound.is_empty());
+        assert_eq!(unrelated.get_call_count("on_workload_bind"), 0);
     }
 
     /// A host-dispatched export (like the `wasi:http` entrypoint) must go to
@@ -7133,6 +8291,296 @@ mod tests {
             "zzz-component",
             "the multiplexer must hand a plain import to the plugin serving it plainly"
         );
+    }
+
+    /// The standalone/multiplexer pair as a host registers it: the standalone
+    /// serves plain imports, and the multiplexer defers them unless the
+    /// workload has a default route on it. Ids as wash-runtime's own, so the
+    /// standalone sorts first.
+    type PluginMap = HashMap<&'static str, Arc<dyn HostPlugin>>;
+
+    fn standalone_and_multiplexer(
+        iface: &WitInterface,
+    ) -> (Arc<MockPlugin>, Arc<MockPlugin>, PluginMap) {
+        let standalone = Arc::new(MockPlugin::new(
+            "wasi-blobstore",
+            vec![iface.clone()],
+            vec![],
+        ));
+        let mux = Arc::new(
+            MockPlugin::new("wasi-blobstore-multiplexed", vec![iface.clone()], vec![])
+                .with_named_instance_support()
+                .routing_declared_unnamed(),
+        );
+        let mut plugins = HashMap::new();
+        plugins.insert(standalone.id(), standalone.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(mux.id(), mux.clone() as Arc<dyn HostPlugin>);
+        (standalone, mux, plugins)
+    }
+
+    fn workload_with(entries: Vec<WitInterface>) -> UnresolvedWorkload {
+        UnresolvedWorkload::new(
+            "test-workload-id".to_string(),
+            "test-workload".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![create_test_component("component1")],
+            entries,
+        )
+    }
+
+    /// With no default route anywhere, a plain import binds the standalone
+    /// exactly as before — even when the operator declared labels on the
+    /// multiplexer, which say nothing about the unlabeled import.
+    #[tokio::test]
+    async fn test_a_plain_import_without_a_default_route_stays_standalone() {
+        let iface = WitInterface::from("wasi:blobstore/container");
+        let (standalone, mux, plugins) = standalone_and_multiplexer(&iface);
+
+        for declared in [
+            crate::plugin::PluginBindings::new(),
+            crate::plugin::PluginBindings::new().with_plugin(
+                crate::plugin::PluginBindingSet::new("wasi-blobstore-multiplexed")
+                    .with_binding("tenant-a", Default::default()),
+            ),
+        ] {
+            let mut workload = workload_with(vec![iface.clone()]);
+            let bound = workload.bind_plugins(&plugins, &declared).await.unwrap();
+            assert_eq!(bound.len(), 1);
+            assert_eq!(bound[0].0.id(), "wasi-blobstore");
+        }
+        assert_eq!(mux.get_call_count("on_workload_bind"), 0);
+        assert_eq!(standalone.get_call_count("on_workload_item_bind"), 2);
+    }
+
+    /// A declared unnamed binding is the plain import's route: it goes to the
+    /// multiplexer even though the standalone sorts first and serves plain
+    /// imports itself, and the standalone is not bound at all — the plain
+    /// interface is linked once.
+    #[tokio::test]
+    async fn test_a_plain_import_follows_its_default_route() {
+        let iface = WitInterface::from("wasi:blobstore/container");
+        let (standalone, mux, plugins) = standalone_and_multiplexer(&iface);
+
+        let declared = crate::plugin::PluginBindings::new().with_plugin(
+            crate::plugin::PluginBindingSet::new("wasi-blobstore-multiplexed")
+                .with_binding(crate::plugin::bindings::UNNAMED_BINDING, Default::default()),
+        );
+        let mut workload = workload_with(vec![iface.clone()]);
+        let bound = workload.bind_plugins(&plugins, &declared).await.unwrap();
+
+        assert_eq!(
+            bound.iter().map(|(p, _)| p.id()).collect::<Vec<_>>(),
+            vec!["wasi-blobstore-multiplexed"]
+        );
+        assert_eq!(mux.get_call_count("on_workload_item_bind"), 1);
+        assert_eq!(
+            standalone.get_call_count("on_workload_bind"),
+            0,
+            "a plain import with a default route must not also bind the standalone"
+        );
+    }
+
+    /// Labels are routed as before beside a default route: a labeled entry
+    /// and the plain one both land on the multiplexer, as one bind — and the
+    /// declared unnamed binding does not close the list of labels.
+    #[tokio::test]
+    async fn test_a_default_route_leaves_labels_where_they_were() {
+        let iface = WitInterface::from("wasi:blobstore/container");
+        let (standalone, mux, plugins) = standalone_and_multiplexer(&iface);
+
+        let mut labeled = iface.clone();
+        labeled.name = Some("tenant-a".to_string());
+        let declared = crate::plugin::PluginBindings::new().with_plugin(
+            crate::plugin::PluginBindingSet::new("wasi-blobstore-multiplexed")
+                // Only the default route: under the default `deny` the
+                // undeclared label is still allowed, as with nothing declared.
+                .with_binding(crate::plugin::bindings::UNNAMED_BINDING, Default::default()),
+        );
+        let mut workload = workload_with(vec![iface.clone(), labeled]);
+        let bound = workload.bind_plugins(&plugins, &declared).await.unwrap();
+
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].0.id(), "wasi-blobstore-multiplexed");
+        assert_eq!(standalone.get_call_count("on_workload_bind"), 0);
+        let mut seen: Vec<Option<String>> = mux
+            .bound_interfaces
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, vec![None, Some("tenant-a".to_string())]);
+    }
+
+    /// The invariant, against the REAL sync blobstore multiplexer: it is never
+    /// the default for a plain import. With no declared unnamed binding and no
+    /// `backend` on the base or on the plain entry, the plain import binds the
+    /// standalone — whatever else the operator declared. Naming a `backend` on
+    /// either is what moves it.
+    #[cfg(all(
+        feature = "wasi-blobstore",
+        feature = "wasm_component_model_implements"
+    ))]
+    #[tokio::test]
+    async fn test_the_sync_multiplexer_is_never_the_default_for_a_plain_import() {
+        use crate::plugin::wasi_blobstore::{InMemoryProvider, MultiplexedBlobstore};
+        let config = |pairs: &[(&str, &str)]| -> crate::wit::Config {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+        let set = || crate::plugin::PluginBindingSet::new("wasi-blobstore-multiplexed");
+        let iface = WitInterface::from("wasi:blobstore/container");
+        let mut with_backend = iface.clone();
+        with_backend.config = config(&[("backend", "in-memory")]);
+        let mut without_backend = iface.clone();
+        without_backend.config = config(&[("some-key", "x")]);
+
+        let cases = [
+            (
+                "nothing declared",
+                iface.clone(),
+                crate::plugin::PluginBindings::new(),
+                false,
+            ),
+            (
+                "a label with its own backend",
+                iface.clone(),
+                crate::plugin::PluginBindings::new().with_plugin(
+                    set().with_binding("tenant-a", config(&[("backend", "in-memory")])),
+                ),
+                false,
+            ),
+            (
+                "a base without a backend",
+                iface.clone(),
+                crate::plugin::PluginBindings::new()
+                    .with_plugin(set().with_base(config(&[("root", "/srv/blobs")]))),
+                false,
+            ),
+            (
+                "a plain entry without a backend",
+                without_backend,
+                crate::plugin::PluginBindings::new(),
+                false,
+            ),
+            (
+                "a base naming a backend",
+                iface.clone(),
+                crate::plugin::PluginBindings::new()
+                    .with_plugin(set().with_base(config(&[("backend", "in-memory")]))),
+                true,
+            ),
+            (
+                "a plain entry naming a backend",
+                with_backend,
+                crate::plugin::PluginBindings::new(),
+                true,
+            ),
+        ];
+        for (case, entry, declared, routed) in cases {
+            let standalone = Arc::new(MockPlugin::new(
+                "wasi-blobstore",
+                vec![iface.clone()],
+                vec![],
+            ));
+            let mux: Arc<dyn HostPlugin> =
+                Arc::new(MultiplexedBlobstore::new().with_provider(Arc::new(InMemoryProvider)));
+            let mut plugins: PluginMap = HashMap::new();
+            plugins.insert(standalone.id(), standalone.clone() as Arc<dyn HostPlugin>);
+            plugins.insert(mux.id(), mux);
+
+            let mut workload = workload_with(vec![entry]);
+            let bound = workload
+                .bind_plugins(&plugins, &declared)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            let ids: Vec<&str> = bound.iter().map(|(p, _)| p.id()).collect();
+            let expected = if routed {
+                "wasi-blobstore-multiplexed"
+            } else {
+                "wasi-blobstore"
+            };
+            assert_eq!(ids, vec![expected], "{case}");
+        }
+    }
+
+    /// A package's plain entries route together. One entry naming a backend
+    /// takes its siblings with it, so a plain `container` entry without one
+    /// does not stay with the standalone and define the package's plain
+    /// instances a second time.
+    #[tokio::test]
+    async fn test_plain_entries_of_one_package_route_together() {
+        use crate::plugin::wasi_blobstore::{InMemoryProvider, MultiplexedBlobstore};
+        let mut with_backend = WitInterface::from("wasi:blobstore/blobstore");
+        with_backend.config = [("backend".to_string(), "in-memory".to_string())]
+            .into_iter()
+            .collect();
+        let sibling = WitInterface::from("wasi:blobstore/container");
+
+        let standalone = Arc::new(MockPlugin::new(
+            "wasi-blobstore",
+            vec![WitInterface::from("wasi:blobstore/blobstore,container")],
+            vec![],
+        ));
+        let mux: Arc<dyn HostPlugin> =
+            Arc::new(MultiplexedBlobstore::new().with_provider(Arc::new(InMemoryProvider)));
+        let mut plugins: PluginMap = HashMap::new();
+        plugins.insert(standalone.id(), standalone.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(mux.id(), mux);
+
+        // Either order in the manifest.
+        for entries in [
+            vec![with_backend.clone(), sibling.clone()],
+            vec![sibling.clone(), with_backend.clone()],
+        ] {
+            let mut workload = workload_with(entries);
+            let bound = workload
+                .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
+                .await
+                .unwrap();
+            let ids: Vec<&str> = bound.iter().map(|(p, _)| p.id()).collect();
+            assert_eq!(ids, vec!["wasi-blobstore-multiplexed"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_plain_default_routes_preserve_incompatible_versions() {
+        let draft = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
+        let newer = WitInterface::from("wasi:blobstore/container@0.3.0");
+        let mux = Arc::new(
+            MockPlugin::new("draft-multiplexed", vec![draft.clone()], vec![])
+                .with_named_instance_support()
+                .routing_declared_unnamed(),
+        );
+        let standalone = Arc::new(MockPlugin::new(
+            "newer-standalone",
+            vec![newer.clone()],
+            vec![],
+        ));
+        let plugins: PluginMap = HashMap::from([
+            (mux.id(), mux.clone() as Arc<dyn HostPlugin>),
+            (standalone.id(), standalone.clone() as Arc<dyn HostPlugin>),
+        ]);
+        let declared = crate::plugin::PluginBindings::new().with_plugin(
+            crate::plugin::PluginBindingSet::new(mux.id())
+                .with_binding(crate::plugin::bindings::UNNAMED_BINDING, Default::default()),
+        );
+
+        for entries in [
+            vec![draft.clone(), newer.clone()],
+            vec![newer.clone(), draft.clone()],
+        ] {
+            let mut workload = workload_with(entries);
+            let bound = workload.bind_plugins(&plugins, &declared).await.unwrap();
+            assert_eq!(bound.len(), 2);
+        }
+        assert_eq!(mux.get_call_count("on_workload_bind"), 2);
+        assert_eq!(standalone.get_call_count("on_workload_bind"), 2);
     }
 
     /// An `(implements ..)` label declared under a plugin's `host.plugins`
@@ -8090,34 +9538,11 @@ mod tests {
     /// the two halves in different components.
     #[tokio::test]
     async fn a_component_exporting_half_an_entry_binds_the_plugin() {
-        let messaging_handler = WitInterface {
-            namespace: "wasmcloud".to_string(),
-            package: "messaging".to_string(),
-            interfaces: ["handler".to_string()].into_iter().collect(),
-            version: Some(semver::Version::parse("0.2.0").unwrap()),
-            config: Default::default(),
-            name: None,
-        };
+        let messaging_handler = WitInterface::from("wasmcloud:messaging/handler@0.2.0");
 
-        let messaging_consumer = WitInterface {
-            namespace: "wasmcloud".to_string(),
-            package: "messaging".to_string(),
-            interfaces: ["consumer".to_string(), "types".to_string()]
-                .into_iter()
-                .collect(),
-            version: Some(semver::Version::parse("0.2.0").unwrap()),
-            config: Default::default(),
-            name: None,
-        };
+        let messaging_consumer = WitInterface::from("wasmcloud:messaging/consumer,types@0.2.0");
 
-        let logging = WitInterface {
-            namespace: "wasi".to_string(),
-            package: "logging".to_string(),
-            interfaces: ["logging".to_string()].into_iter().collect(),
-            version: Some(semver::Version::parse("0.1.0-draft").unwrap()),
-            config: Default::default(),
-            name: None,
-        };
+        let logging = WitInterface::from("wasi:logging/logging@0.1.0-draft");
 
         let messaging_plugin = Arc::new(MockPlugin::new(
             "messaging-plugin",
@@ -8151,16 +9576,7 @@ mod tests {
             None,
             components,
             vec![
-                WitInterface {
-                    namespace: "wasmcloud".to_string(),
-                    package: "messaging".to_string(),
-                    interfaces: ["consumer".to_string(), "handler".to_string()]
-                        .into_iter()
-                        .collect(),
-                    version: Some(semver::Version::parse("0.2.0").unwrap()),
-                    config: Default::default(),
-                    name: None,
-                },
+                WitInterface::from("wasmcloud:messaging/consumer,handler@0.2.0"),
                 logging,
             ],
         );
@@ -8185,14 +9601,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_plugin_single_service() {
-        let logging_interface = WitInterface {
-            namespace: "wasi".to_string(),
-            package: "logging".to_string(),
-            interfaces: ["logging".to_string()].into_iter().collect(),
-            version: Some(semver::Version::parse("0.1.0-draft").unwrap()),
-            config: Default::default(),
-            name: None,
-        };
+        let logging_interface = WitInterface::from("wasi:logging/logging@0.1.0-draft");
 
         let plugin = Arc::new(MockPlugin::new(
             "logging-plugin",
@@ -8238,8 +9647,8 @@ mod tests {
             package: "keyvalue".to_string(),
             interfaces: ["store".to_string()].into_iter().collect(),
             version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
-            config: Default::default(),
             name: name.map(String::from),
+            ..Default::default()
         }
     }
 
@@ -8315,6 +9724,41 @@ mod tests {
         );
     }
 
+    /// Declaring the unnamed binding is declaring the plain-import default, not
+    /// a name the plugin routes, so it does not license a second binding on a
+    /// plugin that serves a single instance.
+    #[tokio::test]
+    async fn test_a_declared_unnamed_binding_does_not_license_named_entries() {
+        let plugin = Arc::new(MockPlugin::new(
+            "keyvalue-plugin",
+            vec![],
+            vec![keyvalue_interface(None)],
+        ));
+        let plugins = HashMap::from([(plugin.id(), plugin.clone() as Arc<dyn HostPlugin>)]);
+        let declared = crate::plugin::PluginBindings::new().with_plugin(
+            crate::plugin::PluginBindingSet::new("keyvalue-plugin")
+                .with_binding(crate::plugin::bindings::UNNAMED_BINDING, Default::default()),
+        );
+
+        let mut workload = UnresolvedWorkload::new(
+            "test-workload-id".to_string(),
+            "test-workload".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![create_test_component("component1")],
+            vec![keyvalue_interface(None), keyvalue_interface(Some("cache"))],
+        );
+
+        let err = match workload.bind_plugins(&plugins, &declared).await {
+            Ok(_) => panic!("the unnamed binding is not a name this plugin routes"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("does not support named instances") && err.contains("cache"),
+            "got: {err}"
+        );
+    }
+
     /// Plugins bind in id order, so a refusal partway through leaves earlier
     /// ones holding state — a connection, a subscription — for a workload that
     /// never deploys.
@@ -8362,6 +9806,98 @@ mod tests {
             1,
             "the plugin bound before the refusal must be unbound"
         );
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_label_does_not_disable_routing_for_another_package() {
+        use crate::plugin::{PluginBindingSet, PluginBindings, WorkloadConfigPolicy};
+
+        let other = WitInterface::from("acme:other/service");
+        let plugin = Arc::new(
+            MockPlugin::new(
+                "keyvalue-plugin",
+                vec![],
+                vec![keyvalue_interface(None), other.clone()],
+            )
+            .owning(&["prefix"]),
+        );
+        let plugins = HashMap::from([(plugin.id(), plugin.clone() as Arc<dyn HostPlugin>)]);
+        let declared = PluginBindings::new().with_plugin(
+            PluginBindingSet::new(plugin.id())
+                .with_binding("", [("prefix", "tenant-a:")].into_iter().collect())
+                .with_binding("cache", Default::default())
+                .with_workload_config(WorkloadConfigPolicy::Warn),
+        );
+        let importer = component_from_wat(
+            "importer",
+            r#"(component (import "wasi:keyvalue/store@0.2.0-draft" (instance)))"#,
+        );
+        let mut workload = UnresolvedWorkload::new(
+            "test-workload",
+            "test-workload",
+            "test",
+            None,
+            vec![importer],
+            vec![
+                keyvalue_interface(None),
+                keyvalue_interface(Some("cache")),
+                WitInterface {
+                    name: Some("other".into()),
+                    ..other
+                },
+            ],
+        );
+        workload
+            .bind_plugins(&plugins, &declared)
+            .await
+            .expect("a lone label in another package needs no routing");
+        assert_eq!(plugin.get_call_count("on_workload_bind"), 1);
+    }
+
+    #[tokio::test]
+    async fn restricted_unnamed_binding_cannot_share_one_backend_with_an_undeclared_label() {
+        use crate::plugin::{PluginBindingSet, PluginBindings, WorkloadConfigPolicy};
+
+        for named_declaration in [false, true] {
+            for policy in [WorkloadConfigPolicy::Deny, WorkloadConfigPolicy::Warn] {
+                let plugin = Arc::new(
+                    MockPlugin::new("keyvalue-plugin", vec![], vec![keyvalue_interface(None)])
+                        .owning(&["prefix"]),
+                );
+                let plugins = HashMap::from([(plugin.id(), plugin.clone() as Arc<dyn HostPlugin>)]);
+                let mut set = PluginBindingSet::new(plugin.id())
+                    .with_binding("", [("prefix", "tenant-a:")].into_iter().collect())
+                    .with_workload_config(policy);
+                if named_declaration {
+                    set = set.with_binding("declared", Default::default());
+                }
+                let importer = component_from_wat(
+                    "importer",
+                    r#"(component (import "wasi:keyvalue/store@0.2.0-draft" (instance)))"#,
+                );
+                let mut workload = UnresolvedWorkload::new(
+                    "test-workload",
+                    "test-workload",
+                    "test",
+                    None,
+                    vec![importer],
+                    vec![keyvalue_interface(None), keyvalue_interface(Some("x"))],
+                );
+                let err = workload
+                    .bind_plugins(&plugins, &PluginBindings::new().with_plugin(set))
+                    .await
+                    .err()
+                    .expect("an undeclared label cannot share a restricted backend");
+                let message = format!("{err:#}");
+                let expected = if policy == WorkloadConfigPolicy::Deny {
+                    "carries restrictions"
+                } else {
+                    "does not support named instances"
+                };
+                assert!(message.contains(expected), "got: {message}");
+                assert_eq!(plugin.get_call_count("on_workload_bind"), 0);
+            }
+        }
     }
 
     /// A lone name is one binding: it selects the operator's declaration for
@@ -8505,14 +10041,7 @@ mod tests {
     /// Existing unnamed entries -> no change in behavior
     #[tokio::test]
     async fn test_unnamed_interfaces_backwards_compatible() {
-        let iface = WitInterface {
-            namespace: "wasi".to_string(),
-            package: "blobstore".to_string(),
-            interfaces: ["container".to_string()].into_iter().collect(),
-            version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
-            config: Default::default(),
-            name: None,
-        };
+        let iface = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
 
         let plugin = Arc::new(MockPlugin::new(
             "blobstore-plugin",
@@ -8730,6 +10259,558 @@ mod tests {
 
         assert_eq!(bound.len(), 1);
         assert_eq!(plugin.get_call_count("on_workload_item_bind"), 1);
+    }
+
+    /// Skipping a plugin-bound import is per import, not per interface: the
+    /// same importer's label naming one of the two siblings still links to
+    /// that sibling, while its unlabelled import stays with the plugin.
+    #[tokio::test]
+    async fn a_plugin_bound_import_leaves_a_labelled_sibling_link_in_place() {
+        let importer = func_marker_importer("importer", &[MARKER, "exporter-a"]);
+        let importer_id: Arc<str> = Arc::from(importer.id());
+        let exporter_a = func_marker_exporter("exporter-a");
+        let exporter_b = func_marker_exporter("exporter-b");
+        let exporter_a_id: Arc<str> = Arc::from(exporter_a.id());
+        let exporter_b_id: Arc<str> = Arc::from(exporter_b.id());
+
+        let workload = marker_workload(vec![importer, exporter_a, exporter_b]);
+        let resolved = resolve_marker_workload(workload, Some(&marker_plugin()))
+            .await
+            .expect("the unlabelled import is the plugin's and the label settles the other");
+
+        let components = resolved.components();
+        let components = components.read().await;
+        let importer = components.get(&importer_id).expect("importer is resolved");
+        assert!(importer.metadata.plugin_bound_instances.contains(MARKER));
+        assert!(importer.linked_components.contains(&exporter_a_id));
+        assert!(!importer.linked_components.contains(&exporter_b_id));
+    }
+
+    /// A workload, the plugins serving it, the importer's id, and the ids of
+    /// the siblings it might link to.
+    type PluginFixture<E> = (
+        UnresolvedWorkload,
+        HashMap<&'static str, Arc<dyn HostPlugin>>,
+        Arc<str>,
+        E,
+    );
+
+    /// An importer of MARKER's function under the interface name `import`,
+    /// beside two siblings exporting it under the same name, in a workload
+    /// whose one entry is `entry`. The plugin serves `entry` too.
+    fn versioned_marker_workload(import: &str, entry: &str) -> PluginFixture<HashSet<Arc<str>>> {
+        let importer = component_from_wat(
+            "importer",
+            &format!(r#"(component (import "{import}" (instance (export "f" (func)))))"#),
+        );
+        let importer_id: Arc<str> = Arc::from(importer.id());
+        let exporter = |name: &str| {
+            component_from_wat(
+                name,
+                &format!(
+                    r#"(component
+                        (core module $m (func (export "f")))
+                        (core instance $i (instantiate $m))
+                        (func $f (canon lift (core func $i "f")))
+                        (instance $marker (export "f" (func $f)))
+                        (export "{import}" (instance $marker)))"#
+                ),
+            )
+        };
+        let exporter_a = exporter("exporter-a");
+        let exporter_b = exporter("exporter-b");
+        let exporter_ids = [exporter_a.id(), exporter_b.id()]
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        let workload = UnresolvedWorkload::new(
+            "versioned".to_string(),
+            "versioned".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![importer, exporter_a, exporter_b],
+            vec![WitInterface::from(entry)],
+        );
+        let plugin = Arc::new(MockPlugin::new(
+            "marker-plugin",
+            vec![WitInterface::from(entry)],
+            vec![],
+        ));
+        let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
+        (workload, plugins, importer_id, exporter_ids)
+    }
+
+    async fn assert_versioned_import_stays_with_the_plugin(import: &str, entry: &str) {
+        let (workload, plugins, importer_id, exporter_ids) =
+            versioned_marker_workload(import, entry);
+        let resolved = resolve_marker_workload(workload, Some(&plugins))
+            .await
+            .unwrap_or_else(|e| panic!("entry `{entry}` serves import `{import}`: {e:#}"));
+        let components = resolved.components();
+        let components = components.read().await;
+        let importer = components.get(&importer_id).expect("importer is resolved");
+        assert!(
+            !importer.metadata.plugin_bound_instances.is_empty(),
+            "the plugin holds the import"
+        );
+        assert!(
+            importer.linked_components.is_disjoint(&exporter_ids),
+            "a plugin-bound import must not also link to a sibling exporter"
+        );
+    }
+
+    /// The entry pins no version and the import does: binding matches them,
+    /// so resolve must treat the import as the plugin's too.
+    #[tokio::test]
+    async fn a_versionless_entry_holds_a_versioned_import() {
+        assert_versioned_import_stays_with_the_plugin(MARKER, "test:probe/marker").await;
+    }
+
+    /// The entry and the import name semver-compatible but different versions
+    /// of the same interface.
+    #[tokio::test]
+    async fn an_entry_holds_an_import_at_a_compatible_version() {
+        assert_versioned_import_stays_with_the_plugin("test:probe/marker@0.1.1", MARKER).await;
+    }
+
+    /// An importer that exports half of the entry keeps the entry, so the
+    /// plugin binds its import of the other half, at a compatible version of
+    /// the entry's. One sibling exporting that import at its exact version
+    /// still serves it, as it does without the plugin; two siblings are the
+    /// ambiguity the plugin's binding resolves, so the plugin holds it and
+    /// the importer links to neither.
+    #[tokio::test]
+    async fn a_compatible_version_import_stays_with_its_one_sibling() {
+        const X: &str = "test:probe/x@0.1.1";
+        const Y: &str = "test:probe/y@0.1.1";
+        for exporters in [1, 2] {
+            let importer = component_from_wat(
+                "importer",
+                &format!(
+                    r#"(component
+                        (import "{X}" (instance (export "f" (func))))
+                        (instance $y)
+                        (export "{Y}" (instance $y)))"#
+                ),
+            );
+            let importer_id: Arc<str> = Arc::from(importer.id());
+            let mut components = vec![importer];
+            let mut exporter_ids = HashSet::new();
+            for index in 0..exporters {
+                let exporter = component_from_wat(
+                    &format!("exporter-{index}"),
+                    &format!(
+                        r#"(component
+                            (core module $m (func (export "f")))
+                            (core instance $i (instantiate $m))
+                            (func $f (canon lift (core func $i "f")))
+                            (instance $x (export "f" (func $f)))
+                            (export "{X}" (instance $x)))"#
+                    ),
+                );
+                exporter_ids.insert(Arc::<str>::from(exporter.id()));
+                components.push(exporter);
+            }
+            let entry = WitInterface::from("test:probe/x,y@0.1.0");
+            let workload = UnresolvedWorkload::new(
+                "half".to_string(),
+                "half".to_string(),
+                "test-namespace".to_string(),
+                None,
+                components,
+                vec![entry.clone()],
+            );
+            let plugin = Arc::new(MockPlugin::new("xy-plugin", vec![entry], vec![]));
+            let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
+            let resolved = resolve_marker_workload(workload, Some(&plugins))
+                .await
+                .unwrap_or_else(|e| panic!("{exporters} exporter(s): {e:#}"));
+            let components = resolved.components();
+            let components = components.read().await;
+            let importer = components.get(&importer_id).expect("importer is resolved");
+            let held = importer.metadata.plugin_bound_instances.contains(X);
+            let linked = !importer.linked_components.is_disjoint(&exporter_ids);
+            if exporters == 1 {
+                assert!(!held && linked, "one exporter keeps the import");
+            } else {
+                assert!(held && !linked, "the plugin holds an ambiguous import");
+            }
+        }
+    }
+
+    /// A workload of one importer of every interface in `imports` and one
+    /// sibling per `(name, interface)` in `exporters`, each import and export
+    /// carrying a function `f` so a link is recorded. The workload's one entry
+    /// is `entry`, and a plugin whose world is `plugin_world` serves it.
+    fn package_wide_workload(
+        entry: &str,
+        plugin_world: &str,
+        imports: &[&str],
+        exporters: &[(&str, &str)],
+    ) -> PluginFixture<HashMap<String, Arc<str>>> {
+        let importer = component_from_wat(
+            "importer",
+            &format!(
+                "(component {})",
+                imports
+                    .iter()
+                    .map(|i| format!(r#"(import "{i}" (instance (export "f" (func))))"#))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        );
+        let importer_id: Arc<str> = Arc::from(importer.id());
+        let mut components = vec![importer];
+        let mut exporter_ids = HashMap::new();
+        for (name, interface) in exporters {
+            let exporter = component_from_wat(
+                name,
+                &format!(
+                    r#"(component
+                        (core module $m (func (export "f")))
+                        (core instance $i (instantiate $m))
+                        (func $f (canon lift (core func $i "f")))
+                        (instance $x (export "f" (func $f)))
+                        (export "{interface}" (instance $x)))"#
+                ),
+            );
+            exporter_ids.insert(name.to_string(), Arc::from(exporter.id()));
+            components.push(exporter);
+        }
+        let workload = UnresolvedWorkload::new(
+            "package-wide".to_string(),
+            "package-wide".to_string(),
+            "test-namespace".to_string(),
+            None,
+            components,
+            vec![WitInterface::from(entry)],
+        );
+        let plugin = Arc::new(MockPlugin::new(
+            "marker-plugin",
+            vec![WitInterface::from(plugin_world)],
+            vec![],
+        ));
+        let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
+        (workload, plugins, importer_id, exporter_ids)
+    }
+
+    /// An entry naming a package and no interface binds the whole package, so
+    /// an import the plugin serves of an interface two siblings export is the
+    /// plugin's, not an ambiguity. Versioned and versionless entries alike.
+    #[tokio::test]
+    async fn a_package_wide_entry_holds_an_import_in_its_package() {
+        for entry in ["test:probe@0.1.0", "test:probe"] {
+            let (workload, plugins, importer_id, exporter_ids) = package_wide_workload(
+                entry,
+                MARKER,
+                &[MARKER],
+                &[("exporter-a", MARKER), ("exporter-b", MARKER)],
+            );
+            let resolved = resolve_marker_workload(workload, Some(&plugins))
+                .await
+                .unwrap_or_else(|e| panic!("entry `{entry}` holds the import: {e:#}"));
+            let components = resolved.components();
+            let components = components.read().await;
+            let importer = components.get(&importer_id).expect("importer is resolved");
+            assert!(
+                importer.metadata.plugin_bound_instances.contains(MARKER),
+                "entry `{entry}`: the plugin holds the import"
+            );
+            for id in exporter_ids.values() {
+                assert!(
+                    !importer.linked_components.contains(id),
+                    "entry `{entry}`: a plugin-bound import must not also link to a sibling"
+                );
+            }
+        }
+    }
+
+    /// The importer exporting the interface itself makes a second exporter
+    /// in the link step's export map, so one sibling beside it is not an
+    /// unambiguous provider: the plugin holds the import and the workload
+    /// resolves instead of being refused as ambiguous.
+    #[tokio::test]
+    async fn a_package_wide_entry_holds_an_import_its_importer_also_exports() {
+        let importer = component_from_wat(
+            "importer",
+            &format!(
+                r#"(component
+                    (import "{MARKER}" (instance (export "f" (func))))
+                    (core module $m (func (export "f")))
+                    (core instance $i (instantiate $m))
+                    (func $f (canon lift (core func $i "f")))
+                    (instance $own (export "f" (func $f)))
+                    (export "{MARKER}" (instance $own)))"#
+            ),
+        );
+        let importer_id: Arc<str> = Arc::from(importer.id());
+        let sibling = component_from_wat(
+            "sibling",
+            &format!(
+                r#"(component
+                    (core module $m (func (export "f")))
+                    (core instance $i (instantiate $m))
+                    (func $f (canon lift (core func $i "f")))
+                    (instance $x (export "f" (func $f)))
+                    (export "{MARKER}" (instance $x)))"#
+            ),
+        );
+        let sibling_id: Arc<str> = Arc::from(sibling.id());
+        let workload = UnresolvedWorkload::new(
+            "self-export".to_string(),
+            "self-export".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![importer, sibling],
+            vec![WitInterface::from("test:probe@0.1.0")],
+        );
+        let plugin = Arc::new(MockPlugin::new(
+            "marker-plugin",
+            vec![WitInterface::from(MARKER)],
+            vec![],
+        ));
+        let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
+        let resolved = resolve_marker_workload(workload, Some(&plugins))
+            .await
+            .expect("the plugin holds the import, so the two exporters are not ambiguous");
+        let components = resolved.components();
+        let components = components.read().await;
+        let importer = components.get(&importer_id).expect("importer is resolved");
+        assert!(importer.metadata.plugin_bound_instances.contains(MARKER));
+        assert!(!importer.linked_components.contains(&sibling_id));
+    }
+
+    /// A package-wide entry does not take an import away from the one sibling
+    /// that exports it, and does not hold an interface its plugin does not
+    /// serve: the importer links to the sibling in both cases, and two
+    /// siblings exporting an interface the plugin does not serve are still
+    /// refused as ambiguous.
+    #[tokio::test]
+    async fn a_package_wide_entry_leaves_a_sibling_its_import() {
+        const OTHER: &str = "test:probe/other@0.1.0";
+        for (entry, plugin_world) in [
+            ("test:probe@0.1.0", MARKER),
+            ("test:probe", MARKER),
+            ("test:probe@0.1.0", OTHER),
+        ] {
+            let (workload, plugins, importer_id, exporter_ids) = package_wide_workload(
+                entry,
+                plugin_world,
+                &[MARKER, OTHER],
+                &[("exporter", MARKER)],
+            );
+            let resolved = resolve_marker_workload(workload, Some(&plugins))
+                .await
+                .unwrap_or_else(|e| panic!("entry `{entry}`, plugin `{plugin_world}`: {e:#}"));
+            let components = resolved.components();
+            let components = components.read().await;
+            let importer = components.get(&importer_id).expect("importer is resolved");
+            assert!(
+                !importer.metadata.plugin_bound_instances.contains(MARKER),
+                "entry `{entry}`, plugin `{plugin_world}`: the sibling keeps the import"
+            );
+            assert!(
+                importer
+                    .linked_components
+                    .contains(&exporter_ids["exporter"]),
+                "entry `{entry}`, plugin `{plugin_world}`: the import links to its one exporter"
+            );
+        }
+
+        // A second sibling at a compatible but different version is not a
+        // second exporter of the import's exact name, so the link is unchanged.
+        let (workload, plugins, importer_id, exporter_ids) = package_wide_workload(
+            "test:probe@0.1.0",
+            MARKER,
+            &[MARKER],
+            &[
+                ("exporter", MARKER),
+                ("compatible", "test:probe/marker@0.1.1"),
+            ],
+        );
+        let resolved = resolve_marker_workload(workload, Some(&plugins))
+            .await
+            .unwrap_or_else(|e| panic!("a compatible second exporter: {e:#}"));
+        let components = resolved.components();
+        let components = components.read().await;
+        let importer = components.get(&importer_id).expect("importer is resolved");
+        assert!(
+            importer
+                .linked_components
+                .contains(&exporter_ids["exporter"]),
+            "the import links to the sibling exporting its exact version"
+        );
+        drop(components);
+
+        let (workload, plugins, _, _) = package_wide_workload(
+            "test:probe@0.1.0",
+            OTHER,
+            &[MARKER, OTHER],
+            &[("exporter-a", MARKER), ("exporter-b", MARKER)],
+        );
+        let Err(err) = resolve_marker_workload(workload, Some(&plugins)).await else {
+            panic!("two exporters of an interface the plugin does not serve");
+        };
+        assert!(
+            format!("{err:#}").contains("exported by multiple components"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// The inverse: a package-wide entry covers only its own package at a
+    /// compatible version. An import of another package beside it, or of the
+    /// same package at an incompatible version, still links to its one
+    /// exporter, and is still refused when two siblings export it.
+    #[tokio::test]
+    async fn a_package_wide_entry_leaves_other_packages_alone() {
+        for (entry, other) in [
+            ("test:probe@0.1.0", "test:other/api@0.1.0"),
+            ("test:probe", "test:other/api@0.1.0"),
+            ("test:probe@0.1.0", "test:probe/marker@0.2.0"),
+        ] {
+            let (workload, plugins, importer_id, exporter_ids) =
+                package_wide_workload(entry, MARKER, &[MARKER, other], &[("other", other)]);
+            let resolved = resolve_marker_workload(workload, Some(&plugins))
+                .await
+                .unwrap_or_else(|e| panic!("entry `{entry}`: {e:#}"));
+            let components = resolved.components();
+            let components = components.read().await;
+            let importer = components.get(&importer_id).expect("importer is resolved");
+            assert!(
+                importer.linked_components.contains(&exporter_ids["other"]),
+                "entry `{entry}`: `{other}` is outside the binding and still links to its exporter"
+            );
+
+            let (workload, plugins, _, _) = package_wide_workload(
+                entry,
+                MARKER,
+                &[MARKER, other],
+                &[("other-a", other), ("other-b", other)],
+            );
+            let Err(err) = resolve_marker_workload(workload, Some(&plugins)).await else {
+                panic!("entry `{entry}`: two exporters of `{other}`, outside the binding");
+            };
+            assert!(
+                format!("{err:#}").contains("exported by multiple components"),
+                "entry `{entry}`: unexpected error: {err:#}"
+            );
+        }
+    }
+
+    /// A binding is held under the names the component imports the entry by.
+    /// A package-wide entry holds every unlabelled import in the package at a
+    /// compatible version that the plugin serves and no single sibling
+    /// exports, and nothing in another package, at an incompatible version,
+    /// or under a label. A labelled entry is held by its label only.
+    #[test]
+    fn a_binding_records_the_imports_it_covers() {
+        const OTHER: &str = "test:probe/other@0.1.3";
+        const SIBLING: &str = "test:probe/sibling@0.1.0";
+        let component = implements_component_from_wat(
+            "importer",
+            &format!(
+                r#"(component
+                    (import "{MARKER}" (instance))
+                    (import "{OTHER}" (instance))
+                    (import "{SIBLING}" (instance))
+                    (import "test:probe/marker@0.2.0" (instance))
+                    (import "test:other/marker@0.1.0" (instance))
+                    (import "primary" (implements "{MARKER}") (instance)))"#
+            ),
+        );
+        let sibling_world = WitWorld {
+            imports: HashSet::new(),
+            exports: HashSet::from([WitInterface::from(SIBLING)]),
+        };
+        let component_worlds = vec![(Arc::from("sibling-id"), Arc::from("sibling"), sibling_world)];
+        let serves_all = WitWorld {
+            imports: HashSet::from([WitInterface::from("test:probe/marker,other,sibling")]),
+            exports: HashSet::new(),
+        };
+        let serves_marker = WitWorld {
+            imports: HashSet::from([WitInterface::from("test:probe/marker")]),
+            exports: HashSet::new(),
+        };
+        let names = |entry: WitInterface, plugin_world: &WitWorld| {
+            component
+                .plugin_bound_import_names(&entry, plugin_world, &component_worlds)
+                .into_iter()
+                .collect::<HashSet<_>>()
+        };
+
+        assert_eq!(
+            names(WitInterface::from("test:probe@0.1.0"), &serves_all),
+            HashSet::from([MARKER.to_string(), OTHER.to_string()])
+        );
+        assert_eq!(
+            names(WitInterface::from("test:probe"), &serves_all),
+            HashSet::from([
+                MARKER.to_string(),
+                OTHER.to_string(),
+                "test:probe/marker@0.2.0".to_string(),
+            ])
+        );
+        assert_eq!(
+            names(WitInterface::from("test:probe@0.1.0"), &serves_marker),
+            HashSet::from([MARKER.to_string()])
+        );
+
+        let mut labelled = WitInterface::from("test:probe@0.1.0");
+        labelled.name = Some("primary".to_string());
+        assert_eq!(
+            names(labelled, &serves_all),
+            HashSet::from(["primary".to_string()])
+        );
+
+        assert_eq!(
+            names(WitInterface::from("test:probe/marker@0.1.0"), &serves_all),
+            HashSet::from([MARKER.to_string()])
+        );
+        assert_eq!(
+            names(WitInterface::from("test:probe/marker@0.1.1"), &serves_all),
+            HashSet::from([MARKER.to_string(), "test:probe/marker@0.1.1".to_string()])
+        );
+
+        // An interface the plugin only calls on a workload is not one it serves.
+        let calls_marker = WitWorld {
+            imports: HashSet::new(),
+            exports: HashSet::from([WitInterface::from("test:probe/marker")]),
+        };
+        assert_eq!(
+            names(WitInterface::from("test:probe@0.1.0"), &calls_marker),
+            HashSet::new()
+        );
+
+        // A versionless entry holds an import only at a version the plugin
+        // serves, beside the entry's own name.
+        let serves_marker_0_1 = WitWorld {
+            imports: HashSet::from([WitInterface::from(MARKER)]),
+            exports: HashSet::new(),
+        };
+        assert_eq!(
+            names(WitInterface::from("test:probe/marker"), &serves_marker_0_1),
+            HashSet::from([MARKER.to_string(), "test:probe/marker".to_string()])
+        );
+
+        // A sibling exporting a compatible but different version is not the
+        // exporter the link step would find for the import's exact name.
+        let compatible_sibling = vec![(
+            Arc::from("sibling-id"),
+            Arc::from("sibling"),
+            WitWorld {
+                imports: HashSet::new(),
+                exports: HashSet::from([WitInterface::from("test:probe/other@0.1.0")]),
+            },
+        )];
+        assert!(
+            component
+                .plugin_bound_import_names(
+                    &WitInterface::from("test:probe@0.1.0"),
+                    &serves_all,
+                    &compatible_sibling,
+                )
+                .contains(&OTHER.to_string())
+        );
     }
 
     fn served_within_workload_fixture(
@@ -9129,4 +11210,4 @@ mod contract_tests;
 #[allow(clippy::unwrap_used)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "workload_runtime_tests.rs"]
-mod runtime_tests;
+pub(super) mod runtime_tests;

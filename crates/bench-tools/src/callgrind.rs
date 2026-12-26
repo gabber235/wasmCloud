@@ -1,5 +1,5 @@
 //! Parser for valgrind's `callgrind.out` output — pulls instruction counts
-//! out of the trailing `events:` / `summary:` lines.
+//! out of the `events:` / `totals:` lines, with a `summary:` fallback.
 //!
 //! gungraun invokes valgrind
 //! with `--tool=callgrind`, which writes per bench a tree under
@@ -15,7 +15,7 @@
 //! Older gungraun/iai-callgrind versions wrote a single `callgrind.out` per
 //! bench dir; current versions split it into one file per `(thread, part)`,
 //! e.g. `callgrind.cold_invocation.p2.t1.p1.out`. Idle secondary threads
-//! still emit a file whose `summary:` is `0`, so a bench's true `Ir` is the
+//! still emit a file whose `totals:` is `0`, so a bench's true `Ir` is the
 //! **sum** across all of its files. We match both layouts (`callgrind.*.out`)
 //! and sum per bench directory — see [`walk`].
 //!
@@ -23,16 +23,15 @@
 //! across the gungraun rename — so this parser's name stays `callgrind`
 //! rather than tracking the upstream crate.
 //!
-//! callgrind.out itself ends with two lines whose format is set by valgrind
-//! and very stable:
+//! The event order and final totals use Valgrind's file format:
 //!
 //! ```text
 //! events: Ir Dr Dw I1mr D1mr ILmr DLmr
-//! summary: 12345 6789 1234 ...
+//! totals: 12345 6789 1234 ...
 //! ```
 //!
 //! We read those two lines, look up the column index of `Ir`, and pull the
-//! corresponding number out of `summary:`. That's the metric we report —
+//! corresponding number out of `totals:`. That's the metric we report —
 //! instruction reads, i.e. total instructions executed.
 
 use std::collections::BTreeMap;
@@ -47,8 +46,47 @@ pub struct Row {
     pub group: String,
     /// `<function>.<id>` — the per-bench identity.
     pub param: String,
-    /// Instruction count (`Ir`).
+    /// Median instruction count (`Ir`) before normalization.
     pub ir: u64,
+    /// Sorted process samples, each summed across all threads and parts.
+    pub sample_ir: Vec<u64>,
+}
+
+impl Row {
+    pub fn value(&self) -> f64 {
+        self.ir as f64 / requests_per_sample(&self.param) as f64
+    }
+
+    pub fn sample_values(&self) -> impl Iterator<Item = f64> + '_ {
+        let requests = requests_per_sample(&self.param) as f64;
+        self.sample_ir.iter().map(move |ir| *ir as f64 / requests)
+    }
+}
+
+/// Batched hot paths have distinct identities from historical single calls.
+pub fn requests_per_sample(param: &str) -> u64 {
+    match param.split('.').next() {
+        Some("hot_invocation_batch32" | "hot_service_batch32" | "service_to_component_batch32") => {
+            32
+        }
+        _ => 1,
+    }
+}
+
+pub fn metric(param: &str) -> &'static str {
+    if requests_per_sample(param) > 1 {
+        "Ir_per_request"
+    } else {
+        "Ir"
+    }
+}
+
+pub fn unit(param: &str) -> &'static str {
+    if requests_per_sample(param) > 1 {
+        "instructions/request"
+    } else {
+        "instructions"
+    }
 }
 
 /// Walk `gungraun_dir`, returning one [`Row`] per bench `(group, param)`.
@@ -56,13 +94,14 @@ pub struct Row {
 /// A bench emits several callgrind output files — one per `(thread, part)`,
 /// named `callgrind.<id>.t<thread>.p<part>.out` (older versions wrote a
 /// single `callgrind.out`). A bench's `Ir` is the **sum** across all of its
-/// files, since idle secondary threads still write a `summary: 0` file. We
-/// therefore group by the containing directory — which uniquely identifies
-/// one `(group, param)` bench — and sum.
+/// files, since idle secondary threads still write a `totals: 0` file. We
+/// therefore sum by containing directory before grouping repeated directories
+/// by `(group, param)` as independent samples. The row retains those samples
+/// and their median; thread files never become separate samples.
 ///
 /// Every accepted file is logged to stderr as
 /// `bench-tools callgrind: <path> Ir=<ir>`, and every emitted bench as
-/// `bench-tools callgrind: (<group>, <param>) Ir=<ir>`, so an operator can
+/// `bench-tools callgrind: (<group>, <param>) Ir=[<samples>]; median=<ir>`, so an operator can
 /// audit exactly which files contributed — because we derive `(group, param)`
 /// from path components, a stray `callgrind.*.out` in the tree (e.g. leftover
 /// from manual debugging) would otherwise silently appear as a real row.
@@ -91,13 +130,26 @@ pub fn walk(gungraun_dir: &Path) -> Result<Vec<Row>> {
         *totals.entry(dir.to_path_buf()).or_insert(0) += ir;
     }
 
-    let mut rows = Vec::new();
+    let mut samples: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
     for (dir, ir) in totals {
         let Some((group, param)) = group_param_from_dir(gungraun_dir, &dir) else {
             continue;
         };
-        eprintln!("bench-tools callgrind: ({group}, {param}) Ir={ir}");
-        rows.push(Row { group, param, ir });
+        samples.entry((group, param)).or_default().push(ir);
+    }
+    let mut rows = Vec::new();
+    for ((group, param), mut sample_ir) in samples {
+        sample_ir.sort_unstable();
+        let Some(ir) = sample_ir.get(sample_ir.len() / 2).copied() else {
+            continue;
+        };
+        eprintln!("bench-tools callgrind: ({group}, {param}) Ir={sample_ir:?}; median={ir}");
+        rows.push(Row {
+            group,
+            param,
+            ir,
+            sample_ir,
+        });
     }
     Ok(rows)
 }
@@ -131,34 +183,41 @@ fn group_param_from_dir(gungraun_dir: &Path, dir: &Path) -> Option<(String, Stri
     Some(((*group).to_string(), (*param).to_string()))
 }
 
-/// Return the `Ir` column of the `summary:` line, looked up by index in
-/// the `events:` line. `None` if either line is missing or `Ir` isn't
-/// among the events (callgrind was invoked with a different event set).
+/// Return `Ir` from the final `totals:` line, falling back to `summary:`
+/// for older files. Client requests can leave `summary:` stale.
 pub fn read_ir(path: &Path) -> Result<Option<u64>> {
     use std::io::{BufRead, BufReader};
 
     let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut events: Option<Vec<String>> = None;
     let mut summary: Option<Vec<String>> = None;
+    let mut totals: Option<Vec<String>> = None;
     for line in BufReader::new(f).lines() {
         let line = line.with_context(|| format!("read {}", path.display()))?;
         if let Some(rest) = line.strip_prefix("events: ") {
             events = Some(rest.split_whitespace().map(String::from).collect());
         } else if let Some(rest) = line.strip_prefix("summary: ") {
             summary = Some(rest.split_whitespace().map(String::from).collect());
+        } else if let Some(rest) = line.strip_prefix("totals: ") {
+            totals = Some(rest.split_whitespace().map(String::from).collect());
         }
     }
-    let (Some(events), Some(summary)) = (events, summary) else {
+    let source = if totals.is_some() {
+        "totals"
+    } else {
+        "summary"
+    };
+    let (Some(events), Some(counts)) = (events, totals.or(summary)) else {
         return Ok(None);
     };
     let Some(idx) = events.iter().position(|e| e == "Ir") else {
         return Ok(None);
     };
-    let Some(s) = summary.get(idx) else {
+    let Some(s) = counts.get(idx) else {
         return Ok(None);
     };
     Ok(Some(s.parse().with_context(|| {
-        format!("summary[{idx}] = {s:?} in {}", path.display())
+        format!("{source}[{idx}] = {s:?} in {}", path.display())
     })?))
 }
 
@@ -196,6 +255,20 @@ mod tests {
         )?;
         assert_eq!(read_ir(&path)?, Some(456));
         fs::write(&path, "events: Ir\nsummary: 0\n")?;
+        assert_eq!(read_ir(&path)?, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn final_totals_override_a_stale_summary_after_client_requests() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("callgrind.out");
+        fs::write(
+            &path,
+            "events: Dr Ir Dw\nsummary: 1 0 2\ntotals: 3 123 4\ntotals: 5 456 6\n",
+        )?;
+        assert_eq!(read_ir(&path)?, Some(456));
+        fs::write(&path, "events: Ir\nsummary: 999\ntotals: 0\n")?;
         assert_eq!(read_ir(&path)?, Some(0));
         Ok(())
     }

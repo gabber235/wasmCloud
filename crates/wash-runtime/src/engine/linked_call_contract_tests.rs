@@ -299,6 +299,8 @@ fn template(engine: &crate::engine::Engine, id: &str) -> ComponentCtxTemplate {
     ComponentCtxTemplate {
         component_id: id.into(),
         workload_id: "contract-workload".into(),
+        workload_namespace: "default".into(),
+        workload_owner: None,
         local_resources: crate::types::LocalResources::default(),
         volume_mounts: vec![],
         plugins: Some(Arc::default()),
@@ -307,6 +309,7 @@ fn template(engine: &crate::engine::Engine, id: &str) -> ComponentCtxTemplate {
         guest_memory: Arc::clone(engine.guest_memory()),
         store_settings: engine.store_settings,
         trap_hints: Arc::default(),
+        run_released: Arc::default(),
         #[cfg(feature = "wasi-tls")]
         tls_provider: None,
     }
@@ -508,6 +511,7 @@ async fn shared_store_sync_calls_need_a_pre_instantiated_exporter() -> anyhow::R
         func_idx: component.get_export_index(None, "f").unwrap(),
         param_tys: Arc::default(),
         target: LinkedTarget::SharedStore,
+        is_cli_run: false,
     };
     let host = crate::host::HostRef::detached();
     let mut store = new_store_from_templates(
@@ -764,6 +768,7 @@ impl Callee {
             func_idx: self.component.get_export_index(None, export).unwrap(),
             param_tys: Arc::default(),
             target,
+            is_cli_run: false,
         }
     }
 

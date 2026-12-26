@@ -1,14 +1,15 @@
 //! Valgrind/cachegrind-based instruction-count benchmarks for wash-runtime.
 //!
 //! Uses `gungraun` (formerly `iai-callgrind`, renamed at 0.17.0) to count
-//! CPU instructions deterministically — which makes this suite suitable
-//! for CI regression detection where wall-clock timing on shared runners
-//! is too noisy. See `http_invoke` for the wall-clock counterpart.
+//! CPU instructions across all participating threads. Async scheduling and
+//! background work still vary, so compare repeated process samples rather
+//! than treating a single count as deterministic. See `http_invoke` for
+//! the wall-clock counterpart.
 //!
-//! Measures the same hot-invocation path as `http_invoke`: a single HTTP
-//! request through the full wash-runtime stack (hyper → router →
-//! component). A cold-path measurement is included to track startup-cost
-//! drift (component compile + host build + first request).
+//! Measures the same hot-invocation path as `http_invoke`: a batch of HTTP
+//! requests through the full wash-runtime stack (hyper → router →
+//! component), reported as instructions per request. A cold-path measurement
+//! tracks startup-cost drift (component compile + host build + first request).
 //!
 //! The `service` group is the instruction-count counterpart of the
 //! `service_http` wall-clock bench: a request served by a long-lived
@@ -19,13 +20,15 @@
 //! Requires the `gungraun-runner` binary on `PATH` and `valgrind`
 //! installed:
 //! ```text
-//! cargo install gungraun-runner --version 0.19.1
+//! cargo install gungraun-runner --version 0.20.0
 //! cargo bench -p wash-runtime --bench gungraun
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+#[path = "common/instructions.rs"]
+mod instructions;
 
 use std::{collections::HashMap, hint::black_box, sync::Arc};
 
@@ -43,6 +46,10 @@ use wash_runtime::{
     },
     types::{Component, LocalResources, Workload, WorkloadStartRequest},
 };
+
+// The batch size is versioned in each hot benchmark's function name, so
+// normalized results never enter the old single-request series.
+const BATCH32: usize = 32;
 
 /// Warm host bundled with the runtime that owns it. The host's drop impl
 /// must run inside its tokio runtime, so the two have to die together.
@@ -72,6 +79,8 @@ fn setup_warm(flavor: Flavor) -> Warm {
         let req = WorkloadStartRequest {
             workload_id: uuid::Uuid::new_v4().to_string(),
             workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "bench".to_string(),
                 name: format!("bench-{}", flavor.name()),
                 annotations: HashMap::new(),
@@ -135,28 +144,32 @@ fn drop_warm(warm: Warm) {
     drop(warm);
 }
 
-// Hot path: one HTTP request against an already-warm host. Setup builds
+// Hot path: a batch of requests against an already-warm host. Setup builds
 // the host and is excluded from instruction counts; teardown drops it.
 //
 // fn name is the leaf segment of the callgrind output path and becomes
-// the `param` in history.json rows (`hot_invocation.p2` etc.). The
+// the `param` in history.json rows (`hot_invocation_batch32.p2` etc.). The
 // `gungraun_` prefix that used to live here was redundant with the
 // (renamed) bench target name — keep this short and let the bench
 // target carry the harness identity.
 #[library_benchmark]
 #[bench::p2(args = (Flavor::P2), setup = setup_warm, teardown = drop_warm)]
 #[bench::p3(args = (Flavor::P3), setup = setup_warm, teardown = drop_warm)]
-fn hot_invocation(warm: Warm) -> Warm {
-    warm.rt.block_on(async {
-        let resp = warm
-            .client
-            .get(format!("http://{}/", warm.addr))
-            .header("HOST", warm.host_header)
-            .send()
-            .await
-            .unwrap();
-        assert!(resp.status().is_success(), "non-2xx: {}", resp.status());
-        let _ = black_box(resp.bytes().await.unwrap());
+fn hot_invocation_batch32(warm: Warm) -> Warm {
+    instructions::measure(|| {
+        warm.rt.block_on(async {
+            for _ in 0..BATCH32 {
+                let resp = warm
+                    .client
+                    .get(format!("http://{}/", warm.addr))
+                    .header("HOST", warm.host_header)
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(resp.status().is_success(), "non-2xx: {}", resp.status());
+                let _ = black_box(resp.bytes().await.unwrap());
+            }
+        })
     });
     warm
 }
@@ -169,7 +182,7 @@ fn hot_invocation(warm: Warm) -> Warm {
 #[bench::p2(args = (Flavor::P2), teardown = drop_warm)]
 #[bench::p3(args = (Flavor::P3), teardown = drop_warm)]
 fn cold_invocation(flavor: Flavor) -> Warm {
-    setup_warm(flavor)
+    instructions::measure(|| setup_warm(flavor))
 }
 
 /// Warm service (plus optional routed backend) bundled with the runtime that
@@ -189,7 +202,6 @@ struct WarmService {
 fn start_service(backend: Option<Flavor>) -> WarmService {
     let rt = Runtime::new().expect("tokio runtime");
     let (service, backend, client) = rt.block_on(async {
-        let service = start_service_host().await.unwrap();
         let (backend, expected_body) = match backend {
             Some(flavor) => (
                 Some(start_backend_host(flavor).await.unwrap()),
@@ -197,6 +209,9 @@ fn start_service(backend: Option<Flavor>) -> WarmService {
             ),
             None => (None, DIRECT_BODY),
         };
+        let service = start_service_host(backend.as_ref().map(|host| host.addr))
+            .await
+            .unwrap();
         let client = bench_client();
         checked_request(
             &client,
@@ -251,16 +266,20 @@ fn shutdown_service(warm: WarmService) {
     });
 }
 
-// Hot service path: one request answered directly by the long-lived service
+// Hot service path: a batch answered directly by the long-lived service
 // instance (HTTP server -> ingress channel -> co-driven `http/handler`).
 #[library_benchmark]
 #[bench::direct(args = (None), setup = setup_service, teardown = shutdown_service)]
-fn hot_service(warm: WarmService) -> WarmService {
-    warm.rt.block_on(async {
-        let body = service_request(&warm.client, warm.service.addr, None)
-            .await
-            .unwrap();
-        let _ = black_box(body);
+fn hot_service_batch32(warm: WarmService) -> WarmService {
+    instructions::measure(|| {
+        warm.rt.block_on(async {
+            for _ in 0..BATCH32 {
+                let body = service_request(&warm.client, warm.service.addr, None)
+                    .await
+                    .unwrap();
+                let _ = black_box(body);
+            }
+        })
     });
     warm
 }
@@ -270,13 +289,17 @@ fn hot_service(warm: WarmService) -> WarmService {
 #[library_benchmark]
 #[bench::p2(args = (Some(Flavor::P2)), setup = setup_service, teardown = shutdown_service)]
 #[bench::p3(args = (Some(Flavor::P3)), setup = setup_service, teardown = shutdown_service)]
-fn service_to_component(warm: WarmService) -> WarmService {
-    let backend_addr = warm.backend.as_ref().map(|b| b.addr);
-    warm.rt.block_on(async {
-        let body = service_request(&warm.client, warm.service.addr, backend_addr)
-            .await
-            .unwrap();
-        let _ = black_box(body);
+fn service_to_component_batch32(warm: WarmService) -> WarmService {
+    instructions::measure(|| {
+        let backend_addr = warm.backend.as_ref().map(|backend| backend.addr);
+        warm.rt.block_on(async {
+            for _ in 0..BATCH32 {
+                let body = service_request(&warm.client, warm.service.addr, backend_addr)
+                    .await
+                    .unwrap();
+                let _ = black_box(body);
+            }
+        })
     });
     warm
 }
@@ -287,17 +310,17 @@ fn service_to_component(warm: WarmService) -> WarmService {
 #[library_benchmark]
 #[bench::direct(args = (None), teardown = shutdown_service)]
 fn cold_service(backend: Option<Flavor>) -> WarmService {
-    start_service(backend)
+    instructions::measure(|| start_service(backend))
 }
 
 library_benchmark_group!(
     name = http;
-    benchmarks = hot_invocation, cold_invocation
+    benchmarks = hot_invocation_batch32, cold_invocation
 );
 
 library_benchmark_group!(
     name = service;
-    benchmarks = hot_service, service_to_component, cold_service
+    benchmarks = hot_service_batch32, service_to_component_batch32, cold_service
 );
 
-main!(library_benchmark_groups = http, service);
+main!(config = instructions::config(); library_benchmark_groups = http, service);

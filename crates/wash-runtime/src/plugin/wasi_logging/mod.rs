@@ -23,52 +23,16 @@ mod bindings {
     });
 }
 
-pub use bindings::wasi::logging::logging::Level;
+use bindings::wasi::logging::logging::Level;
 use tokio::sync::RwLock;
 
 type ComponentMap = Arc<RwLock<HashMap<String, ComponentInfo>>>;
 
-/// A log event emitted by a workload component.
-#[derive(Clone, Debug)]
-pub struct LogRecord {
-    pub level: Level,
-    pub context: String,
-    pub message: String,
-    pub workload_name: String,
-    pub workload_namespace: String,
-    pub component_id: String,
-}
-
-/// A synchronous destination for component log events.
-pub trait LogSink: Send + Sync + 'static {
-    fn log(&self, record: LogRecord);
-}
-
-impl<F> LogSink for F
-where
-    F: Fn(LogRecord) + Send + Sync + 'static,
-{
-    fn log(&self, record: LogRecord) {
-        self(record);
-    }
-}
-
 #[derive(Default)]
 pub struct TracingLogger {
     components: ComponentMap,
-    sink: Option<Arc<dyn LogSink>>,
 }
 
-impl TracingLogger {
-    pub fn with_sink(sink: impl LogSink) -> Self {
-        Self {
-            components: ComponentMap::default(),
-            sink: Some(Arc::new(sink)),
-        }
-    }
-}
-
-#[derive(Clone)]
 struct ComponentInfo {
     workload_id: String,
     workload_name: String,
@@ -87,86 +51,67 @@ impl<'a> bindings::wasi::logging::logging::Host for ActiveCtx<'a> {
 
         // A call still running when its workload unbinds finds no entry; its
         // message is still worth keeping, just without the names.
-        let info = plugin
-            .components
-            .read()
-            .await
-            .get(&*self.component_id)
-            .cloned();
-        let workload_name = info
-            .as_ref()
-            .map_or_else(String::new, |i| i.workload_name.clone());
-        let workload_namespace = info
-            .as_ref()
-            .map_or_else(String::new, |i| i.workload_namespace.clone());
-        let component_id = self.component_id.to_string();
+        let components = plugin.components.read().await;
+        let info = components.get(&*self.component_id);
+        let workload_name = info.map_or("", |i| i.workload_name.as_str());
+        let workload_namespace = info.map_or("", |i| i.workload_namespace.as_str());
+        let component_id = &*self.component_id;
         match level {
             Level::Trace => {
                 tracing::trace!(
-                    workload.component_id = %component_id,
-                    workload.name = %workload_name,
-                    workload.namespace = %workload_namespace,
+                    workload.component_id = component_id,
+                    workload.name = workload_name,
+                    workload.namespace = workload_namespace,
                     context,
                     "{message}"
                 )
             }
             Level::Debug => {
                 tracing::debug!(
-                    workload.component_id = %component_id,
-                    workload.name = %workload_name,
-                    workload.namespace = %workload_namespace,
+                    workload.component_id = component_id,
+                    workload.name = workload_name,
+                    workload.namespace = workload_namespace,
                     context,
                     "{message}"
                 )
             }
             Level::Info => {
                 tracing::info!(
-                    workload.component_id = %component_id,
-                    workload.name = %workload_name,
-                    workload.namespace = %workload_namespace,
+                    workload.component_id = component_id,
+                    workload.name = workload_name,
+                    workload.namespace = workload_namespace,
                     context,
                     "{message}"
                 )
             }
             Level::Warn => {
                 tracing::warn!(
-                    workload.component_id = %component_id,
-                    workload.name = %workload_name,
-                    workload.namespace = %workload_namespace,
+                    workload.component_id = component_id,
+                    workload.name = workload_name,
+                    workload.namespace = workload_namespace,
                     context,
                     "{message}"
                 )
             }
             Level::Error => {
                 tracing::error!(
-                    workload.component_id = %component_id,
-                    workload.name = %workload_name,
-                    workload.namespace = %workload_namespace,
+                    workload.component_id = component_id,
+                    workload.name = workload_name,
+                    workload.namespace = workload_namespace,
                     context,
                     "{message}"
                 )
             }
             Level::Critical => {
                 tracing::error!(
-                    workload.component_id = %component_id,
-                    workload.name = %workload_name,
-                    workload.namespace = %workload_namespace,
+                    workload.component_id = component_id,
+                    workload.name = workload_name,
+                    workload.namespace = workload_namespace,
                     context,
                     "{message}"
                 )
             }
         };
-
-        if let Some(sink) = &plugin.sink {
-            sink.log(LogRecord {
-                level,
-                context,
-                message,
-                workload_name,
-                workload_namespace,
-                component_id,
-            });
-        }
 
         Ok(())
     }
@@ -233,8 +178,6 @@ impl HostPlugin for TracingLogger {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use super::*;
 
     fn info(workload_id: &str) -> ComponentInfo {
@@ -263,36 +206,5 @@ mod tests {
 
         let components = logger.components.read().await;
         assert_eq!(components.keys().collect::<Vec<_>>(), ["b-1"]);
-    }
-
-    #[test]
-    fn sink_receives_original_record_without_a_subscriber() {
-        let records = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&records);
-        let logger = TracingLogger::with_sink(move |record| {
-            if let Ok(mut records) = captured.lock() {
-                records.push(record);
-            }
-        });
-        let record = LogRecord {
-            level: Level::Warn,
-            context: "request-42".to_string(),
-            message: "careful".to_string(),
-            workload_name: "worker".to_string(),
-            workload_namespace: "default".to_string(),
-            component_id: "logger".to_string(),
-        };
-        if let Some(sink) = &logger.sink {
-            sink.log(record);
-        }
-
-        let records = records.lock().unwrap_or_else(|error| error.into_inner());
-        assert_eq!(records.len(), 1);
-        assert!(matches!(records[0].level, Level::Warn));
-        assert_eq!(records[0].context, "request-42");
-        assert_eq!(records[0].message, "careful");
-        assert_eq!(records[0].workload_name, "worker");
-        assert_eq!(records[0].workload_namespace, "default");
-        assert_eq!(records[0].component_id, "logger");
     }
 }

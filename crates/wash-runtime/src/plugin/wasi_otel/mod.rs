@@ -3,51 +3,59 @@
 //! providing the `wasi:otel@0.2.0-rc.2` interfaces.
 
 mod convert;
+mod value;
 
 pub use convert::otel_span_context_to_wit;
 use convert::{
-    convert_wasi_log_record, extract_counter_values, extract_gauge_values,
-    summarize_resource_metrics, summarize_span_data, try_into_sdk_span_data,
+    convert_span_data, convert_wasi_log_record, extract_counter_values, extract_gauge_values,
+    summarize_resource_metrics, summarize_span_data,
 };
 
-use anyhow::bail;
-use opentelemetry::KeyValue;
+use anyhow::{Context as _, anyhow, bail};
 use opentelemetry::logs::{Logger, LoggerProvider};
 use opentelemetry::trace::{SpanContext, TraceContextExt};
-use opentelemetry_sdk::logs::{BatchLogProcessor, SdkLoggerProvider};
+use opentelemetry::{Key, KeyValue};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::logs::{BatchLogProcessor, LogExporter, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
-use opentelemetry_sdk::trace::SpanData;
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
 use opentelemetry_sdk::trace::{BatchSpanProcessor, SpanProcessor};
+use opentelemetry_semantic_conventions::resource::{
+    SERVICE_INSTANCE_ID, SERVICE_NAME, SERVICE_NAMESPACE,
+};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use std::sync::{Arc, OnceLock, PoisonError};
+use std::time::Duration;
+use tokio::sync::{Mutex, RwLock};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+use wasmtime::component::Access;
 
 use crate::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
+use crate::engine::workload::WorkloadComponent;
 use crate::plugin::{HostPlugin, WitInterfaces, WorkloadItem, WorkloadTracker};
 use crate::wit::{WitInterface, WitWorld};
 
 pub(crate) const WASI_OTEL_ID: &str = "wasi-otel";
-const SPAN_SUBMISSION_QUEUE_CAPACITY: usize = 2_048;
-const QUEUE_FULL_DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a guest's metrics export waits for the host to flush it.
+const METRICS_FLUSH_BUDGET: Duration = Duration::from_secs(5);
 
 mod bindings {
     wasmtime::component::bindgen!({
         world: "otel",
         imports: {
+            // These two need the store to learn which guest task is calling.
             "wasi:otel/tracing.outer-span-context": store | trappable,
+            "wasi:otel/tracing.on-end": store | trappable,
             default: async | trappable,
         },
     });
 }
 
-use bindings::wasi::otel::tracing::SpanContext as WitSpanContext;
-#[cfg(test)]
-use bindings::wasi::otel::tracing::TraceFlags as WitTraceFlags;
+use bindings::wasi::otel::tracing::{SpanContext as WitSpanContext, TraceFlags as WitTraceFlags};
 
 /// Configuration for the [`WasiOtel`] plugin.
 ///
@@ -62,17 +70,21 @@ use bindings::wasi::otel::tracing::TraceFlags as WitTraceFlags;
 /// let cfg = WasiOtelConfig::builder()
 ///     .service_name("my-service")
 ///     .build();
-/// assert_eq!(cfg.service_name, "my-service");
+/// assert_eq!(cfg.service_name.as_deref(), Some("my-service"));
 /// ```
 #[derive(Clone, Debug, bon::Builder)]
 #[non_exhaustive]
 pub struct WasiOtelConfig {
     /// `service.name` resource attribute attached to all exported spans,
-    /// metrics, and logs. Defaults to the plugin id (`wasi-otel`).
-    #[builder(default = WASI_OTEL_ID.to_string(), into)]
-    pub service_name: String,
-    /// Creates the span processor used for each bound component. When absent,
-    /// spans are exported through the configured OTLP endpoint.
+    /// metrics, and logs. When unset, each component's spans carry the
+    /// component's name, and for metrics and logs the environment names the
+    /// service, as it does for the host's own telemetry: `service.name` in
+    /// `OTEL_RESOURCE_ATTRIBUTES`, else `OTEL_SERVICE_NAME`. With neither, it is
+    /// the plugin id (`wasi-otel`).
+    #[builder(into)]
+    pub service_name: Option<String>,
+    /// Creates the span processor of each bound component. When unset, spans
+    /// are exported in batches to the configured OTLP endpoint.
     pub span_processor_factory: Option<Arc<dyn WasiOtelSpanProcessorFactory>>,
 }
 
@@ -82,125 +94,17 @@ impl Default for WasiOtelConfig {
     }
 }
 
-/// Creates an OpenTelemetry span processor for a bound component.
+/// Creates the span processor of a bound component.
 pub trait WasiOtelSpanProcessorFactory: Send + Sync + std::fmt::Debug + 'static {
-    /// Creates a processor associated with the supplied component resource.
-    fn create(&self, resource: &opentelemetry_sdk::Resource) -> Box<dyn SpanProcessor>;
+    /// Creates a processor for spans that belong to `resource`.
+    ///
+    /// The processor's `on_end` runs on a Tokio worker for every guest span, so
+    /// it must not block, as [`SpanProcessor`] already asks. It is flushed and
+    /// shut down on a blocking thread when the component's workload unbinds.
+    fn create(&self, resource: &Resource) -> Box<dyn SpanProcessor>;
 }
 
-enum SpanSubmission {
-    Span(Box<SpanData>),
-    Shutdown,
-}
-
-struct ComponentContext {
-    component_id: Arc<str>,
-    submissions: mpsc::SyncSender<SpanSubmission>,
-    dropped_spans: Arc<AtomicU64>,
-    last_queue_full_diagnostic: AtomicU64,
-    worker: JoinHandle<()>,
-}
-
-impl ComponentContext {
-    fn submit(&self, span: SpanData) {
-        if self
-            .submissions
-            .try_send(SpanSubmission::Span(Box::new(span)))
-            .is_ok()
-        {
-            return;
-        }
-
-        self.record_queue_rejection();
-    }
-
-    fn record_queue_rejection(&self) {
-        let dropped = self.dropped_spans.fetch_add(1, Ordering::Relaxed) + 1;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let previous = self.last_queue_full_diagnostic.load(Ordering::Relaxed);
-        if now.saturating_sub(previous) < QUEUE_FULL_DIAGNOSTIC_INTERVAL.as_secs()
-            || self
-                .last_queue_full_diagnostic
-                .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-        {
-            return;
-        }
-        tracing::warn!(
-            component_id = %self.component_id,
-            wasi_otel_export_queue_dropped_spans = dropped,
-            exception.slug = "wasi-otel-export-queue-full",
-            "wasi-otel-export-queue-full"
-        );
-    }
-
-    fn shutdown(self) {
-        let _ = self.submissions.send(SpanSubmission::Shutdown);
-        if self.worker.join().is_err() {
-            tracing::warn!(
-                exception.slug = "wasi-otel-component-shutdown-failed",
-                "Failed to join component span exporter"
-            );
-        }
-    }
-}
-
-fn component_context(
-    component_id: Arc<str>,
-    span_processor: Box<dyn SpanProcessor>,
-    capacity: usize,
-) -> ComponentContext {
-    let (submissions, receiver) = mpsc::sync_channel(capacity);
-    let dropped_spans = Arc::new(AtomicU64::new(0));
-    let worker = std::thread::spawn(move || {
-        while let Ok(SpanSubmission::Span(span)) = receiver.recv() {
-            span_processor.on_end(*span);
-        }
-        if let Err(error) = span_processor.force_flush() {
-            tracing::warn!(error = %error, exception.slug = "wasi-otel-component-flush-failed", "Failed to flush component spans");
-        }
-        if let Err(error) = span_processor.shutdown() {
-            tracing::warn!(error = %error, exception.slug = "wasi-otel-component-shutdown-failed", "Failed to shut down component span processor");
-        }
-    });
-    ComponentContext {
-        component_id,
-        submissions,
-        dropped_spans,
-        last_queue_full_diagnostic: AtomicU64::new(0),
-        worker,
-    }
-}
-
-fn component_resource(
-    config: &WasiOtelConfig,
-    component_id: &str,
-    component_name: &str,
-    workload_id: &str,
-    workload_name: &str,
-    workload_namespace: &str,
-) -> opentelemetry_sdk::Resource {
-    let configured_name = config.service_name.trim();
-    let service_name = if configured_name.is_empty() || configured_name == WASI_OTEL_ID {
-        component_name
-    } else {
-        configured_name
-    };
-
-    opentelemetry_sdk::Resource::builder_empty()
-        .with_attributes([
-            KeyValue::new("service.name", service_name.to_string()),
-            KeyValue::new("service.namespace", workload_namespace.to_string()),
-            KeyValue::new("service.instance.id", workload_id.to_string()),
-            KeyValue::new("wasmcloud.workload.name", workload_name.to_string()),
-            KeyValue::new("wasmcloud.component.name", component_name.to_string()),
-            KeyValue::new("wasmcloud.component.id", component_id.to_string()),
-        ])
-        .build()
-}
+type SpanProcessors = WorkloadTracker<(), Box<dyn SpanProcessor>>;
 
 /// One running total a guest instance reports.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -254,7 +158,13 @@ impl CumulativeTotals {
         let Some(start) = counter.series_start else {
             return Some(counter.value);
         };
-        let mut attributes = counter.attributes.clone();
+        // Keyed on the decoded values, as the SDK's series are: two encodings
+        // of one value must share a total.
+        let mut attributes: Vec<(String, String)> = counter
+            .attributes
+            .iter()
+            .map(|kv| (kv.key.to_string(), format!("{:?}", kv.value)))
+            .collect();
         attributes.sort();
         let series = CumulativeSeries {
             scope: counter.scope.clone(),
@@ -295,21 +205,31 @@ impl CumulativeTotals {
     }
 }
 
-fn current_outer_span_context() -> SpanContext {
-    tracing::Span::current()
-        .context()
-        .span()
-        .span_context()
-        .clone()
+/// The outcome of the latest metrics flush.
+#[derive(Default)]
+struct LastFlush {
+    /// The newest request whose values the flush included.
+    covers: u64,
+    error: Option<String>,
 }
 
 /// WASI OpenTelemetry Plugin
 pub struct WasiOtel {
     config: WasiOtelConfig,
-    tracker: Arc<RwLock<WorkloadTracker<(), ComponentContext>>>,
+    /// What every provider carries, read from the environment once.
+    resource: OnceLock<Resource>,
+    /// The span processor of each bound component. Spans go straight to it
+    /// rather than through a tracer of the host's, which would replace their
+    /// identity, timestamps and scope.
+    span_processors: std::sync::RwLock<SpanProcessors>,
     /// Meter provider for metrics export
     meter_provider: Arc<RwLock<Option<SdkMeterProvider>>>,
     logger_provider: Arc<RwLock<Option<SdkLoggerProvider>>>,
+    /// Numbers the requests to flush metrics.
+    flush_requests: AtomicU64,
+    /// Locked for as long as a metrics flush is running.
+    last_flush: Arc<Mutex<LastFlush>>,
+    flush_budget: Duration,
 }
 
 impl Default for WasiOtel {
@@ -319,31 +239,231 @@ impl Default for WasiOtel {
 }
 
 impl WasiOtel {
-    /// Creates a plugin with explicit OpenTelemetry configuration.
+    /// Creates a plugin with explicit configuration.
     pub fn new(config: WasiOtelConfig) -> Self {
         Self {
             config,
-            tracker: Arc::new(RwLock::new(WorkloadTracker::default())),
+            resource: OnceLock::new(),
+            span_processors: std::sync::RwLock::default(),
             meter_provider: Arc::new(RwLock::new(None)),
             logger_provider: Arc::new(RwLock::new(None)),
+            flush_requests: AtomicU64::new(0),
+            last_flush: Arc::default(),
+            flush_budget: METRICS_FLUSH_BUDGET,
         }
     }
 
-    fn create_span_processor(
+    /// Flushes `provider` on a blocking thread, because the flush waits for an
+    /// export that needs this runtime to make progress.
+    ///
+    /// One flush runs at a time, and the callers that queue behind it share the
+    /// next one, so a caller waits for at most two. A flush that outlasts the
+    /// budget cannot be cancelled: it keeps its thread and the lock until it
+    /// returns, so later calls time out instead of blocking more threads.
+    async fn flush_metrics(&self, provider: SdkMeterProvider) -> anyhow::Result<()> {
+        let request = self.flush_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let flush = async {
+            let mut last = self.last_flush.clone().lock_owned().await;
+            if last.covers < request {
+                // Read before flushing: every request up to this one has
+                // already recorded its values.
+                let covers = self.flush_requests.load(Ordering::SeqCst);
+                last = tokio::task::spawn_blocking(move || {
+                    last.error = provider.force_flush().err().map(|e| e.to_string());
+                    last.covers = covers;
+                    last
+                })
+                .await?;
+            }
+            match &last.error {
+                Some(error) => Err(anyhow!("{error}")),
+                None => Ok(()),
+            }
+        };
+        tokio::time::timeout(self.flush_budget, flush)
+            .await
+            .with_context(|| format!("timed out after {:?}", self.flush_budget))?
+    }
+
+    /// Flushes and shuts down the providers and every component's span
+    /// processor, waiting at most `budget`.
+    async fn shut_down_providers(&self, budget: Duration) {
+        let span_processors = std::mem::take(
+            &mut *self
+                .span_processors
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut shutdowns: Vec<Shutdown> = span_processors
+            .workloads
+            .into_values()
+            .flat_map(|workload| workload.components.into_values())
+            .map(span_processor_shutdown)
+            .collect();
+        if let Some(provider) = self.logger_provider.write().await.take() {
+            shutdowns.push(Box::new(move || provider.shutdown()));
+        }
+        if let Some(provider) = self.meter_provider.write().await.take() {
+            shutdowns.push(Box::new(move || provider.shutdown()));
+        }
+        shut_down(shutdowns, budget).await;
+    }
+}
+
+type Shutdown = Box<dyn FnOnce() -> OTelSdkResult + Send>;
+
+fn span_processor_shutdown(processor: Box<dyn SpanProcessor>) -> Shutdown {
+    Box::new(move || {
+        let flushed = processor.force_flush();
+        processor.shutdown().and(flushed)
+    })
+}
+
+/// Runs `shutdowns`, waiting at most `budget` for all of them.
+///
+/// Flushing and shutting down block until the exporters, which need this
+/// runtime, are done. Each gets its own blocking thread, so one stuck exporter
+/// does not keep the others from draining.
+async fn shut_down(shutdowns: Vec<Shutdown>, budget: Duration) {
+    let shutdowns: Vec<_> = shutdowns
+        .into_iter()
+        .map(tokio::task::spawn_blocking)
+        .collect();
+    let drained = async {
+        for shutdown in shutdowns {
+            match shutdown.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "failed to shut down an OTel exporter"),
+                Err(error) => tracing::warn!(%error, "an OTel exporter's shutdown did not finish"),
+            }
+        }
+    };
+    if tokio::time::timeout(budget, drained).await.is_err() {
+        tracing::warn!(?budget, "timed out shutting down the OTel exporters");
+    }
+}
+
+impl WasiOtel {
+    fn resource(&self) -> &Resource {
+        self.resource.get_or_init(|| {
+            crate::observability::otel::workload_resource(
+                self.config.service_name.as_deref(),
+                WASI_OTEL_ID,
+            )
+        })
+    }
+
+    /// The instrumentation scope name of the host's logger.
+    fn scope_name(&self) -> String {
+        self.config
+            .service_name
+            .clone()
+            .unwrap_or_else(|| WASI_OTEL_ID.to_string())
+    }
+
+    /// What a component's spans carry: the environment's attributes under the
+    /// component's own identity.
+    ///
+    /// `OTEL_SERVICE_NAME` names the host, so unlike the other signals an
+    /// unconfigured component is named after itself.
+    fn component_resource(&self, component: &WorkloadComponent) -> Resource {
+        let service_name = self
+            .config
+            .service_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(component.name());
+        Resource::builder_empty()
+            .with_attributes(
+                self.resource()
+                    .iter()
+                    .map(|(key, value)| KeyValue::new(key.clone(), value.clone())),
+            )
+            .with_attributes([
+                KeyValue::new(SERVICE_NAME, service_name.to_string()),
+                KeyValue::new(
+                    SERVICE_NAMESPACE,
+                    component.workload_namespace().to_string(),
+                ),
+                KeyValue::new(SERVICE_INSTANCE_ID, component.workload_id().to_string()),
+                KeyValue::new(
+                    "wasmcloud.workload.name",
+                    component.workload_name().to_string(),
+                ),
+                KeyValue::new("wasmcloud.component.name", component.name().to_string()),
+                KeyValue::new("wasmcloud.component.id", component.id().to_string()),
+            ])
+            .build()
+    }
+
+    /// The processor for a component's spans, or `None` when nothing collects
+    /// them.
+    fn build_span_processor(
         &self,
-        resource: &opentelemetry_sdk::Resource,
+        resource: &Resource,
     ) -> anyhow::Result<Option<Box<dyn SpanProcessor>>> {
         if let Some(factory) = &self.config.span_processor_factory {
             return Ok(Some(factory.create(resource)));
         }
-
         if !crate::observability::otel::otel_traces_enabled() {
             return Ok(None);
         }
-        let span_exporter = crate::observability::otel::build_span_exporter()?;
-        let mut span_processor = BatchSpanProcessor::builder(span_exporter).build();
-        span_processor.set_resource(resource);
-        Ok(Some(Box::new(span_processor)))
+        let exporter = crate::observability::otel::build_span_exporter()
+            .context("failed to create span exporter")?;
+        let mut processor = BatchSpanProcessor::builder(exporter).build();
+        processor.set_resource(resource);
+        Ok(Some(Box::new(processor)))
+    }
+
+    /// Starts collecting the spans of `component`.
+    fn track_spans(&self, component: &WorkloadComponent) -> anyhow::Result<()> {
+        let resource = self.component_resource(component);
+        if let Some(processor) = self.build_span_processor(&resource)? {
+            self.span_processors
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .add_component(component, processor);
+        }
+        Ok(())
+    }
+
+    /// Hands `component_id`'s processor a span its guest ended while running
+    /// under the host span `caller`.
+    fn end_span(
+        &self,
+        component_id: &str,
+        span: bindings::wasi::otel::tracing::SpanData,
+        caller: &SpanContext,
+    ) {
+        let processors = self
+            .span_processors
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(processor) = processors.get_component_data(component_id) else {
+            tracing::debug!(component_id, "no span processor for the component");
+            return;
+        };
+        match convert_span_data(span, caller) {
+            Some(span) => processor.on_end(span),
+            None => tracing::warn!(
+                component_id,
+                "dropping a guest span without a valid trace and span id"
+            ),
+        }
+    }
+
+    fn build_logger_provider(&self, exporter: impl LogExporter + 'static) -> SdkLoggerProvider {
+        SdkLoggerProvider::builder()
+            .with_log_processor(BatchLogProcessor::builder(exporter).build())
+            .with_resource(self.resource().clone())
+            .build()
+    }
+
+    fn build_meter_provider(&self, exporter: impl PushMetricExporter) -> SdkMeterProvider {
+        SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter)
+            .with_resource(self.resource().clone())
+            .build()
     }
 }
 
@@ -377,34 +497,17 @@ impl HostPlugin for WasiOtel {
         // Built through the shared builders, so a workload's telemetry honors
         // `OTEL_EXPORTER_OTLP_PROTOCOL` and reaches the same collector the
         // host's own does.
-        let resource = opentelemetry_sdk::Resource::builder_empty()
-            .with_attributes([KeyValue::new(
-                "service.name",
-                self.config.service_name.clone(),
-            )])
-            .build();
-
         let logger_provider = if otel::otel_logs_enabled() {
             let exporter = otel::build_log_exporter()
                 .map_err(|e| anyhow::anyhow!("Failed to create log exporter: {e}"))?;
-            Some(
-                opentelemetry_sdk::logs::LoggerProviderBuilder::default()
-                    .with_log_processor(BatchLogProcessor::builder(exporter).build())
-                    .with_resource(resource.clone())
-                    .build(),
-            )
+            Some(self.build_logger_provider(exporter))
         } else {
             None
         };
         let meter_provider = if otel::otel_metrics_enabled() {
             let exporter = otel::build_metric_exporter()
                 .map_err(|e| anyhow::anyhow!("Failed to create metric exporter: {e}"))?;
-            Some(
-                SdkMeterProvider::builder()
-                    .with_periodic_exporter(exporter)
-                    .with_resource(resource)
-                    .build(),
-            )
+            Some(self.build_meter_provider(exporter))
         } else {
             None
         };
@@ -413,7 +516,7 @@ impl HostPlugin for WasiOtel {
         // host's own providers follow. Where each one goes is reported once, by
         // `observability::log_configuration`, for the same endpoints.
         tracing::info!(
-            traces = otel::otel_traces_enabled() || self.config.span_processor_factory.is_some(),
+            traces = self.config.span_processor_factory.is_some() || otel::otel_traces_enabled(),
             logs = logger_provider.is_some(),
             metrics = meter_provider.is_some(),
             "Starting WASI OTel plugin"
@@ -453,27 +556,7 @@ impl HostPlugin for WasiOtel {
             bail!("Service can not be tracked");
         };
 
-        let resource = component_resource(
-            &self.config,
-            component_handle.id(),
-            component_handle.name(),
-            component_handle.workload_id(),
-            component_handle.workload_name(),
-            component_handle.workload_namespace(),
-        );
-        let Some(span_processor) = self.create_span_processor(&resource)? else {
-            return Ok(());
-        };
-
-        let context = component_context(
-            Arc::from(component_handle.id()),
-            span_processor,
-            SPAN_SUBMISSION_QUEUE_CAPACITY,
-        );
-        self.tracker
-            .write()
-            .await
-            .add_component(component_handle, context);
+        self.track_spans(component_handle)?;
 
         tracing::debug!(
             component_id = component_handle.id(),
@@ -487,17 +570,19 @@ impl HostPlugin for WasiOtel {
         workload_id: &str,
         _interfaces: WitInterfaces<'_>,
     ) -> anyhow::Result<()> {
-        self.tracker
+        let removed = self
+            .span_processors
             .write()
-            .await
-            .remove_workload_with_cleanup(
-                workload_id,
-                |_| async {},
-                |ctx| async move {
-                    ctx.shutdown();
-                },
-            )
-            .await;
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_workload(workload_id);
+        if let Some(workload) = removed {
+            let shutdowns = workload
+                .components
+                .into_values()
+                .map(span_processor_shutdown)
+                .collect();
+            shut_down(shutdowns, crate::timeouts::plugin_stop()).await;
+        }
         tracing::debug!(workload_id, "WASI OTel unbound from workload");
         Ok(())
     }
@@ -505,28 +590,8 @@ impl HostPlugin for WasiOtel {
     async fn stop(&self) -> anyhow::Result<()> {
         tracing::info!("Stopping WASI OTel plugin");
 
-        let mut tracker = self.tracker.write().await;
-        let workload_ids = tracker.workloads.keys().cloned().collect::<Vec<_>>();
-        for workload_id in workload_ids {
-            tracker
-                .remove_workload_with_cleanup(
-                    &workload_id,
-                    |_| async {},
-                    |ctx| async move {
-                        ctx.shutdown();
-                    },
-                )
-                .await;
-        }
-        drop(tracker);
-
-        // Flush and shutdown all providers
-        if let Some(provider) = self.logger_provider.write().await.take() {
-            let _ = provider.shutdown();
-        }
-        if let Some(provider) = self.meter_provider.write().await.take() {
-            let _ = provider.shutdown();
-        }
+        self.shut_down_providers(crate::timeouts::plugin_stop())
+            .await;
 
         tracing::info!("WASI OTel plugin stopped");
         Ok(())
@@ -548,13 +613,17 @@ impl<'a> bindings::wasi::otel::logs::Host for ActiveCtx<'a> {
             _ => tracing::debug!(?data, "emitting log record"),
         }
         if let Ok(plugin) = self.ctx.try_get_plugin::<WasiOtel>(WASI_OTEL_ID) {
-            let service_name = plugin.config.service_name.clone();
             let provider = plugin.logger_provider.read().await;
 
             if let Some(ref provider) = *provider {
-                let logger = provider.logger(service_name.clone());
+                let logger = provider.logger(plugin.scope_name());
                 let mut otel_record = logger.create_log_record();
-                convert_wasi_log_record(data, &mut otel_record, service_name.clone());
+                let service_name = plugin
+                    .resource()
+                    .get(&Key::from_static_str(SERVICE_NAME))
+                    .map(|name| name.to_string())
+                    .unwrap_or_default();
+                convert_wasi_log_record(data, &mut otel_record, service_name);
                 logger.emit(otel_record);
             }
         }
@@ -581,20 +650,16 @@ impl<'a> bindings::wasi::otel::metrics::Host for ActiveCtx<'a> {
                 );
             }
 
-            // Get the meter provider to record values
-            let provider_guard = plugin.meter_provider.read().await;
-            if let Some(ref provider) = *provider_guard {
+            // Cloned so that the lock is not held while the flush is awaited.
+            let provider = plugin.meter_provider.read().await.clone();
+            if let Some(provider) = provider {
                 use opentelemetry::metrics::MeterProvider;
                 let meter = provider.meter("wasi-otel");
 
                 // Record gauge values
                 for (name, value, attrs) in extract_gauge_values(&resource_metrics) {
                     let gauge = meter.f64_gauge(name).build();
-                    let kv_attrs: Vec<KeyValue> = attrs
-                        .into_iter()
-                        .map(|(k, v)| KeyValue::new(k, v))
-                        .collect();
-                    gauge.record(value, &kv_attrs);
+                    gauge.record(value, &attrs);
                 }
 
                 // Record counter values
@@ -602,22 +667,17 @@ impl<'a> bindings::wasi::otel::metrics::Host for ActiveCtx<'a> {
                     let Some(increment) = self.ctx.cumulative_totals.increment(&counter) else {
                         continue;
                     };
-                    let kv_attrs: Vec<KeyValue> = counter
-                        .attributes
-                        .into_iter()
-                        .map(|(k, v)| KeyValue::new(k, v))
-                        .collect();
                     if counter.is_monotonic {
                         let instrument = meter.f64_counter(counter.name).build();
-                        instrument.add(increment, &kv_attrs);
+                        instrument.add(increment, &counter.attributes);
                     } else {
                         let instrument = meter.f64_up_down_counter(counter.name).build();
-                        instrument.add(increment, &kv_attrs);
+                        instrument.add(increment, &counter.attributes);
                     }
                 }
 
                 // Force flush to export recorded metrics
-                if let Err(e) = provider.force_flush() {
+                if let Err(e) = plugin.flush_metrics(provider).await {
                     tracing::warn!(error = %e, "Failed to flush metrics");
                     return Ok(Err(format!("Failed to flush metrics: {e}")));
                 }
@@ -655,18 +715,16 @@ impl<'a> bindings::wasi::otel::tracing::Host for ActiveCtx<'a> {
         );
         Ok(())
     }
+}
 
-    async fn on_end(
-        &mut self,
+impl<T: Send> bindings::wasi::otel::tracing::HostWithStore<T> for SharedCtx {
+    fn on_end(
+        mut host: Access<'_, T, Self>,
         span_data: bindings::wasi::otel::tracing::SpanData,
     ) -> wasmtime::Result<()> {
-        let outer_span_context = current_outer_span_context();
-        if let Ok(plugin) = self.ctx.try_get_plugin::<WasiOtel>(WASI_OTEL_ID) {
-            if plugin.config.span_processor_factory.is_none()
-                && !crate::observability::otel::otel_traces_enabled()
-            {
-                return Ok(());
-            }
+        let caller = calling_span_context(&mut host);
+        let ctx = host.get();
+        if let Ok(plugin) = ctx.try_get_plugin::<WasiOtel>(WASI_OTEL_ID) {
             // The summary clones the span's names and IDs, so it is built only
             // when something will print it; this runs on every guest span.
             if tracing::enabled!(tracing::Level::DEBUG) {
@@ -684,525 +742,43 @@ impl<'a> bindings::wasi::otel::tracing::Host for ActiveCtx<'a> {
                     "Processing WASI span end"
                 );
             }
-
-            let tracker = plugin.tracker.read().await;
-            if let Some(component) = tracker.get_component_data(self.component_id.as_ref()) {
-                match try_into_sdk_span_data(span_data, Some(&outer_span_context)) {
-                    Ok(span) => component.submit(span),
-                    Err(error) => tracing::warn!(
-                        error = %error,
-                        exception.slug = "wasi-otel-invalid-span-data",
-                        "Dropping invalid WASI span data"
-                    ),
-                }
-            } else {
-                tracing::warn!(
-                    exception.slug = "wasi-otel-component-not-bound",
-                    "Dropping span for unbound component"
-                );
-            }
+            plugin.end_span(&ctx.component_id, span_data, &caller);
         }
         Ok(())
     }
+
+    fn outer_span_context(mut host: Access<'_, T, Self>) -> wasmtime::Result<WitSpanContext> {
+        let span_context = calling_span_context(&mut host);
+        if span_context.is_valid() {
+            tracing::debug!(
+                trace_id = %span_context.trace_id(),
+                span_id = %span_context.span_id(),
+                "Returning outer span context"
+            );
+            Ok(otel_span_context_to_wit(&span_context))
+        } else {
+            tracing::debug!("No valid outer span context available");
+            Ok(WitSpanContext {
+                trace_id: String::new(),
+                span_id: String::new(),
+                trace_flags: WitTraceFlags::empty(),
+                is_remote: false,
+                trace_state: vec![],
+            })
+        }
+    }
 }
 
-impl<T: Send> bindings::wasi::otel::tracing::HostWithStore<T> for SharedCtx {
-    fn outer_span_context(
-        mut host: wasmtime::component::Access<'_, T, Self>,
-    ) -> wasmtime::Result<WitSpanContext> {
-        let span = crate::engine::guest_trace::current(&mut host);
-        let context = span.context();
-        let span_context = context.span();
-        Ok(otel_span_context_to_wit(span_context.span_context()))
-    }
+/// The context of the host span that invoked the calling guest task.
+fn calling_span_context<T>(host: &mut Access<'_, T, SharedCtx>) -> SpanContext {
+    crate::engine::guest_trace::current(host)
+        .context()
+        .span()
+        .span_context()
+        .clone()
 }
 
 impl<'a> bindings::wasi::otel::types::Host for ActiveCtx<'a> {}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use std::borrow::Cow;
-    use std::sync::Mutex;
-
-    use opentelemetry::trace::{
-        SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState, TracerProvider as _,
-    };
-    use opentelemetry::{Context, InstrumentationScope};
-    use opentelemetry_sdk::error::OTelSdkResult;
-    use opentelemetry_sdk::trace::{SdkTracerProvider, SpanEvents, SpanExporter, SpanLinks};
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    use super::*;
-
-    #[derive(Clone, Debug, Default)]
-    struct TestExporter {
-        spans: Arc<Mutex<Vec<SpanData>>>,
-        resource: Arc<Mutex<Option<opentelemetry_sdk::Resource>>>,
-    }
-
-    impl SpanExporter for TestExporter {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.spans.lock().unwrap().extend(batch);
-            Ok(())
-        }
-
-        fn set_resource(&mut self, resource: &opentelemetry_sdk::Resource) {
-            *self.resource.lock().unwrap() = Some(resource.clone());
-        }
-    }
-
-    fn span(trace_id: u128, span_id: u64, parent_id: u64, name: &'static str) -> SpanData {
-        SpanData {
-            span_context: SpanContext::new(
-                TraceId::from(trace_id),
-                SpanId::from(span_id),
-                TraceFlags::SAMPLED,
-                false,
-                TraceState::default(),
-            ),
-            parent_span_id: SpanId::from(parent_id),
-            parent_span_is_remote: false,
-            span_kind: SpanKind::Internal,
-            name: Cow::Borrowed(name),
-            start_time: SystemTime::now(),
-            end_time: SystemTime::now(),
-            attributes: vec![],
-            dropped_attributes_count: 0,
-            events: SpanEvents::default(),
-            links: SpanLinks::default(),
-            status: Status::Ok,
-            instrumentation_scope: InstrumentationScope::builder("guest-test").build(),
-        }
-    }
-
-    fn test_component(
-        component_id: &str,
-        resource: opentelemetry_sdk::Resource,
-    ) -> (ComponentContext, TestExporter) {
-        let exporter = TestExporter::default();
-        let mut processor = BatchSpanProcessor::builder(exporter.clone()).build();
-        processor.set_resource(&resource);
-        (
-            component_context(Arc::from(component_id), Box::new(processor), 16),
-            exporter,
-        )
-    }
-
-    #[derive(Debug, Default)]
-    struct RecordingState {
-        resources: Mutex<Vec<opentelemetry_sdk::Resource>>,
-        spans: Mutex<Vec<SpanData>>,
-        lifecycle: Mutex<Vec<&'static str>>,
-    }
-
-    #[derive(Clone, Debug)]
-    struct RecordingFactory(Arc<RecordingState>);
-
-    impl WasiOtelSpanProcessorFactory for RecordingFactory {
-        fn create(&self, resource: &opentelemetry_sdk::Resource) -> Box<dyn SpanProcessor> {
-            self.0.resources.lock().unwrap().push(resource.clone());
-            Box::new(RecordingProcessor(Arc::clone(&self.0)))
-        }
-    }
-
-    #[derive(Debug)]
-    struct RecordingProcessor(Arc<RecordingState>);
-
-    impl SpanProcessor for RecordingProcessor {
-        fn on_start(&self, _span: &mut opentelemetry_sdk::trace::Span, _cx: &Context) {}
-
-        fn on_end(&self, span: SpanData) {
-            self.0.spans.lock().unwrap().push(span);
-        }
-
-        fn force_flush(&self) -> OTelSdkResult {
-            self.0.lifecycle.lock().unwrap().push("flush");
-            Ok(())
-        }
-
-        fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
-            self.0.lifecycle.lock().unwrap().push("shutdown");
-            Ok(())
-        }
-    }
-
-    fn attribute(resource: &opentelemetry_sdk::Resource, key: &str) -> String {
-        resource
-            .iter()
-            .find(|(candidate, _)| candidate.as_str() == key)
-            .map(|(_, value)| value.to_string())
-            .unwrap()
-    }
-
-    #[test]
-    fn outer_context_comes_from_current_tracing_span() {
-        let exporter = TestExporter::default();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter)
-            .build();
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_opentelemetry::layer().with_tracer(provider.tracer("outer-context-test")),
-        );
-        let trace_id = TraceId::from(0x11112222333344445555666677778888_u128);
-        let parent = SpanContext::new(
-            trace_id,
-            SpanId::from(0x1111222233334444_u64),
-            TraceFlags::SAMPLED,
-            true,
-            TraceState::from_key_value([("vendor", "state")]).unwrap(),
-        );
-
-        tracing::subscriber::with_default(subscriber, || {
-            let span = tracing::info_span!("messaging-consumer-test");
-            span.set_parent(Context::new().with_remote_span_context(parent))
-                .unwrap();
-
-            {
-                let _guard = span.enter();
-                let current = current_outer_span_context();
-                assert!(current.is_valid());
-                assert_eq!(current.trace_id(), trace_id);
-                assert_ne!(current.span_id(), SpanId::INVALID);
-                assert_eq!(current.trace_flags(), TraceFlags::SAMPLED);
-                assert_eq!(current.trace_state().header(), "vendor=state");
-
-                let wit = otel_span_context_to_wit(&current);
-                assert_eq!(wit.trace_id, trace_id.to_string());
-                assert_eq!(wit.span_id, current.span_id().to_string());
-                assert!(wit.trace_flags.contains(WitTraceFlags::SAMPLED));
-                assert_eq!(wit.trace_state, vec![("vendor".into(), "state".into())]);
-            }
-
-            assert!(!current_outer_span_context().is_valid());
-        });
-        provider.shutdown().unwrap();
-    }
-
-    #[test]
-    fn component_resources_have_distinct_namespace_and_name() {
-        let config = WasiOtelConfig::default();
-        let first = component_resource(
-            &config,
-            "random-a",
-            "orders",
-            "instance-a",
-            "orders-84b6b87c8c-7586ccf9b6",
-            "shop",
-        );
-        let second = component_resource(
-            &config,
-            "random-b",
-            "billing",
-            "instance-b",
-            "billing-69b457f44f-64f959db5c",
-            "finance",
-        );
-
-        assert_eq!(attribute(&first, "service.name"), "orders");
-        assert_eq!(attribute(&first, "service.namespace"), "shop");
-        assert_eq!(attribute(&second, "service.name"), "billing");
-        assert_eq!(attribute(&second, "service.namespace"), "finance");
-        assert_ne!(
-            attribute(&first, "service.name"),
-            attribute(&first, "service.namespace")
-        );
-    }
-
-    #[test]
-    fn component_resource_name_is_stable_across_random_instance_ids() {
-        let config = WasiOtelConfig::builder().service_name("   ").build();
-        let first = component_resource(
-            &config,
-            "random-a",
-            "orders",
-            "instance-a",
-            "orders-84b6b87c8c-7586ccf9b6",
-            "shop",
-        );
-        let second = component_resource(
-            &config,
-            "random-b",
-            "orders",
-            "instance-b",
-            "orders-69b457f44f-64f959db5c",
-            "shop",
-        );
-
-        assert_eq!(attribute(&first, "service.name"), "orders");
-        assert_eq!(attribute(&second, "service.name"), "orders");
-        assert_ne!(
-            attribute(&first, "service.instance.id"),
-            attribute(&second, "service.instance.id")
-        );
-    }
-
-    #[test]
-    fn validated_configured_service_name_takes_precedence() {
-        let config = WasiOtelConfig::builder().service_name("orders").build();
-        let resource = component_resource(
-            &config,
-            "component-id",
-            "component-name",
-            "instance",
-            "rollout",
-            "shop",
-        );
-
-        assert_eq!(attribute(&resource, "service.name"), "orders");
-    }
-
-    #[test]
-    fn custom_factory_receives_resource_and_processor_lifecycle() {
-        let state = Arc::new(RecordingState::default());
-        let config = WasiOtelConfig::builder()
-            .span_processor_factory(Arc::new(RecordingFactory(Arc::clone(&state))))
-            .build();
-        let plugin = WasiOtel::new(config.clone());
-        let resource = component_resource(
-            &config,
-            "component-id",
-            "orders",
-            "instance-id",
-            "orders-rollout",
-            "shop",
-        );
-        let processor = plugin.create_span_processor(&resource).unwrap().unwrap();
-        let context = component_context(Arc::from("component-id"), processor, 16);
-
-        context.submit(span(0x1111, 0xaaaa, 0x1010, "captured"));
-        context.shutdown();
-
-        let resources = state.resources.lock().unwrap();
-        assert_eq!(resources.len(), 1);
-        assert_eq!(attribute(&resources[0], "service.name"), "orders");
-        assert_eq!(attribute(&resources[0], "service.namespace"), "shop");
-        assert_eq!(
-            attribute(&resources[0], "service.instance.id"),
-            "instance-id"
-        );
-        assert_eq!(
-            attribute(&resources[0], "wasmcloud.workload.name"),
-            "orders-rollout"
-        );
-        assert_eq!(
-            attribute(&resources[0], "wasmcloud.component.name"),
-            "orders"
-        );
-        assert_eq!(
-            attribute(&resources[0], "wasmcloud.component.id"),
-            "component-id"
-        );
-        drop(resources);
-
-        assert_eq!(state.spans.lock().unwrap()[0].name, "captured");
-        assert_eq!(
-            state.lifecycle.lock().unwrap().as_slice(),
-            &["flush", "shutdown"]
-        );
-    }
-
-    #[test]
-    fn factory_processors_keep_component_resources_isolated() {
-        let state = Arc::new(RecordingState::default());
-        let config = WasiOtelConfig::builder()
-            .span_processor_factory(Arc::new(RecordingFactory(Arc::clone(&state))))
-            .build();
-        let plugin = WasiOtel::new(config.clone());
-
-        for (component_id, component_name) in
-            [("component-a", "orders"), ("component-b", "billing")]
-        {
-            let resource = component_resource(
-                &config,
-                component_id,
-                component_name,
-                component_id,
-                component_name,
-                "shop",
-            );
-            let processor = plugin.create_span_processor(&resource).unwrap().unwrap();
-            component_context(Arc::from(component_id), processor, 1).shutdown();
-        }
-
-        let resources = state.resources.lock().unwrap();
-        assert_eq!(resources.len(), 2);
-        assert_eq!(
-            attribute(&resources[0], "wasmcloud.component.name"),
-            "orders"
-        );
-        assert_eq!(
-            attribute(&resources[1], "wasmcloud.component.name"),
-            "billing"
-        );
-    }
-
-    #[tokio::test]
-    async fn default_plugin_uses_otlp_only_when_traces_are_enabled() {
-        const MODE: &str = "WASH_OTEL_PROCESSOR_TEST_MODE";
-        if let Ok(mode) = std::env::var(MODE) {
-            let plugin = WasiOtel::default();
-            let resource = opentelemetry_sdk::Resource::builder_empty().build();
-            assert_eq!(plugin.config.service_name, WASI_OTEL_ID);
-            let processor = plugin.create_span_processor(&resource).unwrap();
-            assert_eq!(processor.is_some(), mode == "enabled");
-            if let Some(processor) = processor {
-                processor.shutdown().unwrap();
-            }
-            return;
-        }
-
-        // Exporter configuration is cached for the process lifetime.
-        // Each case needs a fresh process with its environment set before startup.
-        for mode in ["disabled", "enabled"] {
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--exact",
-                    "plugin::wasi_otel::tests::default_plugin_uses_otlp_only_when_traces_are_enabled",
-                    "--nocapture",
-                ])
-                .env(MODE, mode)
-                .env_remove("OTEL_SDK_DISABLED")
-                .env_remove("OTEL_TRACES_EXPORTER")
-                .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
-                .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
-            if mode == "enabled" {
-                command
-                    .env(
-                        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-                        "http://localhost:4317",
-                    )
-                    .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc");
-            }
-            let output = command.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{mode} processor case failed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
-        }
-    }
-
-    #[test]
-    fn guest_spans_keep_exact_ids_resources_and_component_isolation_on_unbind() {
-        let config = WasiOtelConfig::default();
-        let first_resource = component_resource(
-            &config,
-            "component-a",
-            "orders",
-            "instance-a",
-            "orders-84b6b87c8c-7586ccf9b6",
-            "shop",
-        );
-        let second_resource = component_resource(
-            &config,
-            "component-b",
-            "billing",
-            "instance-b",
-            "billing-69b457f44f-64f959db5c",
-            "finance",
-        );
-        let (first, first_exporter) = test_component("component-a", first_resource);
-        let (second, second_exporter) = test_component("component-b", second_resource);
-
-        first.submit(span(0x1111, 0xaaaa, 0x1010, "first"));
-        second.submit(span(0x2222, 0xbbbb, 0x2020, "second"));
-        first.shutdown();
-        second.shutdown();
-
-        let first_spans = first_exporter.spans.lock().unwrap();
-        let second_spans = second_exporter.spans.lock().unwrap();
-        assert_eq!(first_spans.len(), 1);
-        assert_eq!(second_spans.len(), 1);
-        assert_eq!(
-            first_spans[0].span_context.trace_id(),
-            TraceId::from(0x1111)
-        );
-        assert_eq!(first_spans[0].span_context.span_id(), SpanId::from(0xaaaa));
-        assert_eq!(first_spans[0].parent_span_id, SpanId::from(0x1010));
-        assert_eq!(
-            second_spans[0].span_context.trace_id(),
-            TraceId::from(0x2222)
-        );
-        assert_eq!(second_spans[0].name, "second");
-        drop(first_spans);
-        drop(second_spans);
-
-        let first_resource = first_exporter.resource.lock().unwrap();
-        let second_resource = second_exporter.resource.lock().unwrap();
-        assert_eq!(
-            attribute(first_resource.as_ref().unwrap(), "service.name"),
-            "orders"
-        );
-        assert_eq!(
-            attribute(first_resource.as_ref().unwrap(), "service.namespace"),
-            "shop"
-        );
-        assert_eq!(
-            attribute(first_resource.as_ref().unwrap(), "wasmcloud.component.name"),
-            "orders"
-        );
-        assert_eq!(
-            attribute(first_resource.as_ref().unwrap(), "wasmcloud.component.id"),
-            "component-a"
-        );
-        assert_eq!(
-            attribute(second_resource.as_ref().unwrap(), "service.name"),
-            "billing"
-        );
-        assert_eq!(
-            attribute(second_resource.as_ref().unwrap(), "wasmcloud.component.id"),
-            "component-b"
-        );
-    }
-
-    #[test]
-    fn plugin_stop_style_shutdown_drains_every_component() {
-        let resource = opentelemetry_sdk::Resource::builder_empty().build();
-        let components = (0..2)
-            .map(|id| {
-                let (component, exporter) =
-                    test_component(&format!("component-{id}"), resource.clone());
-                component.submit(span(id + 1, id as u64 + 1, 9, "queued"));
-                (component, exporter)
-            })
-            .collect::<Vec<_>>();
-        let exporters = components
-            .iter()
-            .map(|(_, exporter)| exporter.clone())
-            .collect::<Vec<_>>();
-
-        for (component, _) in components {
-            component.shutdown();
-        }
-
-        assert!(
-            exporters
-                .iter()
-                .all(|exporter| exporter.spans.lock().unwrap().len() == 1)
-        );
-    }
-
-    #[test]
-    fn queue_rejections_are_counted_per_component() {
-        let (submissions, _receiver) = mpsc::sync_channel(1);
-        let dropped_spans = Arc::new(AtomicU64::new(0));
-        let context = ComponentContext {
-            component_id: Arc::from("component-a"),
-            submissions,
-            dropped_spans: dropped_spans.clone(),
-            last_queue_full_diagnostic: AtomicU64::new(0),
-            worker: std::thread::spawn(|| {}),
-        };
-
-        context.record_queue_rejection();
-        context.record_queue_rejection();
-        assert_eq!(dropped_spans.load(Ordering::Relaxed), 2);
-        context.shutdown();
-    }
-}
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

@@ -34,6 +34,12 @@ inputs:
     description: "Version of standalone wasm-component-ld to install"
     required: false
     default: "0.5.26"
+  cache:
+    description: >
+      Restore and save the Rust cache. Turn it off in privileged jobs, such as
+      publishing, so they never build from artifacts another workflow cached.
+    required: false
+    default: "true"
   cache-key:
     description: "Additional Rust cache key"
     required: false
@@ -50,6 +56,19 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: Configure Cargo download retries
+      shell: bash
+      run: |
+        # cargo install does not read the repository's .cargo/config.toml.
+        # Also cover tool installs and Cargo commands run outside the checkout.
+        # Keep both values equal to [net] and [http] in /.cargo/config.toml.
+        if [ -z "${CARGO_NET_RETRY:-}" ]; then
+          echo "CARGO_NET_RETRY=10" >> "$GITHUB_ENV"
+        fi
+        if [ -z "${CARGO_HTTP_TIMEOUT:-}" ]; then
+          echo "CARGO_HTTP_TIMEOUT=60" >> "$GITHUB_ENV"
+        fi
+
     - name: Install Rust toolchain
       shell: bash
       env:
@@ -59,6 +78,7 @@ runs:
         COMPONENTS: ${{ inputs.install-zigbuild == 'true' && format('{0},rust-src', inputs.rust-components) || inputs.rust-components }}
       run: |
         set -euo pipefail
+        source "${GITHUB_ACTION_PATH}/retry.sh"
         # Accept either `clippy, rustfmt` or `clippy,rustfmt` for compatibility
         # with the previous dtolnay/rust-toolchain input format.
         COMPONENTS="${COMPONENTS// /}"
@@ -87,7 +107,7 @@ runs:
         # outside the repo (e.g. a template scaffolded into a temp dir) see no
         # rust-toolchain.toml, so they use this default toolchain and need the
         # targets here.
-        rustup toolchain install "${TOOLCHAIN}" "${args[@]}"
+        retry_download rustup toolchain install "${TOOLCHAIN}" "${args[@]}"
         rustup default "${TOOLCHAIN}"
         # Also add the targets to the toolchain rustup resolves *inside* this
         # repo. A checked-in rust-toolchain.toml pins a specific channel and
@@ -97,7 +117,7 @@ runs:
         # `rustup target add` honors the override and auto-installs the pinned
         # toolchain if needed; it's a no-op when the target is already present.
         if [ -n "${TARGETS}" ]; then
-          rustup target add ${TARGETS//,/ }
+          retry_download rustup target add ${TARGETS//,/ }
         fi
 
     - name: Install nightly toolchain
@@ -105,16 +125,18 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        source "${GITHUB_ACTION_PATH}/retry.sh"
         # --allow-downgrade for the same reason as above: nightly regularly
         # ships without rustfmt, and without the flag rustup hard-errors on
         # those days and fails the job before `cargo +nightly fmt` runs.
-        rustup toolchain install nightly \
+        retry_download rustup toolchain install nightly \
           --profile minimal \
           --component rustfmt \
           --allow-downgrade \
           --no-self-update
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      if: ${{ inputs.cache == 'true' }}
       with:
         # Only save the cache on main pushes; PR runs restore but never save.
         # Tar+zstd of `target/` over the GHA cache API runs a very long time on
@@ -145,7 +167,7 @@ runs:
 
     - name: Install cargo-zigbuild
       if: ${{ inputs.install-zigbuild == 'true' }}
-      uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
       env:
         # Authenticate the action's GitHub API calls so they aren't throttled
         # by the 60/hr anonymous per-IP limit shared across hosted runners.

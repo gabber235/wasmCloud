@@ -38,16 +38,22 @@
 //! | Platform | Reading |
 //! | --- | --- |
 //! | macOS | `phys_footprint` from `proc_pid_rusage`, what Activity Monitor shows as Memory: resident plus compressed |
-//! | Linux | `RssAnon + VmSwap + VmPTE + VmPMD` from `/proc/self/status` (`VmRSS` in place of `RssAnon` on kernels without it) |
+//! | gVisor (`-gvisor` kernel release) | `VmRSS` from `/proc/self/status`; unavailable page-table counters are omitted |
+//! | native Linux | `RssAnon + VmSwap + VmPTE + VmPMD` from `/proc/self/status` (`VmRSS` in place of `RssAnon` on kernels without it) |
 //! | elsewhere | the resident size `sysinfo` reports, which leaves out page tables |
 //!
-//! On Linux, file and shmem pages are left out: `VmRSS` counts a shared page
+//! On native Linux, file and shmem pages are left out: `VmRSS` counts a shared page
 //! once per mapping, and wasmtime maps each instance's copy-on-write memory
 //! image separately, so it would count one copy of the image per warm
 //! instance though memory holds one.
 //!
-//! Page tables are counted in, though they are not pages of the process's
-//! own: the kernel allocates them for it, charges them to it and counts them
+//! gVisor's RSS fallback can overcount shared mappings and does not include
+//! Sentry/gofer overhead or outer-kernel page tables. Reserve headroom
+//! and enforce a container limit outside the sandbox; the process guard is not
+//! a measurement of the whole sandbox's footprint.
+//!
+//! On native Linux, page tables are counted in, though they are not pages of
+//! the process's own: the kernel allocates them for it, charges them to it and counts them
 //! when it picks a process to OOM-kill. A dense warm pool makes them about a
 //! tenth of the footprint, because every pooled slot is a sparse region that
 //! needs page-table pages of its own. Leaving them out let a host pass its
@@ -84,10 +90,7 @@
 mod footprint;
 mod metrics;
 mod sampling;
-#[cfg(test)]
 use footprint::FootprintReader;
-#[cfg(test)]
-use footprint::linux_footprint;
 pub use footprint::{pid_footprint, process_footprint};
 use sampling::{SAMPLED, live_guards, lock_ignoring_poison, sample_forever};
 
@@ -282,15 +285,25 @@ impl ProcessMemoryGuard {
     /// 0) adds that bookkeeping without any guest growth for the guard to
     /// refuse. Counted, and logged a few times a minute however many arrive.
     pub fn admit_start(&self) -> Result<(), String> {
+        match self.start_refusal() {
+            Some(message) => {
+                self.count_refused_start(&message);
+                Err(message)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The reason [`Self::admit_start`] would refuse a start now, on a fresh
+    /// reading, without counting or logging a refusal. For a check whose
+    /// answer several starts share: each start it refuses is then counted
+    /// with [`Self::count_refused_start`].
+    pub(crate) fn start_refusal(&self) -> Option<String> {
         self.refresh();
         if !self.is_over() {
-            return Ok(());
+            return None;
         }
-        let refused = self
-            .refused_starts
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        let message = if !self.is_readable() {
+        Some(if !self.is_readable() {
             "this host cannot read its memory footprint and accepts no new workloads until accounting recovers".to_string()
         } else {
             format!(
@@ -299,7 +312,16 @@ impl ProcessMemoryGuard {
                 render_bytes(self.footprint_bytes()),
                 render_bytes(self.limit),
             )
-        };
+        })
+    }
+
+    /// Count one start refused for `message`, the reason
+    /// [`Self::start_refusal`] gave, and log it a few times a minute.
+    pub(crate) fn count_refused_start(&self, message: &str) {
+        let refused = self
+            .refused_starts
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         if let Some(suppressed) = START_REFUSAL_WARN.admit() {
             tracing::warn!(
                 refused_starts = refused,
@@ -307,7 +329,6 @@ impl ProcessMemoryGuard {
                 "refused a workload start: {message}. Check memory accounting and capacity before retrying"
             );
         }
-        Err(message)
     }
 
     /// Take a reading that may only move the state up (see [`Self::refresh`]).
@@ -512,16 +533,16 @@ impl ProcessMemoryGuard {
     /// initial reading before returning; an unavailable reading is retried by
     /// the sampler rather than permanently disabling this guard.
     pub fn spawn_sampler(self: &Arc<Self>) -> anyhow::Result<()> {
-        self.spawn_sampler_with_reading(process_footprint)
+        self.spawn_sampler_with_reading(FootprintReader::read)
     }
 
     fn spawn_sampler_with_reading(
         self: &Arc<Self>,
-        read: impl FnOnce() -> Option<u64>,
+        read: impl FnOnce(&mut FootprintReader) -> Option<u64>,
     ) -> anyhow::Result<()> {
         // Keep the initial read ordered with periodic and on-demand reads.
         let mut sampled = lock_ignoring_poison(&SAMPLED);
-        match read() {
+        match sampled.read(read) {
             Some(footprint) => {
                 sampled.failed_reads = 0;
                 self.observe(footprint);
@@ -558,6 +579,10 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
+
+    fn linux_footprint(status: &str) -> Option<u64> {
+        footprint::linux_footprint(status, footprint::LinuxAccounting::Native)
+    }
 
     #[test]
     fn metrics_follow_provider_lifetimes_without_duplicate_series() -> anyhow::Result<()> {
@@ -611,7 +636,7 @@ mod tests {
     #[test]
     fn an_unreadable_initial_sample_is_retried() -> anyhow::Result<()> {
         let guard = Arc::new(ProcessMemoryGuard::new(1));
-        guard.spawn_sampler_with_reading(|| None)?;
+        guard.spawn_sampler_with_reading(|_| None)?;
         // Exercise the real sampler registration and background reader, not
         // just observe(): the regression omitted registration on this path.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -693,6 +718,25 @@ mod tests {
         assert_eq!(linux_footprint(status), Some(3 * MIB));
         let with_page_tables = "VmRSS:\t  2048 kB\nVmPTE:\t  1024 kB\nVmSwap:\t  1024 kB\n";
         assert_eq!(linux_footprint(with_page_tables), Some(4 * MIB));
+    }
+
+    #[test]
+    fn linux_uses_first_fields_and_ignores_an_unused_fallback() {
+        let status = "VmRSS: garbage kB\nVmSwap: 1024 kB\nVmPTE: 1024 kB\n\
+                      Name: x\nRssAnon: 2048 kB\nRssAnon: garbage kB\nVmSwap: garbage kB\n";
+        assert_eq!(linux_footprint(status), Some(4 * MIB));
+        assert_eq!(linux_footprint("VmRSS: garbage kB\nVmPTE: 1024 kB\n"), None);
+    }
+
+    #[test]
+    fn linux_matches_whole_accounting_names_with_either_line_ending() {
+        let status = "RssAnonExtra: 9000 kB\nVmPTEExtra: 9000 kB\n\
+                      RssAnon: 2048 kB\nVmPTE: 1024 kB\nVmSwap: 1024 kB";
+        for ending in ["\n", "\r\n"] {
+            let status = status.replace('\n', ending);
+            assert_eq!(linux_footprint(&status), Some(4 * MIB));
+            assert_eq!(linux_footprint(&format!("{status}{ending}")), Some(4 * MIB));
+        }
     }
 
     #[test]

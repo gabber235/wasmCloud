@@ -120,6 +120,8 @@ async fn start(
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "nats-blobstore-workload".to_string(),
             annotations: HashMap::new(),
@@ -154,7 +156,7 @@ async fn start(
                         config.insert("host".to_string(), "foo".to_string());
                         config
                     },
-                    name: None,
+                    ..Default::default()
                 },
                 WitInterface {
                     namespace: "wasi".to_string(),
@@ -174,7 +176,7 @@ async fn start(
                         config.insert("buckets".to_string(), "my-container-real".to_string());
                         config
                     },
-                    name: None,
+                    ..Default::default()
                 },
             ],
             volumes: vec![],

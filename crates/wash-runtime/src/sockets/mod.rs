@@ -46,6 +46,10 @@ pub(crate) const MAX_UDP_DATAGRAM_SIZE: usize = u16::MAX as usize;
 #[derive(Default)]
 pub struct WasiSocketsCtx {
     pub(crate) socket_addr_check: SocketAddrCheck,
+    /// HTTP loopback uses the host's gate without the raw socket port grant.
+    pub(crate) http_egress_gate: Option<crate::host::egress_policy::EgressAddressGate>,
+    /// Shared with in-process HTTP calls and delegated egress.
+    pub(crate) http_quota: Option<crate::host::quota::GuestConnectionQuota>,
     pub(crate) allowed_network_uses: AllowedNetworkUses,
     /// Which names this component may resolve through
     /// `wasi:sockets/ip-name-lookup`, beyond those `allowed_hosts` names.
@@ -53,7 +57,7 @@ pub struct WasiSocketsCtx {
     /// The egress allowlist `socket_addr_check` decides against. Held here as
     /// well because a name it permits connecting to may also be resolved.
     pub(crate) allowed_hosts: Arc<[crate::host::allowed_hosts::AllowedHost]>,
-    pub(crate) loopback: Arc<std::sync::Mutex<loopback::Network>>,
+    pub(crate) loopback: LoopbackLease,
     /// What this store's lookups returned. Shared with `socket_addr_check`,
     /// which is how a name entry in `allowedHosts` permits a socket.
     pub(crate) resolved_names: Arc<resolved_names::ResolvedNames>,
@@ -74,14 +78,67 @@ impl WasiSocketsCtx {
         let names = Arc::clone(&resolved_names);
         let allowed_hosts = Arc::clone(&policy.allowed_hosts);
         Self {
+            http_quota: policy.quota.clone(),
+            http_egress_gate: Some(
+                crate::host::egress_policy::EgressAddressGate::from_socket_policy(&policy),
+            ),
             socket_addr_check: SocketAddrCheck::new(move |addr, reason| {
                 policy.decide_for_store(reason, addr, &names)
             }),
             allowed_network_uses: AllowedNetworkUses::default(),
             allowed_ip_name_lookups,
             allowed_hosts,
-            loopback,
+            loopback: loopback.into(),
             resolved_names,
+        }
+    }
+}
+
+/// One store's use of its workload's loopback network. A torn-down store does
+/// not drop its sockets one by one, so dropping this frees the ports they held.
+pub struct LoopbackLease {
+    network: Arc<std::sync::Mutex<loopback::Network>>,
+    /// Set by the store's first socket. Without one, the store holds no port.
+    owner: std::sync::OnceLock<loopback::Owner>,
+}
+
+impl LoopbackLease {
+    /// The owner this store's sockets bind their virtual ports for.
+    pub fn owner(&self) -> loopback::Owner {
+        *self.owner.get_or_init(loopback::Owner::new)
+    }
+}
+
+impl From<Arc<std::sync::Mutex<loopback::Network>>> for LoopbackLease {
+    fn from(network: Arc<std::sync::Mutex<loopback::Network>>) -> Self {
+        Self {
+            network,
+            owner: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl Default for LoopbackLease {
+    fn default() -> Self {
+        Self::from(Arc::default())
+    }
+}
+
+impl Deref for LoopbackLease {
+    type Target = Arc<std::sync::Mutex<loopback::Network>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.network
+    }
+}
+
+impl Drop for LoopbackLease {
+    fn drop(&mut self) {
+        if let Some(&owner) = self.owner.get() {
+            self.network
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release(owner);
         }
     }
 }
@@ -397,6 +454,25 @@ pub fn add_p3_to_linker(
     Ok(())
 }
 
+/// Every `wasi:sockets` interface, p2 and p3, served through `view`.
+pub(crate) fn add_to_linker_with(
+    linker: &mut wasmtime::component::Linker<crate::engine::ctx::SharedCtx>,
+    view: fn(&mut crate::engine::ctx::SharedCtx) -> WasiSocketsCtxView<'_>,
+) -> anyhow::Result<()> {
+    use wasmtime_wasi::p2::bindings::sockets as p2;
+    use wasmtime_wasi::p3::bindings::sockets as p3;
+    p2::tcp::add_to_linker::<_, WasiSockets>(linker, view)?;
+    p2::udp::add_to_linker::<_, WasiSockets>(linker, view)?;
+    p2::tcp_create_socket::add_to_linker::<_, WasiSockets>(linker, view)?;
+    p2::udp_create_socket::add_to_linker::<_, WasiSockets>(linker, view)?;
+    p2::instance_network::add_to_linker::<_, WasiSockets>(linker, view)?;
+    p2::network::add_to_linker::<_, WasiSockets>(linker, &Default::default(), view)?;
+    p2::ip_name_lookup::add_to_linker::<_, WasiSockets>(linker, view)?;
+    p3::ip_name_lookup::add_to_linker::<_, WasiSockets>(linker, view)?;
+    p3::types::add_to_linker::<_, WasiSockets>(linker, view)?;
+    Ok(())
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SocketAddressFamily {
     Ipv4,
@@ -509,5 +585,30 @@ mod tests_p3 {
             code,
             wasmtime_wasi::p3::bindings::sockets::types::ErrorCode::ConnectionRefused
         ));
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[allow(clippy::unwrap_used)]
+mod lease_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A store that never opened a socket does not touch the shared network
+    /// when it is dropped.
+    #[test]
+    fn a_store_without_sockets_does_not_lock_the_network_on_drop() {
+        let network: Arc<std::sync::Mutex<loopback::Network>> = Arc::default();
+        let lease = LoopbackLease::from(Arc::clone(&network));
+        let held = network.lock().unwrap();
+        let (done, dropped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(lease);
+            done.send(()).unwrap();
+        });
+        let result = dropped.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        assert!(result.is_ok(), "dropping the lease waited for the network");
     }
 }

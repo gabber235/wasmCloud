@@ -190,7 +190,7 @@ impl WitWorld {
 /// - `wasi:http` - Just namespace and package
 /// - `wasi:http/incoming-handler` - With a single interface
 /// - `wasi:http/incoming-handler,outgoing-handler@0.2.0` - Multiple interfaces with version
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WitInterface {
     /// The namespace of the interface (e.g., "wasi")
     pub namespace: String,
@@ -250,9 +250,13 @@ impl WitInterface {
     }
 
     /// Merges another WitInterface into this one, returning a boolean
-    /// indicating whether the merge was successful (aka if the [`WitInterface::instance`]s matched).
+    /// indicating whether the namespace, package, name, and exact version matched.
     pub fn merge(&mut self, other: &WitInterface) -> bool {
-        if self.instance() != other.instance() {
+        if self.namespace != other.namespace
+            || self.package != other.package
+            || self.name != other.name
+            || self.version != other.version
+        {
             return false;
         }
 
@@ -322,6 +326,13 @@ impl WitInterface {
             && self.package == "http"
             && (self.interfaces.contains("incoming-handler") || self.interfaces.contains("handler"))
     }
+
+    /// Returns `true` if this interface is `wasi:cli/run` — the one interface of
+    /// `wasi:cli` the WASI base does not serve, since a component exports `run`
+    /// rather than importing it from the host.
+    pub fn is_cli_run(&self) -> bool {
+        self.namespace == "wasi" && self.package == "cli" && self.interfaces.contains("run")
+    }
 }
 
 /// Whether two interface versions resolve to one another under the Component
@@ -362,6 +373,8 @@ pub(crate) const WASI_BASE_PACKAGES: &[&str] = &[
     "cli",
     "sockets",
     "http",
+    #[cfg(feature = "wasi-tls")]
+    "tls",
 ];
 
 /// Versions of a [`WASI_BASE_PACKAGES`] package the host links. Anything
@@ -371,8 +384,18 @@ fn wasi_base_versions(package: &str) -> &'static [semver::Version] {
     const P2: &[semver::Version] = &[semver::Version::new(0, 2, 0)];
     const P2_AND_P3: &[semver::Version] =
         &[semver::Version::new(0, 2, 0), semver::Version::new(0, 3, 0)];
+    #[cfg(feature = "wasi-tls")]
+    #[expect(
+        clippy::expect_used,
+        reason = "the linked TLS version is a valid constant"
+    )]
+    static TLS: std::sync::LazyLock<[semver::Version; 1]> = std::sync::LazyLock::new(|| {
+        [semver::Version::parse("0.3.0-draft").expect("valid linked TLS version")]
+    });
     match package {
         "io" => P2,
+        #[cfg(feature = "wasi-tls")]
+        "tls" => TLS.as_ref(),
         _ => P2_AND_P3,
     }
 }
@@ -487,7 +510,7 @@ mod tests {
             ]
             .into_iter()
             .collect::<Config>(),
-            name: None,
+            ..Default::default()
         };
 
         let rendered = format!("{interface:?}");
@@ -508,9 +531,7 @@ mod tests {
             namespace: namespace.to_string(),
             package: package.to_string(),
             interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
-            version: None,
-            config: Config::new(),
-            name: None,
+            ..Default::default()
         }
     }
 
@@ -525,8 +546,7 @@ mod tests {
             package: package.to_string(),
             interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
             version: Some(semver::Version::parse(version).unwrap()),
-            config: Config::new(),
-            name: None,
+            ..Default::default()
         }
     }
 
@@ -666,6 +686,33 @@ mod tests {
             "wasmcloud:random/random@0.2.2",
         ] {
             assert!(!WitInterface::from(other).is_host_builtin(), "{other}");
+        }
+    }
+
+    #[test]
+    fn tls_builtin_matches_only_the_linked_draft_when_enabled() {
+        for interface in [
+            "wasi:tls/client@0.3.0-draft",
+            "wasi:tls/types@0.3.0-draft",
+            "wasi:tls/client",
+        ] {
+            assert_eq!(
+                WitInterface::from(interface).is_host_builtin(),
+                cfg!(feature = "wasi-tls"),
+                "{interface}",
+            );
+        }
+        for interface in [
+            "wasi:tls/client@0.2.0-draft",
+            "wasi:tls/client@0.3.0",
+            "wasi:tls/client@0.3.1-draft",
+            "wasi:tls/client@0.3.0-rc.1",
+            "other:tls/client@0.3.0-draft",
+        ] {
+            assert!(
+                !WitInterface::from(interface).is_host_builtin(),
+                "{interface}"
+            );
         }
     }
 
@@ -1027,6 +1074,61 @@ mod tests {
 
         // One named, one unnamed => different instances => merge fails
         assert!(!iface1.merge(&iface2));
+    }
+
+    #[test]
+    fn test_merge_exact_identity_and_config() {
+        for (left, right, matches) in [
+            ("wasi:keyvalue", "wasi:keyvalue", true),
+            ("wasi:keyvalue@0.2.0", "wasi:keyvalue@0.2.0", true),
+            (
+                "wasi:keyvalue@0.2.0-rc.1+build.1",
+                "wasi:keyvalue@0.2.0-rc.1+build.1",
+                true,
+            ),
+            ("wasi:keyvalue", "custom:keyvalue", false),
+            ("wasi:keyvalue", "wasi:blobstore", false),
+            ("wasi:keyvalue", "wasi:keyvalue@0.2.0", false),
+            ("wasi:keyvalue@0.2.0", "wasi:keyvalue", false),
+            ("wasi:keyvalue@0.2.0", "wasi:keyvalue@0.2.1", false),
+            (
+                "wasi:keyvalue@0.2.0-rc.1",
+                "wasi:keyvalue@0.2.0-rc.2",
+                false,
+            ),
+            (
+                "wasi:keyvalue@0.2.0+build.1",
+                "wasi:keyvalue@0.2.0+build.2",
+                false,
+            ),
+        ] {
+            let mut target = WitInterface::from(left);
+            target.interfaces.insert("store".into());
+            target.config = [("retained", "original"), ("overridden", "old")].into();
+            let original = target.clone();
+            let mut source = WitInterface::from(right);
+            source.interfaces.insert("atomics".into());
+            source.config = [("overridden", "new"), ("added", "value")].into();
+
+            assert_eq!(target.merge(&source), matches, "{left} / {right}");
+            if matches {
+                assert_eq!(
+                    target.interfaces,
+                    HashSet::from(["store".into(), "atomics".into()])
+                );
+                assert_eq!(
+                    target.config,
+                    [
+                        ("retained", "original"),
+                        ("overridden", "new"),
+                        ("added", "value")
+                    ]
+                    .into()
+                );
+            } else {
+                assert_eq!(target, original);
+            }
+        }
     }
 
     #[test]

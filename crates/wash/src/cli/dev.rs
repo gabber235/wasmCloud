@@ -4,6 +4,8 @@ use std::{
     sync::Arc,
 };
 
+mod secrets;
+
 use anyhow::{Context as _, bail, ensure};
 use bytes::Bytes;
 use clap::Args;
@@ -27,7 +29,7 @@ use crate::{
         CliCommand, CliContext, CommandOutput, component_build::build_dev_component,
         oci::OCI_CACHE_DIR, signal,
     },
-    config::{Config, WorkloadConfig, load_config_with_defaults},
+    config::{Config, DevComponent, DevConfig, WorkloadConfig, load_config_with_defaults},
     wit::WitConfig,
     workload::{ResolvedWorkload, resolve_component_workload, resolve_workload},
 };
@@ -63,6 +65,19 @@ fn dev_socket_policy(
     })
 }
 
+/// Publishing settings for a dev session.
+///
+/// On, unlike `wash host`: a developer running `wash dev` already trusts this
+/// code, and needing a flag to reach a port on their own machine adds friction
+/// and no safety. The default bind address is loopback, so nothing is exposed
+/// to the network.
+fn dev_publish_config() -> Arc<wash_runtime::host::ports::PublishConfig> {
+    Arc::new(wash_runtime::host::ports::PublishConfig {
+        enabled: true,
+        ..Default::default()
+    })
+}
+
 impl CliCommand for DevCommand {
     async fn handle(&self, ctx: &CliContext) -> anyhow::Result<CommandOutput> {
         wash_runtime::init_crypto();
@@ -93,6 +108,14 @@ impl CliCommand for DevCommand {
         .context("failed to load config for development")?;
 
         let dev_config = config.dev();
+        // Checked before the session starts, so a bad declaration names the
+        // config entry the author wrote.
+        dev_config.validate_service_ports()?;
+        let ingress_tls = dev_config.ingress_tls()?;
+
+        // Before opening listeners or running the build.
+        let dev_secrets = Arc::new(secrets::mint(&dev_config.secrets, project_dir)?);
+        secrets::ensure_not_mounted(&dev_config.secrets, &dev_config.volumes, project_dir)?;
 
         // Shared by every image source a dev session can name: the dev
         // component's sidecars, its service, and the host component plugins.
@@ -107,6 +130,15 @@ impl CliCommand for DevCommand {
             .unwrap_or_else(|| "0.0.0.0:8000".to_string());
 
         let mut engine_builder = Engine::builder()
+            // What the cache holds is loaded as code: no workload may mount it.
+            .with_reserved_host_paths([ctx.cache_dir().join(OCI_CACHE_DIR)])
+            .with_reserved_host_paths(config.reserved_host_paths(project_dir))
+            .with_reserved_host_paths(dev_config.secrets.iter().filter_map(|entry| {
+                entry
+                    .from_file
+                    .as_deref()
+                    .map(|path| wash_runtime::config_source::source_file_path(path, project_dir))
+            }))
             .with_pooling_allocator(true)
             .with_fuel_consumption(ctx.meters().consumes_fuel());
         for name in &dev_config.wasm_proposals {
@@ -139,15 +171,14 @@ impl CliCommand for DevCommand {
         // The session's volumes are the developer's own declaration, so they
         // are exactly what the session permits; nothing else can name one.
         engine_builder = engine_builder
-            .with_allowed_host_paths(dev_config.volumes.iter().map(|v| v.host_path.clone()))
-            // Out of `$TMPDIR`: the scratch root is reserved, and a session
-            // mounting `/tmp` as a volume would otherwise be refused.
-            .with_scratch_root(ctx.cache_dir().join("scratch"));
+            .with_allowed_host_paths(dev_config.volumes.iter().map(|v| v.host_path.clone()));
         let engine = engine_builder.build()?;
 
+        let publish_config = dev_publish_config();
         let mut host_builder = Host::builder()
             .with_engine(engine.clone())
-            .with_meters(Meters::new(ctx.meters()));
+            .with_meters(Meters::new(ctx.meters()))
+            .with_publish_config(Arc::clone(&publish_config));
 
         // Enable wasi config. `copy_environment = true` surfaces each
         // component's `LocalResources.environment` via `wasi:config/store`,
@@ -217,13 +248,13 @@ impl CliCommand for DevCommand {
         // grant.
         //
         // A dev host declares bindings the same way `wash host` does
-        // (`dev.wasmcloud_nats`, with `dev.data_nats_url` as the address a
-        // binding falls back to), but leaves a workload free to describe its
-        // own: a project's manifest has to stay runnable on its own, and the
-        // operator boundary `wash host` enforces has no one to enforce it for
-        // here. With no `data_nats_url` there is no default, and a binding
-        // must name its own servers — in `dev.wasmcloud_nats`, or inline on
-        // the interface.
+        // (a `dev.plugins` entry with `id: wasmcloud-nats`, with
+        // `dev.data_nats_url` as the address a binding falls back to), but
+        // leaves a workload free to describe its own: a project's manifest has
+        // to stay runnable on its own, and the operator boundary `wash host`
+        // enforces has no one to enforce it for here. With no `data_nats_url`
+        // there is no default, and a binding must name its own servers, in
+        // that `dev.plugins` entry or inline on the interface.
         host_builder = host_builder.with_plugin(Arc::new(
             plugin::wasmcloud_nats::WasmcloudNats::new().with_lattice_prefixes(vec![
                 format!("{}.", wash_runtime::washlet::HOST_API_PREFIX),
@@ -265,7 +296,11 @@ impl CliCommand for DevCommand {
         // Checked anyway, so an entry a host would refuse fails in dev first.
         check_local_routes(&dev_config.host_interfaces)?;
 
-        let http_handler = wash_runtime::host::http::DevRouter::default();
+        let workload_id = uuid::Uuid::new_v4();
+        let http_handler = wash_runtime::host::http::DevRouter::with_secrets(
+            workload_id.to_string(),
+            dev_secrets.iter().map(|m| m.secret.clone()),
+        );
 
         // Outbound (egress) trust roots for the component's outgoing HTTPS
         // calls. Distinct from `tls_*_path` below, which configure the ingress
@@ -286,34 +321,8 @@ impl CliCommand for DevCommand {
         let mut ingress_builder =
             wash_runtime::host::http::Ingress::builder(http_handler, http_addr.parse()?)
                 .outgoing_handler(outgoing_handler);
-        let protocol = if let (Some(cert_path), Some(key_path)) =
-            (&dev_config.tls_cert_path, &dev_config.tls_key_path)
-        {
-            ensure!(
-                cert_path.exists(),
-                "TLS certificate file does not exist: {}",
-                cert_path.display()
-            );
-            ensure!(
-                key_path.exists(),
-                "TLS private key file does not exist: {}",
-                key_path.display()
-            );
-
-            if let Some(ca_path) = &dev_config.tls_ca_path {
-                ensure!(
-                    ca_path.exists(),
-                    "CA certificate file does not exist: {}",
-                    ca_path.display()
-                );
-            }
-
-            let mut tls = wash_runtime::host::http::TlsConfig::new(cert_path, key_path);
-            if let Some(ca) = dev_config.tls_ca_path.as_deref() {
-                tls = tls.with_ca(ca);
-            }
+        let protocol = if let Some(tls) = ingress_tls {
             ingress_builder = ingress_builder.tls(tls);
-
             debug!("TLS configured - server will use HTTPS");
             "https"
         } else {
@@ -409,46 +418,17 @@ impl CliCommand for DevCommand {
             feature = "wasi-webgpu"
         ))]
         if dev_config.wasi_webgpu {
-            host_builder =
-                host_builder.with_plugin(Arc::new(plugin::wasi_webgpu::WebGpu::default()))?;
+            host_builder = host_builder.with_plugin(Arc::new(plugin::wasi_webgpu::WebGpu::new(
+                plugin::wasi_webgpu::WebGpuBackend::All,
+            )?))?;
             debug!("WASI WebGPU plugin registered");
         }
 
-        // Host component plugins: WebAssembly components that provide host
-        // capabilities, each in its own supervised store. Fetched (local file or
-        // OCI) and registered before the host starts — last, so every native
-        // plugin above is already registered and a loading plugin's own
-        // capability imports (config, secrets, keyvalue, ...) can resolve
-        // against the full native set.
-        #[cfg(feature = "host-component-plugins")]
-        {
-            let native_plugins = host_builder.native_plugins();
-            let host_ref = host_builder.host_ref();
-            for hp in dev_config.component_plugins()? {
-                let spec = hp.to_spec(&config, project_dir, Some(project_dir))?;
-                let plugin = wash_runtime::plugin::component_host::load_component_plugin(
-                    &spec,
-                    &engine,
-                    oci_config.clone(),
-                    &native_plugins,
-                    Some(host_ref.clone()),
-                    Some(Arc::clone(&socket_policy)),
-                )
-                .await
-                .with_context(|| format!("failed to load host component plugin '{}'", spec.id))?;
-                host_builder = host_builder.with_plugin(plugin)?;
-                debug!(id = %spec.id, "host component plugin registered");
-            }
-        }
-
-        // After every plugin is registered, so `build()` can refuse a
-        // declaration naming an id this host has no plugin for.
-        //
-        // `dev.data_nats_url` is the address a `wasmcloud:nats` binding, or a
-        // `wasi:blobstore` one naming credentials, falls back to. An anchored
-        // bundle rather than a plain default: a binding that names its own
-        // `servers` is pointing somewhere else, and should inherit nothing
-        // else from the dev NATS either.
+        // `dev.data_nats_url` is the address a `wasmcloud:nats` binding falls
+        // back to. An anchored bundle rather than a plain default: a binding
+        // that names its own `servers` is pointing somewhere else, and should
+        // inherit nothing else from the dev NATS either. Resolved before the
+        // component plugins load, which take their TLS trust from it.
         let mut plugin_bindings =
             dev_config.to_plugin_bindings(&config, project_dir, Some(project_dir))?;
         if let Some(url) = &dev_config.data_nats_url {
@@ -462,6 +442,37 @@ impl CliCommand for DevCommand {
                 plugin_bindings = plugin_bindings.with_plugin(set);
             }
         }
+
+        // Host component plugins: WebAssembly components that provide host
+        // capabilities, each in its own supervised store. Fetched (local file or
+        // OCI) and registered before the host starts — last, so every native
+        // plugin above is already registered and a loading plugin's own
+        // capability imports (config, secrets, keyvalue, ...) can resolve
+        // against the full native set.
+        #[cfg(feature = "host-component-plugins")]
+        {
+            let native_plugins = host_builder.native_plugins();
+            let host_ref = host_builder.host_ref();
+            for hp in dev_config.component_plugins()? {
+                let spec = hp.to_spec(&config, project_dir, Some(project_dir), &plugin_bindings)?;
+                let plugin = wash_runtime::plugin::component_host::load_component_plugin(
+                    &spec,
+                    &engine,
+                    oci_config.clone(),
+                    &native_plugins,
+                    Some(host_ref.clone()),
+                    Some(Arc::clone(&socket_policy)),
+                    Some(Arc::clone(&publish_config)),
+                )
+                .await
+                .with_context(|| format!("failed to load host component plugin '{}'", spec.id))?;
+                host_builder = host_builder.with_plugin(plugin)?;
+                debug!(id = %spec.id, "host component plugin registered");
+            }
+        }
+
+        // After every plugin is registered, so `build()` can refuse a
+        // declaration naming an id this host has no plugin for.
         host_builder = host_builder.with_plugin_bindings(plugin_bindings);
 
         // Build and start the host
@@ -482,12 +493,34 @@ impl CliCommand for DevCommand {
         let wasm_bytes = tokio::fs::read(&build_result.component_path)
             .await
             .context("failed to read component file")?;
-        // Resolve workload-level env / config / allowed_hosts now (before
-        // running the component) so that bad config or missing secrets fail
-        // before we deploy. Pass project_dir as the repo root for the
-        // gitignored-secret warning.
-        let resolved_workload = resolve_workload(&config, project_dir, Some(project_dir))
-            .context("failed to resolve workload-level configuration")?;
+        // After the build, which may write a `file:` source these read. Off the
+        // runtime: a `file:` may be a named pipe that blocks until its writer
+        // appears, and the host is already serving.
+        let (resolved_workload, resolved_sidecars) = {
+            let config = config.clone();
+            let dev_config = dev_config.clone();
+            let project_dir = project_dir.to_path_buf();
+            let dev_secrets = Arc::clone(&dev_secrets);
+            tokio::task::spawn_blocking(move || {
+                let (workload, sidecars) =
+                    resolve_environments(&config, &dev_config, &project_dir, &dev_secrets)?;
+                anyhow::Ok((
+                    workload,
+                    sidecars
+                        .into_iter()
+                        .map(|(_, resolved)| resolved)
+                        .collect::<Vec<_>>(),
+                ))
+            })
+            .await
+            .context("failed to resolve the dev environments")??
+        };
+        // `resolve_sidecars` keeps `dev.components` order.
+        let sidecars = dev_config
+            .components
+            .iter()
+            .zip(resolved_sidecars)
+            .collect();
         if resolved_workload
             .allowed_hosts
             .contains(&wash_runtime::host::allowed_hosts::AllowedHost::Any)
@@ -499,15 +532,15 @@ impl CliCommand for DevCommand {
         }
         let workload = create_workload(
             &host,
-            &config,
-            project_dir,
+            &dev_config,
             wasm_bytes.into(),
             &resolved_workload,
+            sidecars,
             &oci_config,
         )
         .await?;
         // Running workload ID for reloads
-        let workload_id = reload_component(host.clone(), &workload, None).await?;
+        let workload_id = reload_component(host.clone(), &workload, workload_id, None).await?;
 
         // Display 127.0.0.1 instead of 0.0.0.0 for user-friendly clickable URL
         let display_addr = http_addr.replace("0.0.0.0", "127.0.0.1");
@@ -630,26 +663,64 @@ fn partition_local_routes(host_interfaces: &[WitInterface]) -> (Vec<&str>, Vec<&
         .partition(|entry| wash_runtime::host::http::parse_local_route(entry).is_some())
 }
 
-/// Thin wrapper around [`build_workload`]: extracts dev-component
-/// interfaces, loads sidecar bytes + interfaces, resolves each sidecar's
-/// overrides over the workload-level base, and (when configured) loads the
-/// service bytes. All workload-construction logic lives in `build_workload`.
+/// Resolve the workload and sidecar environments, with each dev secret's
+/// placeholder in place of its value.
+fn resolve_environments<'a>(
+    config: &Config,
+    dev_config: &'a DevConfig,
+    project_dir: &Path,
+    dev_secrets: &[secrets::Minted],
+) -> anyhow::Result<(ResolvedWorkload, Vec<(&'a DevComponent, ResolvedWorkload)>)> {
+    let mut workload = resolve_workload(config, project_dir, Some(project_dir))
+        .context("failed to resolve workload-level configuration")?;
+    secrets::deliver(dev_secrets, &mut workload.environment)?;
+    let sidecars = resolve_sidecars(config, dev_config, project_dir, &workload)?;
+    Ok((workload, sidecars))
+}
+
+fn resolve_sidecars<'a>(
+    config: &Config,
+    dev_config: &'a DevConfig,
+    project_dir: &Path,
+    base: &ResolvedWorkload,
+) -> anyhow::Result<Vec<(&'a DevComponent, ResolvedWorkload)>> {
+    dev_config
+        .components
+        .iter()
+        .map(|component| {
+            let resolved = resolve_component_workload(
+                base,
+                component,
+                config,
+                project_dir,
+                Some(project_dir),
+            )?;
+            secrets::ensure_inherited(
+                &dev_config.secrets,
+                &base.environment,
+                &resolved.environment,
+                &component.name,
+            )?;
+            Ok((component, resolved))
+        })
+        .collect()
+}
+
+/// Load the component interfaces and sidecar and service bytes for the resolved workload.
 async fn create_workload(
     host: &Host,
-    config: &Config,
-    project_dir: &Path,
+    dev_config: &DevConfig,
     bytes: Bytes,
     resolved_workload: &ResolvedWorkload,
+    resolved_sidecars: Vec<(&DevComponent, ResolvedWorkload)>,
     oci_config: &OciConfig,
 ) -> anyhow::Result<Workload> {
-    let dev_config = config.dev();
-
     let dev_interfaces = host
         .intersect_interfaces(&bytes)
         .context("failed to extract component interfaces")?;
 
-    let mut sidecars = Vec::with_capacity(dev_config.components.len());
-    for dev_component in &dev_config.components {
+    let mut sidecars = Vec::with_capacity(resolved_sidecars.len());
+    for (dev_component, workload) in resolved_sidecars {
         let name = &dev_component.name;
         let loaded = dev_component
             .source
@@ -660,14 +731,6 @@ async fn create_workload(
         let interfaces = host
             .intersect_interfaces(&loaded.bytes)
             .context("failed to extract component interfaces")?;
-        // Errors already name the component.
-        let workload = resolve_component_workload(
-            resolved_workload,
-            dev_component,
-            config,
-            project_dir,
-            Some(project_dir),
-        )?;
         sidecars.push(SidecarComponent {
             name: name.clone(),
             bytes: loaded.bytes,
@@ -705,7 +768,7 @@ async fn create_workload(
     };
 
     Ok(build_workload(
-        &dev_config,
+        dev_config,
         bytes,
         dev_interfaces,
         sidecars,
@@ -788,6 +851,7 @@ fn build_workload(
             bytes,
             digest: None,
             max_restarts: 0,
+            ports: dev_config.service_ports.clone(),
             local_resources: local_resources_for(resolved_workload),
         })
     } else {
@@ -808,6 +872,7 @@ fn build_workload(
                 bytes: configured_service.bytes,
                 digest: configured_service.digest,
                 max_restarts: 0,
+                ports: dev_config.service_ports.clone(),
                 local_resources: local_resources_for(resolved_workload),
             });
         }
@@ -833,6 +898,8 @@ fn build_workload(
     debug!("workload host interfaces: {:?}", host_interfaces);
 
     Workload {
+        owner: None,
+        plugin_secrets: Vec::new(),
         namespace: "default".to_string(),
         name: "dev".to_string(),
         annotations: HashMap::default(),
@@ -932,6 +999,7 @@ fn build_workload_host_interfaces(
 async fn reload_component(
     host: Arc<Host>,
     workload: &Workload,
+    new_id: uuid::Uuid,
     workload_id: Option<String>,
 ) -> anyhow::Result<String> {
     if let Some(workload_id) = workload_id {
@@ -941,7 +1009,7 @@ async fn reload_component(
 
     let response = host
         .workload_start(WorkloadStartRequest {
-            workload_id: uuid::Uuid::new_v4().to_string(),
+            workload_id: new_id.to_string(),
             workload: workload.to_owned(),
         })
         .await?;
@@ -1029,6 +1097,35 @@ mod lifecycle_tests {
         }
     }
 
+    #[test]
+    fn an_environment_that_replaces_a_placeholder_is_refused() -> anyhow::Result<()> {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir()?;
+        let mut token = tempfile::NamedTempFile::new_in(dir.path())?;
+        token.write_all(b"synthetic-credential")?;
+        for (section, expected) in [
+            (
+                "workload:\n  environment: {configFrom: [shared]}",
+                "workload.environment",
+            ),
+            (
+                "  components:\n    - name: sidecar\n      file: missing.wasm\n      environment: {configFrom: [shared]}",
+                "dev.components['sidecar'].environment",
+            ),
+        ] {
+            let yaml = format!(
+                "configs:\n  shared:\n    inline: {{TOKEN: overridden}}\ndev:\n  secrets:\n    - env: TOKEN\n      fromFile: {}\n      destinations: [api.example.com]\n{section}\n",
+                token.path().file_name().unwrap().to_string_lossy()
+            );
+            let config: Config = serde_saphyr::from_str(&yaml)?;
+            let dev = config.dev();
+            let minted = secrets::mint(&dev.secrets, dir.path())?;
+            let err = resolve_environments(&config, &dev, dir.path(), &minted).unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+        }
+        Ok(())
+    }
+
     fn component() -> Bytes {
         // Empty component with no imports or exports.
         Bytes::from_static(b"\0asm\x0d\0\x01\0")
@@ -1072,12 +1169,14 @@ mod lifecycle_tests {
             config: HashMap::from([("shared".into(), "workload".into())]),
             ..Default::default()
         };
+        let dev = config.dev();
+        let sidecars = resolve_sidecars(&config, &dev, dir.path(), &resolved)?;
         let workload = create_workload(
             &host(),
-            &config,
-            dir.path(),
+            &dev,
             component(),
             &resolved,
+            sidecars,
             &OciConfig::new_with_cache(dir.path().join("cache")),
         )
         .await?;
@@ -1129,10 +1228,10 @@ mod lifecycle_tests {
         };
         let workload = create_workload(
             &host(),
-            &config,
-            dir.path(),
+            &config.dev(),
             component(),
             &ResolvedWorkload::default(),
+            vec![],
             &OciConfig::new_with_cache(dir.path().join("cache")),
         )
         .await?;
@@ -1176,16 +1275,12 @@ mod lifecycle_tests {
                 dev: Some(dev),
                 ..Default::default()
             };
-            let error = create_workload(
-                &host,
-                &config,
-                dir.path(),
-                bytes,
-                &ResolvedWorkload::default(),
-                &oci,
-            )
-            .await
-            .unwrap_err();
+            let dev = config.dev();
+            let base = ResolvedWorkload::default();
+            let sidecars = resolve_sidecars(&config, &dev, dir.path(), &base)?;
+            let error = create_workload(&host, &dev, bytes, &base, sidecars, &oci)
+                .await
+                .unwrap_err();
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
         Ok(())
@@ -1202,8 +1297,15 @@ mod lifecycle_tests {
             None,
             &ResolvedWorkload::default(),
         );
-        let first = reload_component(Arc::clone(&host), &workload, None).await?;
-        let second = reload_component(Arc::clone(&host), &workload, Some(first.clone())).await?;
+        let first =
+            reload_component(Arc::clone(&host), &workload, uuid::Uuid::new_v4(), None).await?;
+        let second = reload_component(
+            Arc::clone(&host),
+            &workload,
+            uuid::Uuid::new_v4(),
+            Some(first.clone()),
+        )
+        .await?;
         assert_ne!(first, second);
         let old = host
             .workload_status(WorkloadStatusRequest { workload_id: first })
@@ -1232,7 +1334,7 @@ mod lifecycle_tests {
             None,
             &ResolvedWorkload::default(),
         );
-        let error = reload_component(Arc::clone(&host), &workload, None)
+        let error = reload_component(Arc::clone(&host), &workload, uuid::Uuid::new_v4(), None)
             .await
             .unwrap_err();
         assert!(
@@ -1265,10 +1367,7 @@ mod tests {
         WitInterface {
             namespace: namespace.into(),
             package: package.into(),
-            interfaces: HashSet::new(),
-            version: None,
-            config: Default::default(),
-            name: None,
+            ..Default::default()
         }
     }
 

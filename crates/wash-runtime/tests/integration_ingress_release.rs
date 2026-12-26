@@ -128,6 +128,8 @@ async fn a_workload_with_an_ephemeral_linked_call_releases_its_ingress() -> Resu
         let request = WorkloadStartRequest {
             workload_id: uuid::Uuid::new_v4().to_string(),
             workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "test".to_string(),
                 name: "ingress-release-linked".to_string(),
                 annotations: HashMap::new(),
@@ -237,8 +239,7 @@ async fn plugin_host_release(
                     package: "httpegress".to_string(),
                     interfaces: ["fetch".to_string()].into_iter().collect(),
                     version: Some(semver::Version::parse("0.1.0")?),
-                    config: Default::default(),
-                    name: None,
+                    ..Default::default()
                 },
             ],
         ))

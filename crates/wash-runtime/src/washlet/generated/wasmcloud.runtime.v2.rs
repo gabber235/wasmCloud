@@ -86,6 +86,12 @@ pub struct HostHeartbeat {
     /// per-tenant isolation.
     #[prost(string, tag = "18")]
     pub environment: ::prost::alloc::string::String,
+    /// Whether the host understands Workload.identity: it starts a workload that
+    /// names one only once it can admit that identity, and refuses it otherwise.
+    /// A host that predates the field leaves it false and would ignore the
+    /// identity, so the operator does not place such a workload on it.
+    #[prost(bool, tag = "19")]
+    pub workload_identity: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HostHeartbeatRequest {
@@ -412,6 +418,140 @@ pub struct Workload {
     pub wit_world: ::core::option::Option<WitWorld>,
     #[prost(message, repeated, tag = "6")]
     pub volumes: ::prost::alloc::vec::Vec<Volume>,
+    /// The identity the workload runs as. Unset runs it with none.
+    #[prost(message, optional, tag = "7")]
+    pub identity: ::core::option::Option<WorkloadIdentity>,
+    /// The object that controls the workload's replicas, as the control plane
+    /// verified it. Egress credential, broker and kind-qualified secret grants
+    /// match a workload by its namespace and this owner. Unset leaves the
+    /// workload matching none of them; a secret grant by name alone still
+    /// matches the workload's grouping name. Hosts that read this field label
+    /// their heartbeats runtime.wasmcloud.dev/accepts-workload-owner=true, and
+    /// the control plane sends it to no other host, since an older host refuses
+    /// a request with a field it does not know.
+    #[prost(message, optional, tag = "8")]
+    pub owner: ::core::option::Option<WorkloadOwner>,
+    /// Entries of the host's plugin-backed `secrets:` catalog whose values this
+    /// workload receives through its `wasmcloud:secrets` imports. The host
+    /// authorizes and resolves them when it binds the workload; a request never
+    /// carries the values.
+    #[prost(message, repeated, tag = "9")]
+    pub plugin_secrets: ::prost::alloc::vec::Vec<PluginSecretRef>,
+}
+/// A workload's reference to an entry of the host's plugin-backed `secrets:`
+/// catalog.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PluginSecretRef {
+    /// The catalog entry.
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// Secret key -> the entry's key it takes. Empty takes every key of the
+    /// entry under its own name.
+    #[prost(map = "string, string", tag = "2")]
+    pub keys: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+}
+/// The controller a workload belongs to, in the workload's namespace: for
+/// example kind WorkloadDeployment, its name, and its UID. A workload with no
+/// controller is its own owner. Kinds keep names apart, so a Workload and a
+/// WorkloadDeployment of the same name are different owners, and the UID keeps
+/// an object recreated under the same name apart from the one it replaced.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WorkloadOwner {
+    #[prost(string, tag = "1")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub uid: ::prost::alloc::string::String,
+}
+/// What the control plane grants a workload's identity. The host generates
+/// every key itself and asks its issuer for SVIDs, presenting the scheduling
+/// lease; nothing here is a credential the workload can use. The identity is
+/// resolved in the workload's namespace.
+#[derive(Clone, PartialEq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct WorkloadIdentity {
+    /// The named WorkloadIdentity the workload runs as, if it names one.
+    #[prost(string, tag = "1")]
+    pub identity_ref: ::prost::alloc::string::String,
+    /// Digests every component, and the service if any, must have to start with
+    /// this identity: sha256:<lowercase hex> of the component's wasm bytes as the
+    /// host compiles them. For an OCI artifact that is the digest of its
+    /// uncompressed wasm layer, not of its manifest. Required.
+    #[prost(string, repeated, tag = "2")]
+    pub approved_digests: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Opaque proof that this host may run the workload, passed to the issuer.
+    /// Required. Replaced with WorkloadIdentityRenew before it expires.
+    #[prost(bytes = "vec", tag = "3")]
+    pub scheduling_lease: ::prost::alloc::vec::Vec<u8>,
+    /// When the scheduling lease expires, in seconds since the Unix epoch.
+    #[prost(int64, tag = "4")]
+    pub scheduling_lease_expires_at: i64,
+    /// Audiences the host keeps a JWT-SVID for, one SVID per audience.
+    #[prost(string, repeated, tag = "5")]
+    pub jwt_audiences: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// HTTPS destinations the host presents the X.509-SVID to.
+    #[prost(message, repeated, tag = "6")]
+    pub mtls_destinations: ::prost::alloc::vec::Vec<MtlsDestination>,
+    /// Exact host names the host's HTTPS ingress presents the X.509-SVID for,
+    /// picked by SNI. Requests on such a connection must route to this workload.
+    #[prost(string, repeated, tag = "7")]
+    pub ingress_hosts: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Compact Ed25519 JWS authenticating the host, workload, namespace,
+    /// identity and owner, approved digests, iat, exp and increasing seq.
+    /// Required by hosts with a lease verifier unless legacy leases are enabled.
+    #[prost(bytes = "vec", tag = "8")]
+    pub signed_lease: ::prost::alloc::vec::Vec<u8>,
+    /// Peer trust domains whose callers the host's HTTPS ingress accepts for
+    /// this workload, besides the host's own. Unset accepts every trust domain
+    /// the host holds a bundle for.
+    #[prost(message, optional, tag = "9")]
+    pub peer_trust_domains: ::core::option::Option<PeerTrustDomains>,
+}
+/// A list of SPIFFE trust domains, set even when empty.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PeerTrustDomains {
+    #[prost(string, repeated, tag = "1")]
+    pub trust_domains: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+/// An exact HTTPS host and port the X.509-SVID is presented to. The server is
+/// verified against the host's roots, by host name, unless server_spiffe_id is
+/// set.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MtlsDestination {
+    #[prost(string, tag = "1")]
+    pub host: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub port: u32,
+    /// Verify the server by its X.509-SVID against the host's trust bundles
+    /// instead: spiffe://<trust domain> admits any ID in that trust domain, and
+    /// an ID with a path admits that ID alone. The host name is not checked.
+    #[prost(string, tag = "4")]
+    pub server_spiffe_id: ::prost::alloc::string::String,
+}
+/// A port a workload's service listens on inside the workload's virtual
+/// network, and whether the host exposes it on a real address.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Port {
+    /// Names this port within the workload. Appears in logs and in the error
+    /// when two declarations claim the same real port.
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// The port the service binds on 127.0.0.1 inside its virtual network.
+    #[prost(uint32, tag = "2")]
+    pub port: u32,
+    /// "TCP" (the default) or "UDP". A UDP port may be declared, so the
+    /// workload's own components reach it, but only TCP can be published.
+    #[prost(string, tag = "3")]
+    pub protocol: ::prost::alloc::string::String,
+    /// Real port the host binds, splicing accepted connections into the
+    /// service's listener. 0 declares the port without exposing it. Needs a
+    /// host that allows publishing.
+    #[prost(uint32, tag = "4")]
+    pub publish: u32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Service {
@@ -426,6 +566,11 @@ pub struct Service {
     pub image_pull_secret: ::core::option::Option<ImagePullSecret>,
     #[prost(enumeration = "ImagePullPolicy", tag = "5")]
     pub image_pull_policy: i32,
+    /// Ports the service listens on inside the workload's virtual network, and
+    /// which of them the host exposes on a real address. Empty, the service is
+    /// reachable only by the workload's own components.
+    #[prost(message, repeated, tag = "6")]
+    pub ports: ::prost::alloc::vec::Vec<Port>,
 }
 /// Represents the WIT World (WebAssembly Interface Types)
 /// World Resolution is the intersection of all Component 'root' interfaces with Host interfaces. It must overlap 100%.
@@ -731,6 +876,35 @@ pub struct WorkloadStopResponse {
     #[prost(message, optional, tag = "1")]
     pub workload_status: ::core::option::Option<WorkloadStatus>,
 }
+/// Replace a running workload's scheduling lease. Hosts with a lease verifier
+/// authenticate the signature and claims before changing any stored state.
+/// Renewals must have a higher signed seq and cannot shorten the current lease.
+/// Legacy unsigned leases require the host's explicit migration setting when a
+/// verifier is configured.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct WorkloadIdentityRenewRequest {
+    #[prost(string, tag = "1")]
+    pub workload_id: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub scheduling_lease: ::prost::alloc::vec::Vec<u8>,
+    /// In seconds since the Unix epoch.
+    #[prost(int64, tag = "3")]
+    pub scheduling_lease_expires_at: i64,
+    /// The WorkloadIdentity.identity_ref the workload started with, so a renewal
+    /// meant for another identity under the same workload_id is refused.
+    #[prost(string, tag = "4")]
+    pub identity_ref: ::prost::alloc::string::String,
+    /// Same compact JWS format as WorkloadIdentity.signed_lease.
+    #[prost(bytes = "vec", tag = "5")]
+    pub signed_lease: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WorkloadIdentityRenewResponse {
+    /// Empty when the lease was replaced; otherwise why it was not.
+    #[prost(string, tag = "1")]
+    pub error: ::prost::alloc::string::String,
+}
 /// Generated client implementations.
 pub mod workload_service_client {
     #![allow(
@@ -910,6 +1084,35 @@ pub mod workload_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        pub async fn workload_identity_renew(
+            &mut self,
+            request: impl tonic::IntoRequest<super::WorkloadIdentityRenewRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::WorkloadIdentityRenewResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/wasmcloud.runtime.v2.WorkloadService/WorkloadIdentityRenew",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "wasmcloud.runtime.v2.WorkloadService",
+                        "WorkloadIdentityRenew",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -944,6 +1147,13 @@ pub mod workload_service_server {
             request: tonic::Request<super::WorkloadStopRequest>,
         ) -> std::result::Result<
             tonic::Response<super::WorkloadStopResponse>,
+            tonic::Status,
+        >;
+        async fn workload_identity_renew(
+            &self,
+            request: tonic::Request<super::WorkloadIdentityRenewRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::WorkloadIdentityRenewResponse>,
             tonic::Status,
         >;
     }
@@ -1161,6 +1371,55 @@ pub mod workload_service_server {
                     };
                     Box::pin(fut)
                 }
+                "/wasmcloud.runtime.v2.WorkloadService/WorkloadIdentityRenew" => {
+                    #[allow(non_camel_case_types)]
+                    struct WorkloadIdentityRenewSvc<T: WorkloadService>(pub Arc<T>);
+                    impl<
+                        T: WorkloadService,
+                    > tonic::server::UnaryService<super::WorkloadIdentityRenewRequest>
+                    for WorkloadIdentityRenewSvc<T> {
+                        type Response = super::WorkloadIdentityRenewResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::WorkloadIdentityRenewRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as WorkloadService>::workload_identity_renew(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = WorkloadIdentityRenewSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
                 _ => {
                     Box::pin(async move {
                         let mut response = http::Response::new(
@@ -1200,4 +1459,21 @@ pub mod workload_service_server {
     impl<T> tonic::server::NamedService for WorkloadServiceServer<T> {
         const NAME: &'static str = SERVICE_NAME;
     }
+}
+/// NATS subject: runtime.host.<host-id>.workload.status.batch.
+/// A complete response covers exactly the requested IDs. Each lookup uses the
+/// same authorization hook as workload.status. This is a bounded collection of
+/// observations, not an atomic snapshot of all workloads on a host.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WorkloadStatusBatchRequest {
+    /// Between 1 and 128 IDs, each at most 128 bytes.
+    #[prost(string, repeated, tag = "1")]
+    pub workload_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WorkloadStatusBatchResponse {
+    /// In request order. A missing workload has NOT_FOUND state; an absent entry
+    /// makes the response incomplete and must not be interpreted as healthy.
+    #[prost(message, repeated, tag = "1")]
+    pub workloads: ::prost::alloc::vec::Vec<WorkloadStatus>,
 }

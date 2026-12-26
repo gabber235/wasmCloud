@@ -106,6 +106,8 @@ fn service_workload(name: &str) -> wash_runtime::types::WorkloadStartRequest {
     wash_runtime::types::WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: wash_runtime::types::Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: name.to_string(),
             annotations: HashMap::new(),
@@ -114,6 +116,7 @@ fn service_workload(name: &str) -> wash_runtime::types::WorkloadStartRequest {
                 bytes: bytes::Bytes::from_static(KV_PLUGIN_SERVICE_WASM),
                 local_resources: LocalResources::default(),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: vec![acme_kv_interface()],

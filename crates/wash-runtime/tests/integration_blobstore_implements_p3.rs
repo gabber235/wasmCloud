@@ -55,12 +55,10 @@ const BLOBSTORE_IMPLEMENTS_P3_WASM: &[u8] = include_bytes!("wasm/blobstore_imple
 /// the operator's, declared on the host.
 fn nats_blob_iface(name: &str, iface: &str) -> WitInterface {
     WitInterface {
-        namespace: "wasmcloud".to_string(),
-        package: "blobstore".to_string(),
         interfaces: [iface.to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
         config: wash_runtime::wit::Config::from_iter([("backend".to_string(), "nats".to_string())]),
         name: Some(name.to_string()),
+        ..WitInterface::from("wasmcloud:blobstore@0.1.0")
     }
 }
 
@@ -107,6 +105,8 @@ async fn p3_guest_streams_blobstore_through_nats() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "blobstore-implements-p3".to_string(),
             annotations: HashMap::new(),

@@ -63,12 +63,10 @@ fn named_store_with(name: &str, config: &[(&str, &str)]) -> WitInterface {
         .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
         .collect();
     WitInterface {
-        namespace: "wasi".to_string(),
-        package: "keyvalue".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
         version: Some(semver::Version::parse(KV_VERSION).unwrap()),
         config,
         name: Some(name.to_string()),
+        ..WitInterface::from("wasi:keyvalue/store")
     }
 }
 
@@ -103,6 +101,8 @@ async fn start_workload(
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "keyvalue-implements".to_string(),
             annotations: HashMap::new(),

@@ -45,7 +45,7 @@ type fakeHost struct {
 	gates    map[string]chan struct{}
 	// unanswered is the set of host IDs whose stops time out.
 	unanswered map[string]bool
-	stops      int
+	stops      map[string]int
 }
 
 func newFakeHost() *fakeHost {
@@ -54,6 +54,7 @@ func newFakeHost() *fakeHost {
 		received:   map[string]chan struct{}{},
 		gates:      map[string]chan struct{}{},
 		unanswered: map[string]bool{},
+		stops:      map[string]int{},
 	}
 }
 
@@ -73,11 +74,11 @@ func (h *fakeHost) answerStops(hostID string, answer bool) {
 	h.unanswered[hostID] = !answer
 }
 
-// stopsAsked counts the stops sent to any host.
-func (h *fakeHost) stopsAsked() int {
+// stopsAsked counts the stops sent to hostID.
+func (h *fakeHost) stopsAsked(hostID string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.stops
+	return h.stops[hostID]
 }
 
 func (h *fakeHost) isRunning(id string) bool {
@@ -145,11 +146,25 @@ func (h *fakeHost) Request(ctx context.Context, msg *wasmbus.Message) (*wasmbus.
 			return nil, err
 		}
 		h.mu.Lock()
-		h.stops++
+		h.stops[host]++
 		if h.unanswered[host] {
 			h.mu.Unlock()
 			return nil, context.DeadlineExceeded
 		}
+		gateKey := "stop:" + req.GetWorkloadId()
+		recv, gate := h.received[gateKey], h.gates[gateKey]
+		delete(h.received, gateKey)
+		delete(h.gates, gateKey)
+		h.mu.Unlock()
+		if gate != nil {
+			close(recv)
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		h.mu.Lock()
 		state := runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND
 		if h.running[req.GetWorkloadId()] {
 			state = runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING
@@ -179,21 +194,42 @@ func newPinnedWorkload(ctx context.Context, name string) *runtimev1alpha1.Worklo
 
 func newPinnedWorkloadOn(ctx context.Context, name, hostID string) *runtimev1alpha1.Workload {
 	GinkgoHelper()
-	w := &runtimev1alpha1.Workload{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
-		Spec: runtimev1alpha1.WorkloadSpec{
-			HostID: hostID,
-			Components: []runtimev1alpha1.WorkloadComponent{{
-				Name:  "http",
-				Image: "example.com/http:1",
-			}},
-		},
-	}
+	w := newWorkload(name, hostID)
 	Expect(k8sClient.Create(ctx, w)).To(Succeed())
 	return w
 }
 
 var _ = Describe("Workload finalizer", func() {
+	It("places another workload on the same host while a stop is blocked", func() {
+		ctx := context.Background()
+		w := newPinnedWorkload(ctx, "blocked-stop")
+		key := client.ObjectKeyFromObject(w)
+		Eventually(func(g Gomega) {
+			var got runtimev1alpha1.Workload
+			g.Expect(k8sClient.Get(ctx, key, &got)).To(Succeed())
+			g.Expect(got.Status.WorkloadID).NotTo(BeEmpty())
+		}, 10*time.Second).Should(Succeed())
+		received, release := testHost.holdStart("stop:" + string(w.UID))
+		DeferCleanup(release)
+		Expect(k8sClient.Delete(ctx, w)).To(Succeed())
+		Eventually(received, 10*time.Second).Should(BeClosed())
+
+		replacement := newPinnedWorkload(ctx, "starts-during-cleanup")
+		DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, replacement))).To(Succeed()) })
+		Eventually(func(g Gomega) {
+			var got runtimev1alpha1.Workload
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), &got)).To(Succeed())
+			g.Expect(got.Status.IsAvailable()).To(BeTrue())
+		}, 10*time.Second).Should(Succeed())
+		Expect(k8sClient.Get(ctx, key, &runtimev1alpha1.Workload{})).To(Succeed())
+		Expect(testHost.isRunning(string(w.UID))).To(BeTrue())
+		release()
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, key, &runtimev1alpha1.Workload{}))
+		}, 10*time.Second).Should(BeTrue())
+		Expect(testHost.isRunning(string(w.UID))).To(BeFalse())
+	})
+
 	It("stops a workload on its host once the Workload is gone", func() {
 		ctx := context.Background()
 		w := newPinnedWorkload(ctx, "stopped-after-placement")
@@ -384,6 +420,7 @@ var _ = Describe("Workload eviction", func() {
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: evictHostID}, host)).To(Succeed())
 		host.Environment = "elsewhere"
 		Expect(k8sClient.Update(ctx, host)).To(Succeed())
+		waitForCachedHost(ctx, host)
 		touchWorkload(ctx, key, "1")
 
 		Eventually(func(g Gomega) {
@@ -425,14 +462,16 @@ var _ = Describe("Workload eviction from a host that does not answer", func() {
 		}).Should(Succeed())
 
 		// Ready is Unknown: the Host has never been judged.
+		stopsAsked := func() int { return testHost.stopsAsked(unansweredHostID) }
+		asked := stopsAsked()
 		testHost.answerStops(unansweredHostID, false)
 		DeferCleanup(testHost.answerStops, unansweredHostID, true)
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: unansweredHostID}, host)).To(Succeed())
 		host.Environment = "elsewhere"
 		Expect(k8sClient.Update(ctx, host)).To(Succeed())
-		asked := testHost.stopsAsked()
+		waitForCachedHost(ctx, host)
 		touchWorkload(ctx, key, "1")
-		Eventually(testHost.stopsAsked).Should(BeNumerically(">", asked))
+		Eventually(stopsAsked).Should(BeNumerically(">", asked))
 		Consistently(func(g Gomega) {
 			var got runtimev1alpha1.Workload
 			g.Expect(k8sClient.Get(ctx, key, &got)).To(Succeed())
@@ -441,26 +480,53 @@ var _ = Describe("Workload eviction from a host that does not answer", func() {
 
 		// Now the host has failed. It did not answer the last stop, so the
 		// workload is dropped without another.
+		asked = stopsAsked()
 		host.Status.SetConditions(condition.ErrorCondition(condition.TypeReady, "Reconcile",
 			errors.New("host has not reported recently")))
 		Expect(k8sClient.Status().Update(ctx, host)).To(Succeed())
-		asked = testHost.stopsAsked()
+		waitForCachedHost(ctx, host)
 		touchWorkload(ctx, key, "2")
 		Eventually(func(g Gomega) {
 			var got runtimev1alpha1.Workload
 			g.Expect(k8sClient.Get(ctx, key, &got)).To(Succeed())
 			g.Expect(got.Status.HostID).To(BeEmpty())
 		}).Should(Succeed())
-		Expect(testHost.stopsAsked()).To(Equal(asked), "a failed host that did not answer was asked again")
+		Expect(stopsAsked()).To(Equal(asked), "a failed host that did not answer was asked again")
 	})
 })
 
-// touchWorkload changes an annotation so the Workload is reconciled now,
-// since nothing watches Hosts. A merge patch carries no resourceVersion, so
-// the controller's own status writes cannot make it conflict.
+// waitForCachedHost ensures a workload reconcile sees the Host update, even
+// when the separate Host and Workload informers deliver events out of order.
+func waitForCachedHost(ctx context.Context, host *runtimev1alpha1.Host) {
+	GinkgoHelper()
+	key := client.ObjectKeyFromObject(host)
+	Eventually(func(g Gomega) {
+		var cached runtimev1alpha1.Host
+		g.Expect(testCache.Get(ctx, key, &cached)).To(Succeed())
+		g.Expect(cached.ResourceVersion).To(Equal(host.ResourceVersion))
+	}, "5s").Should(Succeed())
+}
+
+// touchWorkload changes an annotation so the placed Workload is reconciled
+// now; the Host watch wakes only unplaced Workloads. A merge patch omits
+// resourceVersion, so the controller's own status writes cannot conflict.
 func touchWorkload(ctx context.Context, key types.NamespacedName, value string) {
 	GinkgoHelper()
 	w := &runtimev1alpha1.Workload{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
 	patch := []byte(fmt.Sprintf(`{"metadata":{"annotations":{"test/touch":%q}}}`, value))
 	Expect(k8sClient.Patch(ctx, w, client.RawPatch(types.MergePatchType, patch))).To(Succeed())
+}
+
+// newWorkload is a minimal valid Workload pinned to hostID.
+func newWorkload(name, hostID string) *runtimev1alpha1.Workload {
+	return &runtimev1alpha1.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Spec: runtimev1alpha1.WorkloadSpec{
+			HostID: hostID,
+			Components: []runtimev1alpha1.WorkloadComponent{{
+				Name:  "http",
+				Image: "example.com/http:1",
+			}},
+		},
+	}
 }

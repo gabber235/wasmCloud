@@ -65,17 +65,15 @@ impl OutgoingHandler for FakeOutgoingHandler {
             Ok((resp, io))
         })
     }
+
+    /// It dials nothing, so it has no identity for a plugin to borrow.
+    fn never_presents_client_identity(&self) -> bool {
+        true
+    }
 }
 
 fn fetch_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "httpegress".to_string(),
-        interfaces: ["fetch".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:httpegress/fetch@0.1.0")
 }
 
 async fn req(client: &reqwest::Client, addr: &std::net::SocketAddr, host: &str) -> Result<String> {

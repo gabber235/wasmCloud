@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
 use names::{Generator, Name};
@@ -63,7 +63,10 @@ pub(crate) mod accept;
 pub mod allowed_loopback;
 mod cleanup;
 pub mod declared_port;
+mod delegation;
+pub(crate) use delegation::CallerNetwork;
 pub mod egress_policy;
+pub mod loopback_http;
 pub mod ports;
 pub mod probes;
 pub mod quota;
@@ -72,13 +75,22 @@ use sysinfo::SystemMonitor;
 
 pub mod allowed_hosts;
 pub mod allowed_ip_name;
+pub mod aws_sts;
 pub mod client_identity;
+pub mod dpop;
+pub mod egress_credential;
+pub mod egress_sigv4;
 pub mod http;
 pub mod http_client;
 pub mod http_p3;
+pub mod ingress_identity;
+mod ingress_tls;
 #[cfg(feature = "host-component-plugins")]
 pub(crate) mod job_registry;
+pub mod token_exchange;
 pub mod trigger_service;
+pub mod trust_bundle;
+pub mod workload_identity;
 
 /// The API for interacting with a wasmcloud host.
 ///
@@ -218,6 +230,24 @@ pub(crate) trait WorkloadReservation {
 /// is conditional on the slot still holding the writer's own reservation.
 pub type Reservation = u64;
 
+pub(crate) const NO_IDENTITY_ISSUER: &str =
+    "the workload names an identity, but this host has no identity issuer";
+
+fn refused_start(workload_id: String, message: String) -> WorkloadStartResponse {
+    WorkloadStartResponse {
+        workload_status: WorkloadStatus {
+            workload_id,
+            workload_state: WorkloadState::Error,
+            message,
+        },
+    }
+}
+
+/// Prefix of the compile-cache keys the host computes from a component's own
+/// bytes. Requests may not name one, so no workload can plant a compile under
+/// another's hash.
+const CONTENT_DIGEST_PREFIX: &str = "content:";
+
 /// Internal representation of a workload's state within the host.
 ///
 /// This enum tracks the lifecycle stages of a workload from starting
@@ -240,32 +270,6 @@ pub enum HostWorkload {
     /// the reason as the workload's `Error`; until then the id stays reserved.
     Failing(Reservation, String),
     Error(String),
-}
-
-/// Give back everything binding a workload allocated: its service, then its
-/// plugins.
-///
-/// Plugin failures release committed workloads here. Starts and stops use
-/// their [`crate::engine::workload::WorkloadResources`] journal so cancellation
-/// can resume cleanup without repeating completed steps.
-///
-/// Which slot in the workload map may be written, and by whom, is what keeps
-/// this safe to run outside the map's lock: `unbind_all_plugins` is keyed by
-/// workload id, so the id must stay reserved until this returns or a new
-/// workload could claim it and be torn down by someone else's teardown. Every
-/// caller therefore leaves a [`HostWorkload::Stopping`] carrying its own
-/// [`Reservation`] over the whole call. See [`HostApi::workload_stop`] for the
-/// ownership rules that guarantee it.
-async fn release(workload_id: &str, resolved: &ResolvedWorkload) {
-    resolved.begin_teardown();
-    if let Err(e) = resolved.unbind_all_plugins().await {
-        warn!(
-            workload_id,
-            error = ?e,
-            "error unbinding plugins during teardown, continuing"
-        );
-    }
-    resolved.remove_scratch();
 }
 
 /// What a stop does to the slot it found, decided before anything is written.
@@ -303,7 +307,7 @@ impl From<&HostWorkload> for WorkloadState {
 }
 
 /// The message a panic was raised with, as a `JoinError` would report it.
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
     panic
         .downcast_ref::<&str>()
         .copied()
@@ -323,6 +327,10 @@ type WorkloadMap = HashMap<String, HostWorkload>;
 /// - System monitoring and resource tracking
 pub struct Host {
     engine: Engine,
+    /// Artifacts, completed pulls and credential-helper answers for the pulls
+    /// this host makes, and what its cache maintenance expires.
+    #[cfg(feature = "oci")]
+    oci_cache: Arc<dyn crate::cache::OciCache>,
     /// Workloads mapped from ID to the workload and its current state. A sync
     /// lock: no critical section awaits, so an async lock's handoff was pure cost.
     // NOTE: a std lock, formerly a tokio one. Never hold its guard across an
@@ -363,17 +371,26 @@ pub struct Host {
     environment: String,
     version: String,
     labels: HashMap<String, String>,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: SystemTime,
     /// System monitor for tracking CPU/memory usage
     system_monitor: Arc<RwLock<SystemMonitor>>,
     // endpoints: HashMap<String, EndpointConfiguration>
     pub(crate) http_handler: std::sync::Arc<dyn crate::host::http::HostHandler>,
     /// Keeps the HTTP ingress marked as host-owned for this host's lifetime.
     _port_reservations: Vec<crate::host::ports::PortReservation>,
+    /// The table workload published ports reserve from: the engine socket
+    /// policy's, so the ingress, plugins and workloads all see one another.
+    port_table: Arc<crate::host::ports::PortTable>,
+    /// Whether and where workload services may publish ports; see
+    /// [`HostBuilder::with_publish_config`].
+    publish_config: Arc<crate::host::ports::PublishConfig>,
     /// This host's own lifetime, handed out weakly; see [`HostLifetime`].
     lifetime: Arc<HostLifetime>,
     config: HostConfig,
     meters: Meters,
+    /// Identity material held for workloads; see
+    /// [`HostBuilder::with_workload_credentials`].
+    workload_credentials: Option<crate::host::workload_identity::WorkloadCredentials>,
 }
 
 /// A token whose lifetime is a [`Host`]'s.
@@ -681,6 +698,7 @@ impl Host {
             }
             _ => return,
         };
+        self.release_identity(workload_id);
         match reason.or(failure) {
             Some(reason) => {
                 workloads.insert(workload_id.to_string(), HostWorkload::Error(reason));
@@ -688,6 +706,23 @@ impl Host {
             None => {
                 workloads.remove(workload_id);
             }
+        }
+    }
+
+    /// Drop `workload_id`'s identity. Only for the holder of the id's
+    /// reservation, under the workload map's lock, so it is never another
+    /// workload's.
+    fn release_identity(&self, workload_id: &str) {
+        if let Some(credentials) = &self.workload_credentials {
+            credentials.release(workload_id);
+        }
+    }
+
+    /// Stop presenting `workload_id`'s identity as it starts to stop. Same
+    /// ownership rule as [`Self::release_identity`].
+    fn revoke_identity(&self, workload_id: &str) {
+        if let Some(credentials) = &self.workload_credentials {
+            credentials.revoke(workload_id);
         }
     }
 
@@ -699,10 +734,10 @@ impl Host {
         // Mark `Stopping` under a reservation of this failure's own rather than
         // writing `Error` straight away. `Error` is a state a stop frees the id
         // from, and freeing it here would let a redeploy claim the same id while
-        // `release` — keyed by workload id — is still unbinding, tearing down
-        // the new workload's bindings instead. The reservation is what makes the
-        // marker this failure's: nobody else writes over it, and the `Error`
-        // below lands only if it is still there.
+        // `release_unjournaled` — keyed by workload id — is still unbinding,
+        // tearing down the new workload's bindings instead. The reservation is
+        // what makes the marker this failure's: nobody else writes over it, and
+        // the `Error` below lands only if it is still there.
         let reservation = self.reserve();
         let resolved = {
             let mut workloads = self
@@ -711,6 +746,7 @@ impl Host {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match workloads.get_mut(workload_id) {
                 Some(slot @ HostWorkload::Running(_)) => {
+                    self.revoke_identity(workload_id);
                     match std::mem::replace(slot, HostWorkload::Stopping(reservation)) {
                         HostWorkload::Running(rw) => Some(*rw),
                         // Just matched on it.
@@ -726,6 +762,7 @@ impl Host {
                     if let HostWorkload::Starting(held) = *slot {
                         *slot = HostWorkload::Failing(held, reason.clone());
                     }
+                    self.revoke_identity(workload_id);
                     None
                 }
                 // Already being torn down, already failed, or gone: the workload
@@ -738,7 +775,8 @@ impl Host {
             }
         };
         if let Some(resolved) = resolved {
-            release(workload_id, &resolved).await;
+            // The id is held as `Stopping` over this call, as release_unjournaled requires.
+            resolved.release_unjournaled().await;
             // The id was held as `Stopping` for the teardown; publish the
             // failure now that letting a stop free it is safe.
             self.finish_teardown(workload_id, reservation, Some(reason.clone()));
@@ -762,12 +800,25 @@ impl Host {
         // Before anything else stops, and under the lock `workload_reserve`
         // takes, so no start can be admitted from here on.
         {
-            let _workloads = self
+            let workloads = self
                 .workloads
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Close workload published ports with the other ingress, so a
+            // client is refused during shutdown instead of being accepted
+            // and then reset once its workload is gone.
+            for workload in workloads.values() {
+                if let HostWorkload::Running(resolved) = workload {
+                    resolved.close_published_ports();
+                }
+            }
+            if let Some(credentials) = &self.workload_credentials {
+                // A failed or cancelled shutdown can leave handlers running. Keep
+                // their destination policies denying mTLS until teardown completes.
+                credentials.revoke_all();
+            }
         }
 
         let http_result = self
@@ -829,6 +880,9 @@ impl Host {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        if let Some(credentials) = &self.workload_credentials {
+            credentials.release_all();
+        }
         http_result
     }
 
@@ -873,6 +927,106 @@ impl Host {
     /// The host's version string.
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    /// The compiled-component backend of this host's engine.
+    pub fn cache(&self) -> Arc<dyn crate::cache::Cache> {
+        self.engine.cache()
+    }
+
+    /// The backend this host's OCI pulls and cache maintenance use: the one
+    /// given to [`HostBuilder::with_oci_cache`], or the default for
+    /// [`HostConfig::oci_cache_dir`]. Pass it to
+    /// [`OciConfig::with_cache`](crate::oci::OciConfig::with_cache) to pull
+    /// through the same backend outside a workload start.
+    #[cfg(feature = "oci")]
+    pub fn oci_cache(&self) -> Arc<dyn crate::cache::OciCache> {
+        Arc::clone(&self.oci_cache)
+    }
+
+    /// The identity material this host holds for workloads, if any.
+    pub fn workload_credentials(
+        &self,
+    ) -> Option<&crate::host::workload_identity::WorkloadCredentials> {
+        self.workload_credentials.as_ref()
+    }
+
+    /// Start a workload that runs as `grant`'s identity, binding it only once
+    /// the id is reserved, so it can never replace an identity another start
+    /// of the same id is using.
+    pub async fn workload_start_with_identity(
+        &self,
+        request: WorkloadStartRequest,
+        grant: crate::host::workload_identity::IdentityGrant,
+    ) -> anyhow::Result<WorkloadStartResponse> {
+        let workload_id = request.workload_id.clone();
+        if grant.scheduling_lease().is_signed()
+            && grant.namespace().unwrap_or_default() != request.workload.namespace
+        {
+            return Ok(refused_start(
+                workload_id,
+                "the identity grant names a different namespace".into(),
+            ));
+        }
+        if self.workload_credentials.is_none() {
+            return Ok(refused_start(workload_id, NO_IDENTITY_ISSUER.into()));
+        }
+        let reservation = match self.workload_reserve(&workload_id).await {
+            Ok(reservation) => reservation,
+            Err(message) => return Ok(refused_start(workload_id, message)),
+        };
+        if let Err(err) = self.bind_reserved_identity(
+            &workload_id,
+            reservation,
+            request.workload.owner.as_ref(),
+            grant,
+        ) {
+            self.workload_release(&workload_id, reservation).await;
+            return Ok(refused_start(workload_id, format!("{err:#}")));
+        }
+        self.workload_start_reserved(reservation, request).await
+    }
+
+    /// Serialize grant binding with stop and failure transitions on the same reservation.
+    pub(crate) fn bind_reserved_identity(
+        &self,
+        workload_id: &str,
+        reservation: Reservation,
+        owner: Option<&crate::types::WorkloadOwner>,
+        grant: workload_identity::IdentityGrant,
+    ) -> anyhow::Result<()> {
+        let credentials = self
+            .workload_credentials
+            .as_ref()
+            .context(NO_IDENTITY_ISSUER)?;
+        let workloads = self
+            .workloads
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        anyhow::ensure!(
+            !self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+                && matches!(workloads.get(workload_id), Some(HostWorkload::Starting(held)) if *held == reservation),
+            "workload {workload_id} is no longer starting"
+        );
+        credentials.bind_for_host(&self.id, workload_id, owner, grant)
+    }
+
+    /// Drop an identity bound for a start that was refused before it reserved
+    /// the id. Kept while a start holds the id, or once one admitted it.
+    fn release_orphaned_identity(&self, workload_id: &str) {
+        let Some(credentials) = &self.workload_credentials else {
+            return;
+        };
+        let workloads = self
+            .workloads
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(
+            workloads.get(workload_id),
+            Some(HostWorkload::Starting(_) | HostWorkload::Stopping(_) | HostWorkload::Failing(..))
+        ) {
+            credentials.release_unadmitted(workload_id);
+        }
     }
 
     /// Get host config
@@ -1010,26 +1164,109 @@ impl Host {
             .map_or(Ok(()), |guard| guard.admit_start())
     }
 
+    /// Hash what is about to load and check it against the workload's
+    /// identity grant, starting renewal if it passes. The hash is of the bytes
+    /// that compile, never a digest the request names.
+    ///
+    /// The engine shares compiles by each component's digest, so an
+    /// identity-bound workload's digests are replaced by these hashes, in a
+    /// `content:` namespace no request may name: what runs is what was hashed,
+    /// whatever digest the source or another workload reported.
+    async fn admit_identity(&self, request: &mut WorkloadStartRequest) -> anyhow::Result<()> {
+        let Some(credentials) = &self.workload_credentials else {
+            return Ok(());
+        };
+        if !credentials.is_bound(&request.workload_id) {
+            // `release_all` empties the store at stop, so unbound may mean released.
+            anyhow::ensure!(
+                !self.stopped.load(std::sync::atomic::Ordering::SeqCst),
+                "host is stopped"
+            );
+            return Ok(());
+        }
+        let mut pieces: Vec<(String, bytes::Bytes)> = request
+            .workload
+            .components
+            .iter()
+            .map(|c| (c.name.clone(), c.bytes.clone()))
+            .collect();
+        if let Some(service) = &request.workload.service {
+            pieces.push(("service".to_string(), service.bytes.clone()));
+        }
+        let loaded = tokio::task::spawn_blocking(move || {
+            pieces
+                .into_iter()
+                .map(|(name, bytes)| (name, crate::host::workload_identity::sha256_digest(&bytes)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .context("hashing the workload's components failed")?;
+        anyhow::ensure!(
+            credentials.admit(&request.workload_id, &loaded)?,
+            "identity was released during admission"
+        );
+        let mut digests = loaded
+            .into_iter()
+            .map(|(_, digest)| Some(format!("{CONTENT_DIGEST_PREFIX}{digest}")));
+        for component in &mut request.workload.components {
+            component.digest = digests.next().flatten();
+        }
+        if let Some(service) = &mut request.workload.service {
+            service.digest = digests.next().flatten();
+        }
+        Ok(())
+    }
+
     async fn workload_start_inner(
         &self,
-        request: WorkloadStartRequest,
+        mut request: WorkloadStartRequest,
         cleanup: &crate::engine::workload::WorkloadResources,
     ) -> anyhow::Result<ResolvedWorkload> {
         self.check_start_memory().map_err(anyhow::Error::msg)?;
+        // Egress pools and caller policies are keyed by id, and host component
+        // plugins use ids beginning with a control character; a workload id
+        // containing one could collide with them.
+        anyhow::ensure!(
+            !request.workload_id.chars().any(char::is_control),
+            "workload id {:?} contains a control character",
+            request.workload_id
+        );
         let service_present = request.workload.service.is_some();
+        let service_ports = request
+            .workload
+            .service
+            .as_ref()
+            .map(|svc| svc.ports.clone())
+            .unwrap_or_default();
+        crate::host::declared_port::validate_workload_ports(&service_ports, "service.ports")?;
         let workload_id = request.workload_id.clone();
+        let named = request
+            .workload
+            .components
+            .iter()
+            .map(|c| &c.digest)
+            .chain(request.workload.service.as_ref().map(|s| &s.digest));
+        for digest in named.flatten() {
+            anyhow::ensure!(
+                !digest.starts_with(CONTENT_DIGEST_PREFIX),
+                "component digest {digest:?} uses the host's reserved `{CONTENT_DIGEST_PREFIX}` namespace"
+            );
+        }
+        self.admit_identity(&mut request).await?;
 
         // Initialize the workload using the engine, receiving the unresolved workload.
         //
-        // A workload whose every component is already compiled, with no
-        // volumes or service, initializes here: nothing blocks, and that is
-        // cheaper than the blocking pool's two thread handoffs. The engine
-        // refuses anything that would block on this path.
+        // A workload whose every component a running workload already holds
+        // compiled, with no volumes or service, initializes here: nothing
+        // blocks, and that is cheaper than the blocking pool's two thread
+        // handoffs. The engine refuses anything that would block on this path.
         //
-        // Anything else may compile with Cranelift, open volumes or build a
-        // service, and goes to the blocking pool. On a runtime thread that
-        // could stall the async-nats connection task alongside it, and a host
-        // that stops draining its socket is disconnected as a slow consumer.
+        // Other starts await the compilation cache. One that finds every
+        // component there, and has no volumes or service, still initializes
+        // on this task. The rest send compilation, volume access and linking
+        // to the blocking pool: on a runtime thread those could stall the
+        // async-nats connection task alongside it, and a host that stops
+        // draining its socket is disconnected as a slow consumer.
         let engine = self.engine.clone();
         let init_id = request.workload_id;
         // A panic fails this start, as it does on the blocking pool.
@@ -1045,20 +1282,10 @@ impl Host {
         let unresolved_workload = match inline {
             crate::engine::InlineInit::Initialized(initialized) => initialized?,
             crate::engine::InlineInit::WouldBlock { workload, pinned } => {
-                let span = tracing::Span::current();
-                tokio::task::spawn_blocking(move || {
-                    let _entered = span.enter();
-                    // Held so the compiles already found are reused, not
-                    // looked up or compiled again.
-                    let _pinned = pinned;
-                    // The blocking executor can queue this after the check above.
-                    if let Some(guard) = engine.process_memory() {
-                        guard.admit_start().map_err(anyhow::Error::msg)?;
-                    }
-                    engine.initialize_workload(&init_id, workload)
-                })
-                .await
-                .context("workload initialization task failed")??
+                let _pinned = pinned;
+                engine
+                    .initialize_admitted_workload(&init_id, workload)
+                    .await?
             }
         };
 
@@ -1074,11 +1301,86 @@ impl Host {
             )
             .await?;
 
+        // Bind real ports before the service runs, so a conflict fails the
+        // start with both holders named. Connections that arrive before the
+        // service listens wait out the readiness window.
+        let published = self
+            .publish_service_ports(&workload_id, &service_ports, &resolved_workload)
+            .await?;
+        resolved_workload.set_published_ports(published);
+
         // The caller commits successful starts or releases their journal on failure.
-        start_resolved(&workload_id, &mut resolved_workload, service_present).await?;
+        // The journal does not hold the published ports, so a failed start
+        // closes them here rather than leaving them to whichever clone of the
+        // workload drops last; a retry on this host can then bind them again.
+        if let Err(e) = start_resolved(&workload_id, &mut resolved_workload, service_present).await
+        {
+            resolved_workload.close_published_ports_and_wait().await;
+            return Err(e);
+        }
 
         cleanup.resolved(&resolved_workload);
         Ok(resolved_workload)
+    }
+}
+
+impl Host {
+    /// Bind a real listener for every service port that sets `publish`.
+    ///
+    /// A port without `publish` binds nothing here: the service binds it inside
+    /// the workload's virtual network, where only the workload's own components
+    /// reach it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if publishing is off, a port is outside the host's range, another
+    /// owner holds it, or the OS refuses the bind. The ports bound so far drop
+    /// on failure, so a workload that fails to start leaves no port claimed.
+    async fn publish_service_ports(
+        &self,
+        workload_id: &str,
+        ports: &[crate::host::declared_port::DeclaredPort],
+        workload: &ResolvedWorkload,
+    ) -> anyhow::Result<Vec<crate::host::ports::PublishedPort>> {
+        if !ports.iter().any(|p| p.published_port().is_some()) {
+            return Ok(Vec::new());
+        }
+        // `service.ports` lives on the service, so a workload with published
+        // ports always has one; this guards the invariant, not a user error.
+        let loopback = workload
+            .service_loopback()
+            .context("workload declares published ports but has no service to listen on them")?;
+        // Pinned rather than replaced per restart: the network is shared with
+        // the workload's components, which is how they dial the service.
+        let network = crate::host::ports::NetworkHandle::pinned(loopback);
+        let owner = crate::host::ports::PortOwner::Workload(Arc::from(workload_id));
+        let mut published = Vec::new();
+        for port in ports {
+            let Some(host_port) = port.published_port() else {
+                continue;
+            };
+            let target = std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port.port,
+            );
+            let request = crate::host::ports::PublishRequest::new(
+                port.protocol,
+                owner.clone(),
+                port.name.as_str(),
+                host_port,
+                target,
+                network.clone(),
+            )
+            // The allowance the workload's own sockets draw on, so its exposed
+            // ports cannot outrun what the workload as a whole may hold.
+            .with_quota(self.engine.socket_policy.quota_for(workload_id));
+            let handle =
+                crate::host::ports::publish(&self.publish_config, &self.port_table, request)
+                    .await
+                    .with_context(|| format!("failed to publish port '{}'", port.name))?;
+            published.push(handle);
+        }
+        Ok(published)
     }
 }
 
@@ -1155,14 +1457,23 @@ impl HostApi for Host {
             exports.extend(world.exports);
         }
 
+        let mut labels = self.labels.clone();
+        labels.insert(
+            "runtime.wasmcloud.dev/verifies-identity-leases".into(),
+            self.workload_credentials
+                .as_ref()
+                .is_some_and(workload_identity::WorkloadCredentials::verifies_leases)
+                .to_string(),
+        );
         Ok(HostHeartbeat {
+            reserved_ports: self.port_table.tcp_ports_held_outside_workloads(),
             id: self.id.clone(),
             hostname: self.hostname.clone(),
             friendly_name: self.friendly_name.clone(),
             environment: self.environment.clone(),
             http_port: self.http_handler.port(),
             version: self.version.clone(),
-            labels: self.labels.clone(),
+            labels,
             started_at: self.started_at,
             os_arch,
             os_name,
@@ -1174,6 +1485,25 @@ impl HostApi for Host {
             workload_count,
             imports,
             exports,
+            features: {
+                let mut features = vec![
+                    crate::types::FEATURE_IDENTITY_PEER_TRUST_DOMAINS.to_string(),
+                    crate::types::FEATURE_SERVICE_PORTS.to_string(),
+                ];
+                if self
+                    .plugins
+                    .values()
+                    .any(|p| p.serves_workload_secret_handles())
+                    && self
+                        .plugin_bindings
+                        .secret_catalog()
+                        .keys()
+                        .any(|name| !self.plugin_bindings.is_plugin_reserved_secret(name))
+                {
+                    features.push(crate::types::FEATURE_PLUGIN_SECRET_REFS.to_string());
+                }
+                features
+            },
         })
     }
 
@@ -1186,13 +1516,10 @@ impl HostApi for Host {
         let workload_id = request.workload_id.clone();
         match self.workload_reserve(&workload_id).await {
             Ok(reservation) => self.workload_start_reserved(reservation, request).await,
-            Err(message) => Ok(WorkloadStartResponse {
-                workload_status: WorkloadStatus {
-                    workload_id,
-                    workload_state: WorkloadState::Error,
-                    message,
-                },
-            }),
+            Err(message) => {
+                self.release_orphaned_identity(&workload_id);
+                Ok(refused_start(workload_id, message))
+            }
         }
     }
 
@@ -1358,6 +1685,7 @@ impl HostApi for Host {
                 };
                 match outcome {
                     StopAction::Mark(held) => {
+                        self.revoke_identity(&request.workload_id);
                         match workloads
                             .insert(request.workload_id.clone(), HostWorkload::Stopping(held))
                         {
@@ -1389,6 +1717,9 @@ impl HostApi for Host {
                     workload_name = resolved_workload.name(),
                     "stopping workload"
                 );
+                // The journal holds it from here: a copy kept over the release
+                // holds its volumes open, and Windows cannot remove the scratch.
+                drop(resolved_workload);
                 match cleanup_guard.cleanup().release(&request.workload_id).await {
                     Ok(()) => {
                         // Dropped only now, so the id stays reserved for the
@@ -1527,10 +1858,12 @@ impl WorkloadReservation for Host {
             Some(HostWorkload::Starting(held) | HostWorkload::Stopping(held))
                 if *held == reservation =>
             {
+                self.release_identity(workload_id);
                 workloads.remove(workload_id);
             }
             Some(HostWorkload::Failing(held, reason)) if *held == reservation => {
                 let reason = reason.clone();
+                self.release_identity(workload_id);
                 workloads.insert(workload_id.to_string(), HostWorkload::Error(reason));
             }
             _ => {}
@@ -1606,6 +1939,7 @@ impl WorkloadReservation for Host {
                     // image for component 'x'") never names the cause.
                     let message = format!("{err:#}");
                     if mine {
+                        self.revoke_identity(&workload_id);
                         workloads.insert(
                             workload_id.clone(),
                             HostWorkload::Failing(reservation, message.clone()),
@@ -1692,10 +2026,30 @@ async fn consume_workload_failures(
 }
 
 /// Config for the [`Host`]
+///
+/// Non-exhaustive so new settings are not breaking changes: start from
+/// [`HostConfig::default`] and set fields directly or through the `with_*`
+/// methods.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct HostConfig {
     pub allow_oci_insecure: bool,
     pub oci_pull_timeout: Option<Duration>,
+    /// The largest workload component, in bytes, this host pulls from a
+    /// registry. If None, [`DEFAULT_MAX_COMPONENT_SIZE_BYTES`] applies.
+    ///
+    /// A pull holds the whole component in memory, so this bounds what one
+    /// workload's registry can make the host allocate. Raise it to run larger
+    /// components; it does not apply to host plugins, whose pulls the embedder
+    /// configures through their own [`OciConfig`]. [`HostBuilder::build`]
+    /// refuses `Some(0)`, which would refuse every pull.
+    ///
+    /// [`DEFAULT_MAX_COMPONENT_SIZE_BYTES`]: crate::oci::DEFAULT_MAX_COMPONENT_SIZE_BYTES
+    /// [`OciConfig`]: crate::oci::OciConfig
+    pub oci_max_component_size_bytes: Option<u64>,
+    /// Directory of the default OCI artifact cache. A host given its own
+    /// backend through [`HostBuilder::with_oci_cache`] refuses to build with
+    /// this set: that backend owns its storage.
     pub oci_cache_dir: Option<PathBuf>,
     /// PEM CA bundles to trust for OCI pulls, on top of the OS trust store and
     /// `SSL_CERT_FILE` / `SSL_CERT_DIR`. Needed to reach a registry behind a
@@ -1719,9 +2073,42 @@ impl Default for HostConfig {
         Self {
             allow_oci_insecure: false,
             oci_pull_timeout: Duration::from_secs(30).into(),
+            oci_max_component_size_bytes: None,
             oci_cache_dir: None,
             oci_ca_paths: Vec::new(),
         }
+    }
+}
+
+impl HostConfig {
+    /// Set [`HostConfig::allow_oci_insecure`].
+    pub fn with_allow_oci_insecure(mut self, allow: bool) -> Self {
+        self.allow_oci_insecure = allow;
+        self
+    }
+
+    /// Set [`HostConfig::oci_pull_timeout`].
+    pub fn with_oci_pull_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.oci_pull_timeout = timeout;
+        self
+    }
+
+    /// Set [`HostConfig::oci_max_component_size_bytes`].
+    pub fn with_oci_max_component_size_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.oci_max_component_size_bytes = bytes;
+        self
+    }
+
+    /// Set [`HostConfig::oci_cache_dir`].
+    pub fn with_oci_cache_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.oci_cache_dir = dir;
+        self
+    }
+
+    /// Set [`HostConfig::oci_ca_paths`].
+    pub fn with_oci_ca_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.oci_ca_paths = paths;
+        self
     }
 }
 
@@ -1729,6 +2116,9 @@ impl Default for HostConfig {
 pub struct HostBuilder {
     id: String,
     engine: Option<Engine>,
+    cache: Option<Arc<dyn crate::cache::Cache>>,
+    #[cfg(feature = "oci")]
+    oci_cache: Option<Arc<dyn crate::cache::OciCache>>,
     plugins: HashMap<&'static str, Arc<dyn HostPlugin>>,
     plugin_bindings: crate::plugin::PluginBindings,
     hostname: Option<String>,
@@ -1736,8 +2126,10 @@ pub struct HostBuilder {
     environment: Option<String>,
     labels: HashMap<String, String>,
     http_handler: Option<Arc<dyn crate::host::http::HostHandler>>,
+    publish_config: Option<Arc<crate::host::ports::PublishConfig>>,
     lifetime: Arc<HostLifetime>,
     config: Option<HostConfig>,
+    workload_credentials: Option<crate::host::workload_identity::WorkloadCredentials>,
     /// Unset until [`HostBuilder::with_meters`], resolved in
     /// [`HostBuilder::build`]. An option because [`Meters::new`] binds its
     /// instruments to the OTel provider global *at that moment*, and one built
@@ -1750,6 +2142,9 @@ impl Default for HostBuilder {
         Self {
             id: crate::ids::now_v7().to_string(),
             engine: Default::default(),
+            cache: None,
+            #[cfg(feature = "oci")]
+            oci_cache: None,
             plugins: Default::default(),
             plugin_bindings: Default::default(),
             hostname: Default::default(),
@@ -1757,8 +2152,10 @@ impl Default for HostBuilder {
             environment: Default::default(),
             labels: Default::default(),
             http_handler: Default::default(),
+            publish_config: Default::default(),
             lifetime: Arc::new(HostLifetime(())),
             config: Default::default(),
+            workload_credentials: Default::default(),
             meters: Default::default(),
         }
     }
@@ -1794,8 +2191,56 @@ impl HostBuilder {
         Ok(self)
     }
 
+    /// Select the compiled-component backend of the engine this host builds.
+    /// With [`Self::with_engine`], it must be the handle that engine was built
+    /// with. OCI retention is separate: see [`Self::with_oci_cache`].
+    pub fn with_cache(mut self, cache: Arc<dyn crate::cache::Cache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// Select the backend for this host's OCI artifacts, completed pulls and
+    /// credential-helper answers, in place of the default one for
+    /// [`HostConfig::oci_cache_dir`]. The backend owns its storage, so
+    /// [`Self::build`] fails if that directory is also set.
+    #[cfg(feature = "oci")]
+    pub fn with_oci_cache(mut self, cache: Arc<dyn crate::cache::OciCache>) -> Self {
+        self.oci_cache = Some(cache);
+        self
+    }
+
     pub fn with_engine(mut self, engine: Engine) -> Self {
         self.engine = Some(engine);
+        self
+    }
+
+    /// Hold workload identity in `credentials`. Each live host needs its own store.
+    /// Callers may retain clones to access this host's credentials.
+    ///
+    /// A workload bound in it starts only if every component's loaded digest
+    /// is approved for its identity, and its material is dropped when it
+    /// stops. The HTTP handler is given `credentials` when the host is built,
+    /// so the default outgoing handler presents each X.509-SVID to its granted
+    /// mTLS destinations (see [`HostEgress::install_workload_credentials`]).
+    ///
+    /// [`HostEgress::install_workload_credentials`]: crate::host::http::HostEgress::install_workload_credentials
+    pub fn with_workload_credentials(
+        mut self,
+        credentials: crate::host::workload_identity::WorkloadCredentials,
+    ) -> Self {
+        self.workload_credentials = Some(credentials);
+        self
+    }
+
+    /// Let workload services publish declared ports under `config`.
+    ///
+    /// Unset, publishing is off and a service port that sets `publish` fails
+    /// its workload's start. Published ports reserve from the engine socket
+    /// policy's port table. Host component plugins take the same settings
+    /// through their own loader.
+    #[must_use]
+    pub fn with_publish_config(mut self, config: Arc<crate::host::ports::PublishConfig>) -> Self {
+        self.publish_config = Some(config);
         self
     }
 
@@ -1977,10 +2422,16 @@ impl HostBuilder {
     /// # Errors
     /// Returns an error if the default engine cannot be created (when no engine
     /// is provided), if a CA bundle named by [`HostConfig::oci_ca_paths`]
-    /// cannot be read or does not parse, or if a different set of bundles is
-    /// already configured for this process.
+    /// cannot be read or does not parse, if a different set of bundles is
+    /// already configured for this process, or if
+    /// [`HostConfig::oci_max_component_size_bytes`] is zero.
     pub fn build(self) -> anyhow::Result<Host> {
         let config = self.config.unwrap_or_default();
+
+        anyhow::ensure!(
+            config.oci_max_component_size_bytes != Some(0),
+            "oci_max_component_size_bytes must be greater than zero"
+        );
 
         // Trust roots first, before anything this host builds can pull: the
         // host pulls on behalf of every workload, and a bundle that cannot be
@@ -1991,11 +2442,38 @@ impl HostBuilder {
         crate::oci::set_extra_ca_certificates(&config.oci_ca_paths)
             .context("failed to load the OCI CA certificates in the host config")?;
 
-        let engine = if let Some(engine) = self.engine {
-            engine
-        } else {
-            Engine::builder().build()?
+        // The engine keeps the compiled-component backend it was built with:
+        // a handle taken from it before this host existed stays the host's.
+        let engine = match (self.engine, self.cache) {
+            (Some(engine), Some(cache)) => {
+                anyhow::ensure!(
+                    Arc::ptr_eq(&cache, &engine.cache()),
+                    "host and supplied engine must use the same cache handle"
+                );
+                engine
+            }
+            (Some(engine), None) => engine,
+            (None, Some(cache)) => Engine::builder().with_cache(cache).build()?,
+            (None, None) => Engine::builder().build()?,
         };
+
+        // An explicit OCI backend owns its storage, so a directory set beside
+        // it would be silently unused: no artifact written, nothing expired,
+        // and every start pulling again. Refuse the combination instead.
+        #[cfg(feature = "oci")]
+        let oci_cache = match (self.oci_cache, &config.oci_cache_dir) {
+            (Some(_), Some(directory)) => anyhow::bail!(
+                "`oci_cache_dir` ({}) has no effect beside an explicit OCI cache backend, which \
+                 owns its storage. Unset it, or keep artifacts there by giving the backend that \
+                 directory (`DefaultOciCache::default().with_directory(..)`)",
+                directory.display()
+            ),
+            (Some(cache), None) => cache,
+            (None, directory) => crate::cache::oci::standalone(directory.clone()),
+        };
+        // Storage chosen here, after a supplied engine was built.
+        #[cfg(feature = "oci")]
+        engine.reserve_host_paths(oci_cache.oci_reserved_paths());
 
         // Resolved here, not in `HostBuilder::default`, so the histograms come
         // from the meter provider an embedder installed rather than whatever
@@ -2044,7 +2522,13 @@ impl HostBuilder {
             None => Arc::new(crate::host::http::NullServer::default()),
         };
         let port_reservations = reserve_http_ingress(&engine.socket_policy, http_handler.port())?;
-
+        // A host without a shared table still gets the OS's own collision check
+        // at bind; it just cannot name the other holder.
+        let port_table = engine
+            .socket_policy
+            .host_owned_ports
+            .clone()
+            .unwrap_or_default();
         // Every plugin is registered by now, so a binding declaration naming an
         // id this host does not have is a typo — and an inert one, which is the
         // dangerous shape: a `workloadConfig: deny` that never applies.
@@ -2081,17 +2565,67 @@ impl HostBuilder {
                     .configure_egress_policy(policy)
                     .with_context(|| format!("invalid egress policy for host plugin '{id}'"))?;
             }
+            if let Some(policy) = declared.tls_policy() {
+                plugin
+                    .configure_tls_policy(policy)
+                    .with_context(|| format!("invalid TLS trust for host plugin '{id}'"))?;
+            }
             // The schema check next: an operator typo is named as a typo,
             // rather than as whatever the plugin's parser makes of a config
             // missing the key they meant to set.
             declared.reject_unknown_keys(&plugin.binding_schema())?;
+            if declared.workload_config() == crate::plugin::WorkloadConfigPolicy::Deny
+                && declared.named_binding_names().next().is_none()
+                && declared.unnamed_binding_restricts(&plugin.binding_schema())
+            {
+                warn!(
+                    plugin_id = id,
+                    "the <unnamed> binding carries restrictions; undeclared labels will be \
+                     refused under workloadConfig: deny. Declare served labels explicitly or \
+                     move restrictions for every binding to base (the entry's config)"
+                );
+            }
             plugin
                 .validate_bindings(&declared)
                 .with_context(|| format!("invalid `host.plugins` declaration for '{id}'"))?;
         }
+        // Warned, not refused: nothing may name the entry, and a bind that does
+        // fails on its own. A secret a plugin's binding reads was checked above.
+        for (name, entry) in self.plugin_bindings.secret_catalog() {
+            if self
+                .plugins
+                .get(entry.plugin.as_str())
+                .is_none_or(|p| p.secret_source().is_none())
+            {
+                warn!(
+                    secret = %name,
+                    plugin_id = %entry.plugin,
+                    "a `secrets:` entry names a plugin that is not registered or does not export \
+                     wasmcloud:host/secret-source; a workload naming it will fail to start"
+                );
+            }
+        }
+
+        if let Some(credentials) = &self.workload_credentials {
+            credentials.attach_to_host(&self.lifetime)?;
+        }
+        // The same policy that gates a workload's raw sockets, so `wasi:http`
+        // cannot reach an address a socket could not.
+        http_handler.egress().install_egress_gate(
+            crate::host::egress_policy::EgressAddressGate::from_socket_policy(
+                &engine.socket_policy,
+            ),
+        );
+        if let Some(credentials) = &self.workload_credentials {
+            http_handler
+                .egress()
+                .install_workload_credentials(credentials.clone());
+        }
 
         Ok(Host {
             engine,
+            #[cfg(feature = "oci")]
+            oci_cache,
             workloads: Arc::default(),
             workload_recoveries: Arc::default(),
             workload_cleanup_tasks: {
@@ -2111,13 +2645,16 @@ impl HostBuilder {
             environment: self.environment.unwrap_or_default(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             labels: self.labels,
-            started_at: chrono::Utc::now(),
+            started_at: SystemTime::now(),
             system_monitor: Arc::new(RwLock::new(SystemMonitor::new())),
             http_handler,
             _port_reservations: port_reservations,
+            port_table,
+            publish_config: self.publish_config.unwrap_or_default(),
             lifetime: self.lifetime,
             config,
             meters,
+            workload_credentials: self.workload_credentials,
         })
     }
 }
@@ -2130,9 +2667,14 @@ fn reserve_http_ingress(
         return Ok(Vec::new());
     };
     let owner = crate::host::ports::PortOwner::Host("HTTP ingress".into());
+    // The handler says only which port it holds, and ingress usually binds
+    // every interface, so the port is reserved on all of this machine's
+    // addresses: a pod IP reaches it as surely as loopback does.
     [
         std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+        std::net::SocketAddr::from(([0, 0, 0, 0], port)),
+        std::net::SocketAddr::from(([0u16; 8], port)),
     ]
     .into_iter()
     .map(|addr| {
@@ -2192,6 +2734,17 @@ mod tests {
         ));
     }
 
+    /// A zero limit refuses every pull, so it is a configuration error, found
+    /// when the host is built rather than at its first workload start.
+    #[test]
+    fn a_zero_component_size_limit_fails_the_build() {
+        let err = Host::builder()
+            .with_config(HostConfig::default().with_oci_max_component_size_bytes(Some(0)))
+            .build()
+            .expect_err("a host must not build with a limit that refuses every pull");
+        assert!(format!("{err:#}").contains("greater than zero"), "{err:#}");
+    }
+
     /// An unreadable CA bundle has to stop the host being built. Trust is
     /// configured once and used much later, so accepting it here would surface
     /// as every pull from that registry failing to verify, far from the typo
@@ -2221,6 +2774,95 @@ mod tests {
             .with_fuel_consumption(fuel)
             .build()
             .expect("a minimal engine must build")
+    }
+
+    /// Building a host is what gates `wasi:http` by address: an embedder that
+    /// only configured the engine's socket policy gets both surfaces checked
+    /// the same way, on the pooled path and on the unpooled gRPC fallback.
+    #[tokio::test]
+    async fn the_host_gates_http_egress_with_its_socket_policy() {
+        use crate::host::allowed_hosts::AllowedHost;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let engine = crate::engine::Engine::builder()
+            .with_socket_policy(Arc::new(crate::sockets::policy::SocketPolicy {
+                egress_mode: crate::sockets::policy::EgressMode::Enforce,
+                ..Default::default()
+            }))
+            .build()
+            .unwrap();
+        let pooled: Arc<dyn crate::host::http::HostHandler> = Arc::new(
+            crate::host::http::Ingress::builder(
+                crate::host::http::DevRouter::default(),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .outgoing_handler(crate::host::http::DefaultOutgoingHandler::default())
+            .build()
+            .await
+            .unwrap(),
+        );
+        let _host = Host::builder()
+            .with_engine(engine.clone())
+            .with_http_handler(Arc::clone(&pooled))
+            .build()
+            .unwrap();
+        // No pooled gRPC transport, so gRPC takes the per-request connect.
+        let unpooled: Arc<dyn crate::host::http::HostHandler> = Arc::new(
+            crate::host::http::Ingress::builder(
+                crate::host::http::DevRouter::default(),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .outgoing_handler(NoGrpcPool)
+            .build()
+            .await
+            .unwrap(),
+        );
+        let _other = Host::builder()
+            .with_engine(engine)
+            .with_http_handler(Arc::clone(&unpooled))
+            .build()
+            .unwrap();
+
+        let allowed: [AllowedHost; 1] = [format!("http://localhost:{port}").parse().unwrap()];
+        for (handler, grpc) in [(&pooled, false), (&pooled, true), (&unpooled, true)] {
+            let mut request = hyper::Request::builder()
+                .method(hyper::Method::POST)
+                .uri(format!("http://localhost:{port}/svc.Test/Call"));
+            if grpc {
+                request = request.header(hyper::header::CONTENT_TYPE, "application/grpc");
+            }
+            let request = request
+                .body(wasmtime_wasi_http::WasiBody::default())
+                .unwrap();
+            let sent = Box::into_pin(handler.egress().outgoing_request(
+                "workload",
+                request,
+                None,
+                Box::new(async { Ok(()) }),
+                &allowed,
+            ))
+            .await;
+            assert!(
+                matches!(sent, Err(wasmtime_wasi_http::Error::HttpRequestDenied)),
+                "grpc={grpc}: the operator must enable host loopback even with an exact URL grant, got {:?}",
+                sent.err()
+            );
+        }
+    }
+
+    struct NoGrpcPool;
+
+    impl crate::host::http::OutgoingHandler for NoGrpcPool {
+        fn send_request(
+            &self,
+            _workload_id: &str,
+            _request: hyper::Request<wasmtime_wasi_http::WasiBody>,
+            _options: Option<wasmtime_wasi_http::RequestOptions>,
+            _fut: crate::host::http::RequestIoFuture,
+        ) -> crate::host::http::SendFuture {
+            unreachable!("only gRPC is sent through this handler")
+        }
     }
 
     /// What [`crate::engine::abandon::arm_epoch_deadline`] relies on to end a
@@ -2388,6 +3030,8 @@ mod tests {
         WorkloadStartRequest {
             workload_id: workload_id.to_string(),
             workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "wasmcloud".to_string(),
                 name: "empty".to_string(),
                 annotations: Default::default(),
@@ -2586,6 +3230,8 @@ mod tests {
             .workload_start(WorkloadStartRequest {
                 workload_id: "test".to_string(),
                 workload: Workload {
+                    owner: None,
+                    plugin_secrets: Vec::new(),
                     namespace: "wasmcloud".to_string(),
                     name: "test".to_string(),
                     annotations: Default::default(),
@@ -2625,6 +3271,8 @@ mod tests {
             .workload_start(WorkloadStartRequest {
                 workload_id: "test-bad-service".to_string(),
                 workload: Workload {
+                    owner: None,
+                    plugin_secrets: Vec::new(),
                     namespace: "wasmcloud".to_string(),
                     name: "bad-service-test".to_string(),
                     annotations: Default::default(),
@@ -2633,6 +3281,7 @@ mod tests {
                         digest: None,
                         local_resources: Default::default(),
                         max_restarts: 0,
+                        ports: Vec::new(),
                     }),
                     components: vec![],
                     host_interfaces: vec![],
@@ -2763,6 +3412,8 @@ mod tests {
         WorkloadStartRequest {
             workload_id: workload_id.to_string(),
             workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "wasmcloud".to_string(),
                 name: "binds-then-fails".to_string(),
                 annotations: Default::default(),
@@ -2771,6 +3422,7 @@ mod tests {
                     digest: None,
                     local_resources: Default::default(),
                     max_restarts: 0,
+                    ports: Vec::new(),
                 }),
                 components: vec![],
                 host_interfaces: marker_interfaces(),
@@ -2785,6 +3437,8 @@ mod tests {
         WorkloadStartRequest {
             workload_id: workload_id.to_string(),
             workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "wasmcloud".to_string(),
                 name: workload_id.to_string(),
                 annotations: Default::default(),
@@ -2811,6 +3465,387 @@ mod tests {
             .expect("failed to register plugin")
             .build()
             .expect("failed to build host")
+    }
+
+    struct NoIssuer;
+
+    #[async_trait::async_trait]
+    impl crate::host::workload_identity::IdentityIssuer for NoIssuer {
+        async fn issue_x509(
+            &self,
+            _: &crate::host::workload_identity::IssueRequest<'_>,
+            _: &[u8],
+        ) -> Result<
+            crate::host::workload_identity::X509Svid,
+            crate::host::workload_identity::IssuerError,
+        > {
+            Err(crate::host::workload_identity::IssuerError::Unavailable(
+                "test".into(),
+            ))
+        }
+        async fn issue_jwt(
+            &self,
+            _: &crate::host::workload_identity::IssueRequest<'_>,
+            _: &str,
+        ) -> Result<
+            crate::host::workload_identity::JwtSvid,
+            crate::host::workload_identity::IssuerError,
+        > {
+            Err(crate::host::workload_identity::IssuerError::Unavailable(
+                "test".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_store_belongs_to_one_host() -> anyhow::Result<()> {
+        let credentials = crate::host::workload_identity::WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            crate::host::http_client::default_client_tls_config(),
+        );
+        let first = Host::builder()
+            .with_workload_credentials(credentials.clone())
+            .build()?;
+        let second = Host::builder()
+            .with_workload_credentials(credentials.clone())
+            .build();
+        assert!(
+            second
+                .err()
+                .is_some_and(|err| err.to_string().contains("already belong"))
+        );
+        assert!(first.workload_credentials().is_some());
+        drop(first);
+        Host::builder()
+            .with_workload_credentials(credentials)
+            .build()?;
+        Ok(())
+    }
+
+    /// The host hashes what it is about to run and refuses a workload whose
+    /// component is not approved for the identity it was bound to, then drops
+    /// the identity when the workload is gone.
+    #[tokio::test]
+    async fn a_workload_starts_with_identity_only_with_approved_code() -> anyhow::Result<()> {
+        use crate::host::workload_identity::{
+            IdentityGrant, SchedulingLease, WorkloadCredentials, sha256_digest,
+        };
+        let credentials = WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            crate::host::http_client::default_client_tls_config(),
+        );
+        let host = Host::builder()
+            .with_plugin(Arc::new(BindRecordingPlugin::default()))?
+            .with_workload_credentials(credentials.clone())
+            .build()?
+            .start()
+            .await?;
+        let grant = |digest: String| IdentityGrant {
+            namespace: None,
+            identity_ref: None,
+            approved_digests: vec![digest],
+            scheduling_lease: SchedulingLease::new(
+                b"lease".to_vec(),
+                std::time::SystemTime::now() + Duration::from_secs(60),
+            ),
+            mtls_destinations: Vec::new(),
+            jwt_audiences: vec!["aud".into()],
+            ingress_hosts: Vec::new(),
+            peer_trust_domains: None,
+        };
+
+        credentials.bind("unapproved", grant(sha256_digest(b"other code")))?;
+        let refused = host.workload_start(marker_request("unapproved")).await?;
+        assert_eq!(refused.workload_status.workload_state, WorkloadState::Error);
+        assert!(
+            refused.workload_status.message.contains("not approved"),
+            "{}",
+            refused.workload_status.message
+        );
+        assert!(!credentials.is_bound("unapproved"));
+
+        credentials.bind("approved", grant(sha256_digest(&marker_component_wasm())))?;
+        let started = host.workload_start(marker_request("approved")).await?;
+        assert_eq!(
+            started.workload_status.workload_state,
+            WorkloadState::Running,
+            "{}",
+            started.workload_status.message
+        );
+        assert!(credentials.is_bound("approved"));
+        host.workload_stop(WorkloadStopRequest {
+            workload_id: "approved".into(),
+        })
+        .await?;
+        assert!(!credentials.is_bound("approved"));
+        Ok(())
+    }
+
+    fn identity_grant(digest: String) -> crate::host::workload_identity::IdentityGrant {
+        crate::host::workload_identity::IdentityGrant {
+            namespace: None,
+            identity_ref: None,
+            approved_digests: vec![digest],
+            scheduling_lease: crate::host::workload_identity::SchedulingLease::new(
+                b"lease".to_vec(),
+                std::time::SystemTime::now() + Duration::from_secs(60),
+            ),
+            mtls_destinations: Vec::new(),
+            jwt_audiences: vec!["aud".into()],
+            ingress_hosts: Vec::new(),
+            peer_trust_domains: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_with_identity_binds_under_its_reservation() -> anyhow::Result<()> {
+        use crate::host::workload_identity::{WorkloadCredentials, sha256_digest};
+        let credentials = WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            crate::host::http_client::default_client_tls_config(),
+        );
+        let host = Host::builder()
+            .with_plugin(Arc::new(BindRecordingPlugin::default()))?
+            .with_workload_credentials(credentials.clone())
+            .build()?
+            .start()
+            .await?;
+        let approved = || identity_grant(sha256_digest(&marker_component_wasm()));
+        let started = host
+            .workload_start_with_identity(marker_request("w"), approved())
+            .await?;
+        assert_eq!(
+            started.workload_status.workload_state,
+            WorkloadState::Running,
+            "{}",
+            started.workload_status.message
+        );
+        let source = credentials.jwt_source("w", "aud").unwrap();
+
+        let duplicate = host
+            .workload_start_with_identity(marker_request("w"), identity_grant(sha256_digest(b"x")))
+            .await?;
+        assert_eq!(
+            duplicate.workload_status.workload_state,
+            WorkloadState::Error
+        );
+        assert!(
+            Arc::ptr_eq(&source, &credentials.jwt_source("w", "aud").unwrap()),
+            "the running workload keeps its identity"
+        );
+        host.workload_stop(WorkloadStopRequest {
+            workload_id: "w".into(),
+        })
+        .await?;
+        assert!(!credentials.is_bound("w"));
+        host.stop().await
+    }
+
+    /// A caller that binds before starting leaves no identity behind when
+    /// the start is refused.
+    #[tokio::test]
+    async fn a_refused_start_drops_the_identity_bound_for_it() -> anyhow::Result<()> {
+        use crate::host::workload_identity::{WorkloadCredentials, sha256_digest};
+        let credentials = WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            crate::host::http_client::default_client_tls_config(),
+        );
+        let host = Host::builder()
+            .with_plugin(Arc::new(BindRecordingPlugin::default()))?
+            .with_workload_credentials(credentials.clone())
+            .build()?
+            .start()
+            .await?;
+        let running = host.workload_start(marker_request("busy")).await?;
+        assert_eq!(
+            running.workload_status.workload_state,
+            WorkloadState::Running
+        );
+
+        credentials.bind(
+            "busy",
+            identity_grant(sha256_digest(&marker_component_wasm())),
+        )?;
+        let refused = host.workload_start(marker_request("busy")).await?;
+        assert_eq!(refused.workload_status.workload_state, WorkloadState::Error);
+        assert!(!credentials.is_bound("busy"));
+        host.stop().await
+    }
+
+    /// The host's own content hashes key compiles apart from any digest a
+    /// request names, so no workload can plant a compile under another's hash.
+    #[tokio::test]
+    async fn a_request_may_not_name_a_host_content_digest() -> anyhow::Result<()> {
+        let host = Host::builder()
+            .with_plugin(Arc::new(BindRecordingPlugin::default()))?
+            .build()?
+            .start()
+            .await?;
+        let mut request = marker_request("planted");
+        request.workload.components[0].digest = Some(format!(
+            "{CONTENT_DIGEST_PREFIX}{}",
+            crate::host::workload_identity::sha256_digest(&marker_component_wasm())
+        ));
+        let refused = host.workload_start(request).await?;
+        assert_eq!(refused.workload_status.workload_state, WorkloadState::Error);
+        assert!(
+            refused.workload_status.message.contains("reserved"),
+            "{}",
+            refused.workload_status.message
+        );
+        host.stop().await
+    }
+
+    #[tokio::test]
+    async fn stopping_the_host_releases_every_identity() -> anyhow::Result<()> {
+        use crate::host::workload_identity::{IdentityGrant, SchedulingLease, WorkloadCredentials};
+        let credentials = WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            crate::host::http_client::default_client_tls_config(),
+        );
+        let host = Host::builder()
+            .with_workload_credentials(credentials.clone())
+            .build()?
+            .start()
+            .await?;
+        credentials.bind(
+            "bound",
+            IdentityGrant {
+                namespace: None,
+                identity_ref: None,
+                approved_digests: vec![crate::host::workload_identity::sha256_digest(b"code")],
+                scheduling_lease: SchedulingLease::new(
+                    b"lease".to_vec(),
+                    std::time::SystemTime::now() + Duration::from_secs(60),
+                ),
+                mtls_destinations: Vec::new(),
+                jwt_audiences: vec!["aud".into()],
+                ingress_hosts: Vec::new(),
+                peer_trust_domains: None,
+            },
+        )?;
+        host.stop().await?;
+        assert!(!credentials.is_bound("bound"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stopped_reservation_cannot_bind_or_issue() -> anyhow::Result<()> {
+        let credentials = workload_identity::WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            http_client::default_client_tls_config(),
+        );
+        let host = Host::builder()
+            .with_workload_credentials(credentials.clone())
+            .build()?
+            .start()
+            .await?;
+        let reservation = host
+            .workload_reserve("preparing")
+            .await
+            .map_err(anyhow::Error::msg)?;
+        host.workload_stop(WorkloadStopRequest {
+            workload_id: "preparing".into(),
+        })
+        .await?;
+        let grant = identity_grant(workload_identity::sha256_digest(b"code"));
+        assert!(
+            host.bind_reserved_identity("preparing", reservation, None, grant)
+                .is_err()
+        );
+        assert!(!credentials.is_bound("preparing"));
+        host.workload_release("preparing", reservation).await;
+        host.stop().await
+    }
+
+    #[tokio::test]
+    async fn failed_shutdown_revokes_sources_and_prevents_late_binding() -> anyhow::Result<()> {
+        let credentials = workload_identity::WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            http_client::default_client_tls_config(),
+        );
+        let handler = UnbindRecordingHandler {
+            fail_stop: true,
+            ..Default::default()
+        };
+        let host = Host::builder()
+            .with_workload_credentials(credentials.clone())
+            .with_http_handler(Arc::new(handler))
+            .build()?
+            .start()
+            .await?;
+        let reservation = host
+            .workload_reserve("preparing")
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let grant = || identity_grant(workload_identity::sha256_digest(b"code"));
+        host.bind_reserved_identity("preparing", reservation, None, grant())?;
+        let source = credentials.jwt_source("preparing", "aud").unwrap();
+        assert!(Arc::clone(&host).stop().await.is_err());
+        assert!(source.is_revoked());
+        // Released too, so a host that is stopped but still held keeps nothing.
+        assert!(!credentials.is_bound("preparing"));
+        assert!(
+            host.bind_reserved_identity("preparing", reservation, None, grant())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// A start cancelled after its identity was admitted gives the identity
+    /// up with the rest of its teardown, so the id can be bound again.
+    #[tokio::test]
+    async fn a_cancelled_start_releases_its_identity() -> anyhow::Result<()> {
+        use crate::host::workload_identity::{
+            IdentityGrant, SchedulingLease, WorkloadCredentials, sha256_digest,
+        };
+        let credentials = WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            crate::host::http_client::default_client_tls_config(),
+        );
+        let plugin = Arc::new(CancelledBindingPlugin {
+            cancel_at: CancelAt::WorkloadBind,
+            entered: tokio::sync::Notify::new(),
+            cleanup_entered: tokio::sync::Notify::new(),
+            cleanup_gate: tokio::sync::Semaphore::new(1),
+            live: std::sync::atomic::AtomicBool::new(false),
+            fail_cleanup: std::sync::atomic::AtomicBool::new(false),
+        });
+        let host = Host::builder()
+            .with_plugin(plugin.clone())?
+            .with_workload_credentials(credentials.clone())
+            .build()?
+            .start()
+            .await?;
+        let grant = || IdentityGrant {
+            namespace: None,
+            identity_ref: None,
+            approved_digests: vec![sha256_digest(&marker_component_wasm())],
+            scheduling_lease: SchedulingLease::new(
+                b"lease".to_vec(),
+                std::time::SystemTime::now() + Duration::from_secs(60),
+            ),
+            mtls_destinations: Vec::new(),
+            jwt_audiences: vec!["aud".into()],
+            ingress_hosts: Vec::new(),
+            peer_trust_domains: None,
+        };
+        credentials.bind("cancelled", grant())?;
+        let task = tokio::spawn({
+            let host = host.clone();
+            async move { host.workload_start(marker_request("cancelled")).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), plugin.entered.notified()).await?;
+        assert!(
+            credentials.bind("cancelled", grant()).is_err(),
+            "admitted before the plugin bound"
+        );
+        task.abort();
+        assert!(task.await.is_err());
+        tokio::time::timeout(Duration::from_secs(5), host.wait_for_workload_cleanup()).await??;
+        assert!(!credentials.is_bound("cancelled"));
+        credentials.bind("cancelled", grant())?;
+        host.stop().await
     }
 
     #[derive(Clone, Copy)]
@@ -4291,6 +5326,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::host::http::HostHandler for UnbindRecordingHandler {
+        fn egress(&self) -> &dyn crate::host::http::HostEgress {
+            &crate::host::http::NullServer {}
+        }
+
         async fn start(&self) -> anyhow::Result<()> {
             Ok(())
         }
@@ -4322,21 +5361,6 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(workload_id.to_string());
             Ok(())
-        }
-
-        fn outgoing_request(
-            &self,
-            _workload_id: &str,
-            _request: hyper::Request<wasmtime_wasi_http::WasiBody>,
-            _options: Option<wasmtime_wasi_http::RequestOptions>,
-            _fut: crate::host::http::RequestIoFuture,
-            _allowed_hosts: &[crate::host::allowed_hosts::AllowedHost],
-        ) -> crate::host::http::SendFuture {
-            Box::new(async {
-                Err(wasmtime_wasi_http::Error::InternalError(Some(
-                    "no egress in this test".to_string(),
-                )))
-            })
         }
     }
 

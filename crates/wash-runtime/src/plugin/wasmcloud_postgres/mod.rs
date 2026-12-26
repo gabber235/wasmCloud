@@ -9,7 +9,7 @@ mod async_p3;
 mod conversions {
     use super::bindings::wasmcloud::postgres0_1_1_draft::query::{PgValue, ResultRow};
     use super::bindings::wasmcloud::postgres0_1_1_draft::types::{
-        Date, HashableF64, MacAddressEui48, MacAddressEui64, Numeric, Offset, ResultRowEntry, Time,
+        Date, HashableF64, MacAddressEui48, MacAddressEui64, Offset, ResultRowEntry, Time,
         Timestamp, TimestampTz,
     };
 
@@ -17,25 +17,28 @@ mod conversions {
     ///
     /// A column that does not decode is an error for the guest, not a panic:
     /// `Row::get` panics on any decode failure.
+    ///
+    /// The row is sized to its column count up front: collecting through a
+    /// fallible iterator starts at a capacity of four, which would hold
+    /// several entries per row more than the result ceiling charges for.
     pub(super) fn into_result_row(r: Row) -> Result<ResultRow, String> {
-        r.columns()
-            .iter()
-            .enumerate()
-            .map(|(idx, col)| {
-                let value = r
-                    .try_get(idx)
-                    .map_err(|e| format!("column {idx} ({}): {e}", col.name()))?;
-                Ok(ResultRowEntry {
-                    column_name: col.name().into(),
-                    value,
-                })
-            })
-            .collect()
+        let mut entries = Vec::with_capacity(r.columns().len());
+        for (idx, col) in r.columns().iter().enumerate() {
+            let value = r
+                .try_get(idx)
+                .map_err(|e| format!("column {idx} ({}): {e}", col.name()))?;
+            entries.push(ResultRowEntry {
+                column_name: col.name().into(),
+                value,
+            });
+        }
+        Ok(entries)
     }
 
     include!("conversions.rs");
 }
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -67,6 +70,14 @@ pub use multiplexed::PgId;
 
 pub(crate) const PLUGIN_POSTGRES_ID: &str = "wasmcloud-postgres";
 const DEFAULT_POOL_SIZE: usize = 10;
+/// Upper bound on `pool_size` so deadpool's `VecDeque::with_capacity` and
+/// `Semaphore::new` cannot panic on an oversized value.
+const MAX_POOL_SIZE: usize = 4096;
+/// Default ceiling on the bytes one `query` call may return through the sync
+/// (`0.1.1-draft`) surface, which hands the guest the whole result at once, and
+/// on the bytes of any one row the async (`0.2.0`) surface streams.
+/// Operators can change it with the `max_result_bytes` URL parameter.
+const DEFAULT_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 
 // Two variants of the same `postgres` world. They generate identical
 // `bindings::wasmcloud::postgres0_1_1_draft::{types,query,prepared}` modules (so the legacy
@@ -134,6 +145,9 @@ pub struct WasmcloudPostgres {
     base_config: tokio_postgres::Config,
     /// Max pool size per database
     pool_size: usize,
+    /// Most bytes one sync `query` result, or one async row, may hold, see
+    /// [`execute_query`]
+    max_result_bytes: usize,
     /// Whether TLS should be used for connections
     tls: bool,
     /// database_name -> Pool
@@ -154,34 +168,48 @@ pub struct WasmcloudPostgres {
 impl WasmcloudPostgres {
     /// Create a new WasmcloudPostgres plugin from a postgres URL.
     ///
-    /// The URL should contain credentials, host/port, sslmode, and optionally pool_size.
-    /// The database name should NOT be included - workloads provide it via config.
+    /// The URL should contain credentials, host/port, sslmode, and optionally pool_size
+    /// and max_result_bytes. The database name should NOT be included - workloads
+    /// provide it via config.
+    ///
+    /// `max_result_bytes` (default 64 MiB) caps the rows one sync `query` call may
+    /// return, counted as the host row and entry structs plus each column's name
+    /// and decoded value. The async interface streams rows and applies it to each
+    /// row instead.
+    /// A named import's `url` accepts the same parameter.
+    ///
+    /// `sslmode=require`, `verify-ca`, and `verify-full` all enable TLS and verify both
+    /// the server certificate chain and hostname against public web PKI roots (so
+    /// `verify-ca` behaves like `verify-full` with public roots only; `sslrootcert` is
+    /// not supported).
     ///
     /// Example: `postgres://user:pass@bouncer:6432?sslmode=require&pool_size=10`
     pub fn new(url: &Url) -> anyhow::Result<Self> {
-        let mut config: tokio_postgres::Config = url
-            .as_str()
-            .parse()
-            .context("failed to parse postgres config")?;
-
-        // Extract pool_size from the URL (not a standard postgres param, we parse it ourselves)
-        let pool_size = extract_pool_size(url);
-
-        // Determine TLS from sslmode
-        let tls = extract_tls_requirement(url);
+        let mut parsed = parse_pg_url(url.as_str())?;
 
         // Strip dbname from the base config - workloads set this via their config
-        config.dbname("");
+        parsed.config.dbname("");
 
-        Ok(Self::with_base(config, pool_size, tls))
+        Ok(Self::with_base(
+            parsed.config,
+            parsed.pool_size,
+            parsed.max_result_bytes,
+            parsed.tls,
+        ))
     }
 
     /// Assemble a plugin around an already-parsed base config, fresh shared state
     /// and (under the implements feature) the named-import multiplexer.
-    fn with_base(base_config: tokio_postgres::Config, pool_size: usize, tls: bool) -> Self {
+    fn with_base(
+        base_config: tokio_postgres::Config,
+        pool_size: usize,
+        max_result_bytes: usize,
+        tls: bool,
+    ) -> Self {
         Self {
             base_config,
             pool_size,
+            max_result_bytes,
             tls,
             pools: Arc::new(RwLock::new(HashMap::new())),
             prepared_statements: Arc::new(RwLock::new(HashMap::new())),
@@ -212,29 +240,7 @@ impl WasmcloudPostgres {
         let mut pg_config = self.base_config.clone();
         pg_config.dbname(database);
 
-        let mgr_config = ManagerConfig {
-            recycling_method: RecyclingMethod::Fast,
-        };
-
-        let pool = if self.tls {
-            let tls_config = rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore {
-                    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-                })
-                .with_no_client_auth();
-            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
-            let mgr = Manager::from_config(pg_config, tls, mgr_config);
-            Pool::builder(mgr)
-                .max_size(self.pool_size)
-                .build()
-                .context("failed to build TLS connection pool")?
-        } else {
-            let mgr = Manager::from_config(pg_config, tokio_postgres::NoTls, mgr_config);
-            Pool::builder(mgr)
-                .max_size(self.pool_size)
-                .build()
-                .context("failed to build connection pool")?
-        };
+        let pool = build_pool(pg_config, self.pool_size, self.tls)?;
 
         pools.insert(database.to_string(), pool.clone());
         Ok(pool)
@@ -250,12 +256,210 @@ impl WasmcloudPostgres {
     }
 }
 
-/// Extract pool_size from URL query params. Returns default if not found.
-fn extract_pool_size(url: &Url) -> usize {
-    url.query_pairs()
-        .find(|(k, _)| k == "pool_size")
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(DEFAULT_POOL_SIZE)
+/// Build a deadpool connection pool for `pg_config`, installing the process
+/// rustls crypto provider before constructing the TLS connector.
+fn build_pool(
+    pg_config: tokio_postgres::Config,
+    pool_size: usize,
+    tls: bool,
+) -> anyhow::Result<Pool> {
+    let mgr_config = ManagerConfig {
+        recycling_method: RecyclingMethod::Fast,
+    };
+
+    if tls {
+        crate::init_crypto();
+        let tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            })
+            .with_no_client_auth();
+        let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
+        let mgr = Manager::from_config(pg_config, tls, mgr_config);
+        Pool::builder(mgr)
+            .max_size(pool_size)
+            .build()
+            .context("failed to build TLS connection pool")
+    } else {
+        let mgr = Manager::from_config(pg_config, tokio_postgres::NoTls, mgr_config);
+        Pool::builder(mgr)
+            .max_size(pool_size)
+            .build()
+            .context("failed to build connection pool")
+    }
+}
+
+/// Parsed postgres connection settings extracted from a single pass over a URL.
+struct ParsedPgUrl {
+    config: tokio_postgres::Config,
+    pool_size: usize,
+    max_result_bytes: usize,
+    tls: bool,
+}
+
+/// Parse a postgres URL into a [`tokio_postgres::Config`], pool size, sync query
+/// result limit, and TLS flag.
+///
+/// `tokio_postgres` rejects a query key or `sslmode` value it does not know,
+/// so the options this plugin reads itself are handled before parsing:
+/// `pool_size` and `max_result_bytes` are validated and stripped, and `sslmode=verify-ca` / `verify-full`
+/// are rewritten to `sslmode=require`. Every TLS connection verifies both the
+/// server certificate chain and hostname against the public web PKI roots, so
+/// `require` and `verify-ca` behave like `verify-full` with public roots only
+/// (`sslrootcert` is not supported).
+///
+/// Duplicate `pool_size`, `max_result_bytes` or `sslmode` parameters are refused so the plugin's
+/// pool/TLS choice can never disagree with `tokio_postgres::Config`.
+fn parse_pg_url(url: &str) -> anyhow::Result<ParsedPgUrl> {
+    let mut pool_size: Option<usize> = None;
+    let mut max_result_bytes: Option<usize> = None;
+    let rewritten;
+    let config_input = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        // Strip any RFC 3986 fragment before splitting the query string so it
+        // cannot bleed into the last query parameter's value.
+        let without_fragment = url.split_once('#').map_or(url, |(before, _)| before);
+        match without_fragment.split_once('?') {
+            Some((base, query)) => {
+                let mut params = Vec::new();
+                let mut seen_sslmode = false;
+
+                for param in query.split('&') {
+                    if param.is_empty() {
+                        params.push(param);
+                        continue;
+                    }
+
+                    let Some((raw_key, raw_value)) = param.split_once('=') else {
+                        match percent_decode(param).as_ref() {
+                            "pool_size" => {
+                                bail!("pool_size must be a positive integer up to {MAX_POOL_SIZE}")
+                            }
+                            "max_result_bytes" => bail!(MAX_RESULT_BYTES_ERROR),
+                            _ => {}
+                        }
+                        params.push(param);
+                        continue;
+                    };
+
+                    let key = percent_decode(raw_key);
+                    match key.as_ref() {
+                        "pool_size" => {
+                            let value = percent_decode(raw_value);
+                            let parsed = parse_pool_size(&value)?;
+                            if pool_size.replace(parsed).is_some() {
+                                bail!("duplicate pool_size parameter in postgres URL");
+                            }
+                        }
+                        "max_result_bytes" => {
+                            let value = percent_decode(raw_value);
+                            let parsed = parse_max_result_bytes(&value)?;
+                            if max_result_bytes.replace(parsed).is_some() {
+                                bail!("duplicate max_result_bytes parameter in postgres URL");
+                            }
+                        }
+                        "sslmode" => {
+                            if seen_sslmode {
+                                bail!("duplicate sslmode parameter in postgres URL");
+                            }
+                            seen_sslmode = true;
+
+                            let value = percent_decode(raw_value);
+                            if matches!(value.as_ref(), "verify-ca" | "verify-full") {
+                                params.push("sslmode=require");
+                            } else {
+                                params.push(param);
+                            }
+                        }
+                        _ => params.push(param),
+                    }
+                }
+
+                rewritten = if params.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{base}?{}", params.join("&"))
+                };
+                rewritten.as_str()
+            }
+            None => without_fragment,
+        }
+    } else {
+        url
+    };
+
+    let config: tokio_postgres::Config = config_input
+        .parse()
+        .context("failed to parse postgres config")?;
+    let tls = config.get_ssl_mode() == tokio_postgres::config::SslMode::Require;
+
+    Ok(ParsedPgUrl {
+        config,
+        pool_size: pool_size.unwrap_or(DEFAULT_POOL_SIZE),
+        max_result_bytes: max_result_bytes.unwrap_or(DEFAULT_MAX_RESULT_BYTES),
+        tls,
+    })
+}
+
+/// Validate a decoded `pool_size` query value.
+///
+/// Rejects zero (which leaves every query waiting forever for a connection),
+/// non-numeric or signed strings, and values above [`MAX_POOL_SIZE`] (which
+/// would panic deadpool when allocating the pool or semaphore).
+fn parse_pool_size(value: &str) -> anyhow::Result<usize> {
+    if value.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(size) = value.parse::<usize>()
+        && (1..=MAX_POOL_SIZE).contains(&size)
+    {
+        return Ok(size);
+    }
+    bail!("pool_size must be a positive integer up to {MAX_POOL_SIZE}")
+}
+
+const MAX_RESULT_BYTES_ERROR: &str = "max_result_bytes must be a positive integer";
+
+/// Validate a decoded `max_result_bytes` query value: a positive byte count.
+fn parse_max_result_bytes(value: &str) -> anyhow::Result<usize> {
+    if value.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(limit) = value.parse::<usize>()
+        && limit > 0
+    {
+        return Ok(limit);
+    }
+    bail!(MAX_RESULT_BYTES_ERROR)
+}
+
+/// Percent-decode a single query key or value using RFC 3986 `%XX` escapes,
+/// leaving `+` literal to match `tokio_postgres`.
+fn percent_decode(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(input);
+    }
+
+    let mut rest = input.as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%'
+            && let [hi, lo, after @ ..] = tail
+            && let (Some(hi), Some(lo)) = (hex_nibble(*hi), hex_nibble(*lo))
+        {
+            out.push((hi << 4) | lo);
+            rest = after;
+            continue;
+        }
+        out.push(byte);
+        rest = tail;
+    }
+
+    String::from_utf8(out).map_or(Cow::Borrowed(input), Cow::Owned)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Check every address `config` would dial, as `tokio_postgres` picks them: a
@@ -332,14 +536,6 @@ fn component_database(config: &crate::wit::Config) -> anyhow::Result<String> {
     Ok(database.expose().to_string())
 }
 
-/// Determine whether TLS is required based on the sslmode URL parameter.
-fn extract_tls_requirement(url: &Url) -> bool {
-    url.query_pairs()
-        .find(|(k, _)| k == "sslmode")
-        .map(|(_, v)| matches!(v.as_ref(), "require" | "verify-ca" | "verify-full"))
-        .unwrap_or(false)
-}
-
 // ── Host trait implementations ──────────────────────────────────────────────
 
 impl<'a> types::Host for ActiveCtx<'a> {}
@@ -381,7 +577,7 @@ impl<'a> query::Host for ActiveCtx<'a> {
             }
         };
 
-        Ok(execute_query(&client, &q, &params).await)
+        Ok(execute_query(client, &q, &params, plugin.max_result_bytes).await)
     }
 
     #[instrument(name = "wasmcloud.postgres.query_batch", skip_all, fields(query = %q))]
@@ -581,12 +777,192 @@ fn wrong_type_message(e: &tokio_postgres::Error) -> Option<String> {
         .then(|| format!("{e}: {cause}"))
 }
 
+/// What decoding one column value will hold in host memory, measured from the
+/// raw bytes the server sent without decoding them.
+///
+/// Accepts every type, so a row can be measured before it is converted into
+/// owned guest values. See [`decoded_len`].
+struct DecodedLen(usize);
+
+impl<'a> postgres_types::FromSql<'a> for DecodedLen {
+    fn from_sql(
+        ty: &PgType,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(decoded_len(ty, raw)))
+    }
+
+    fn from_sql_null(_: &PgType) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(0))
+    }
+
+    fn accepts(_: &PgType) -> bool {
+        true
+    }
+}
+
+/// How one decoded value of a type is laid out in host memory.
+enum Layout {
+    /// Only its fixed-size struct, of this many bytes.
+    Inline(usize),
+    /// Its struct plus a heap copy of its wire bytes.
+    Copied(usize),
+    /// Its struct plus a heap list of points. A point is two `float8`s, 16
+    /// bytes on the wire, and two `hashable-f64`s in memory.
+    Points(usize),
+    /// Its struct plus text formatted from a binary value, at most this long.
+    Formatted(usize, usize),
+    /// Its struct plus the text of a `numeric`, whose length its header bounds:
+    /// a handful of wire bytes can state a weight of thousands of digits.
+    Numeric(usize),
+}
+
+impl Layout {
+    /// How a value of `ty` (or each element of an array of `ty`) decodes.
+    ///
+    /// Each arm names the type `PgValue::from_sql` builds for that Postgres
+    /// type. A type it does not decode fails conversion and is kept nowhere, so
+    /// the fallback only needs to be generous.
+    fn of(ty: &PgType) -> Self {
+        use std::mem::size_of;
+        match *ty {
+            PgType::BOOL => Self::Inline(size_of::<bool>()),
+            PgType::INT2 => Self::Inline(size_of::<i16>()),
+            PgType::INT4 => Self::Inline(size_of::<i32>()),
+            PgType::INT8 | PgType::PG_LSN => Self::Inline(size_of::<i64>()),
+            PgType::FLOAT4 | PgType::FLOAT8 => Self::Inline(size_of::<types::HashableF64>()),
+            PgType::POINT => Self::Inline(size_of::<types::Point>()),
+            PgType::BOX | PgType::LSEG => Self::Inline(size_of::<(types::Point, types::Point)>()),
+            PgType::MACADDR => Self::Inline(size_of::<types::MacAddressEui48>()),
+            PgType::MACADDR8 => Self::Inline(size_of::<types::MacAddressEui64>()),
+            PgType::DATE => Self::Inline(size_of::<types::Date>()),
+            PgType::TIME => Self::Inline(size_of::<types::Time>()),
+            PgType::TIMESTAMP => Self::Inline(size_of::<types::Timestamp>()),
+            PgType::TIMESTAMPTZ => Self::Inline(size_of::<types::TimestampTz>()),
+            PgType::PATH | PgType::POLYGON => Self::Points(size_of::<Vec<types::Point>>()),
+            // "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+            PgType::UUID => Self::Formatted(size_of::<String>(), 36),
+            // "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128"
+            PgType::INET | PgType::CIDR => Self::Formatted(size_of::<String>(), 49),
+            PgType::BIT | PgType::CHAR => Self::Copied(size_of::<(u32, Vec<u8>)>()),
+            PgType::VARBIT | PgType::VARCHAR => Self::Copied(size_of::<(Option<u32>, Vec<u8>)>()),
+            PgType::BYTEA | PgType::INT2_VECTOR => Self::Copied(size_of::<Vec<u8>>()),
+            PgType::TEXT | PgType::NAME | PgType::XML | PgType::JSON | PgType::JSONB => {
+                Self::Copied(size_of::<String>())
+            }
+            PgType::NUMERIC => Self::Numeric(size_of::<String>()),
+            PgType::MONEY => Self::Formatted(size_of::<String>(), conversions::MONEY_TEXT_LEN),
+            _ => Self::Copied(size_of::<PgValue>()),
+        }
+    }
+}
+
+/// The host memory decoding `raw`, a value of `ty`, will hold beyond the
+/// `ResultRowEntry` it sits in, and never less than `raw.len()`.
+///
+/// Arrays and `hstore` values count a struct for each element or entry they
+/// state they hold. Those structs are where a result outgrows its wire size:
+/// an empty `text` element is 4 bytes on the wire and a 24-byte `String` once
+/// decoded. A count that does not parse, or that states more elements or
+/// entries than the value's bytes could hold, is not charged: the value fails
+/// conversion instead of being reported as an oversized result.
+fn decoded_len(ty: &PgType, raw: &[u8]) -> usize {
+    let heap = |layout: &Layout, count: usize| match *layout {
+        Layout::Inline(_) => 0,
+        Layout::Copied(_) => raw.len(),
+        Layout::Points(_) => raw.len().saturating_mul(2),
+        Layout::Formatted(_, text) => text.saturating_mul(count),
+        Layout::Numeric(_) => numeric_text_len(ty, raw),
+    };
+    let decoded = match ty.kind() {
+        postgres_types::Kind::Array(element) => {
+            let Ok((count, elements)) = conversions::check_array_count(ty, raw) else {
+                return raw.len();
+            };
+            let layout = Layout::of(element);
+            let (each, heap) = match layout {
+                Layout::Numeric(size) => (size, numeric_elements_len(element, elements, count)),
+                Layout::Inline(size)
+                | Layout::Copied(size)
+                | Layout::Points(size)
+                | Layout::Formatted(size, _) => (size, heap(&layout, count)),
+            };
+            count.saturating_mul(each).saturating_add(heap)
+        }
+        postgres_types::Kind::Simple if ty.name() == "hstore" => {
+            let count = conversions::check_hstore_count(ty, raw).unwrap_or(0);
+            count
+                .saturating_mul(std::mem::size_of::<(String, Option<String>)>())
+                .saturating_add(raw.len())
+        }
+        _ => heap(&Layout::of(ty), 1),
+    };
+    decoded.max(raw.len())
+}
+
+/// The longest text a binary `numeric` formats to, or 0 if it is malformed
+/// (it then fails conversion).
+fn numeric_text_len(ty: &PgType, raw: &[u8]) -> usize {
+    conversions::NumericParts::parse(ty, raw).map_or(0, |parts| parts.text_len())
+}
+
+/// The summed text length of up to `count` `numeric` elements laid out in
+/// `elements`, each an `i32` length (`-1` for null) and its bytes.
+///
+/// Stops at the first element that runs past the value; such an array fails
+/// conversion.
+fn numeric_elements_len(element: &PgType, mut elements: &[u8], count: usize) -> usize {
+    let mut total = 0usize;
+    for _ in 0..count {
+        let Some((len, rest)) = elements.split_first_chunk::<4>() else {
+            break;
+        };
+        let Ok(len) = usize::try_from(i32::from_be_bytes(*len)) else {
+            // A null element.
+            elements = rest;
+            continue;
+        };
+        let Some((value, rest)) = rest.split_at_checked(len) else {
+            break;
+        };
+        total = total.saturating_add(numeric_text_len(element, value));
+        elements = rest;
+    }
+    total
+}
+
+/// The bytes `row` contributes to a result: the host row and entry structs plus
+/// each column's name and decoded value.
+///
+/// Counting the struct sizes keeps zero-column rows (`SELECT FROM ...`) and
+/// rows full of `NULL` or one-byte values from bypassing the ceiling.
+fn row_size(row: &tokio_postgres::Row) -> usize {
+    row.columns()
+        .iter()
+        .enumerate()
+        .map(|(idx, col)| {
+            let value = row.try_get::<_, DecodedLen>(idx).map_or(0, |len| len.0);
+            std::mem::size_of::<types::ResultRowEntry>()
+                .saturating_add(col.name().len())
+                .saturating_add(value)
+        })
+        .fold(std::mem::size_of::<ResultRow>(), usize::saturating_add)
+}
+
 /// Run a parameterized query on a connection and map rows to WIT result rows.
 /// Shared by the legacy per-component path and the named per-credential path.
+///
+/// The sync surface returns the whole result in one value, so rows are read one
+/// at a time and the running size is checked before each row is converted.
+/// A result over `max_result_bytes` fails with [`QueryError::Unexpected`]
+/// instead of buffering it and discards the connection rather than returning a
+/// still-draining session to the pool. The async surface streams, so it
+/// applies the limit to each row rather than to the result.
 async fn execute_query(
-    client: &deadpool_postgres::Client,
+    client: deadpool_postgres::Client,
     q: &str,
     params: &[PgValue],
+    max_result_bytes: usize,
 ) -> Result<Vec<ResultRow>, QueryError> {
     let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
         .iter()
@@ -600,13 +976,30 @@ async fn execute_query(
                 Some(msg) => QueryError::InvalidParams(msg),
                 None => QueryError::InvalidQuery(format!("query failed: {}", pg_error_string(&e))),
             })?;
-    let rows = stream.try_collect::<Vec<_>>().await.map_err(|e| {
+    futures::pin_mut!(stream);
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    while let Some(row) = stream.try_next().await.map_err(|e| {
         QueryError::Unexpected(format!("failed to collect rows: {}", pg_error_string(&e)))
-    })?;
-    rows.into_iter()
-        .map(into_result_row)
-        .collect::<Result<_, _>>()
-        .map_err(|e| QueryError::Unexpected(format!("failed to convert row: {e}")))
+    })? {
+        total = total.saturating_add(row_size(&row));
+        if total > max_result_bytes {
+            // Discard this connection instead of returning it to the pool:
+            // dropping `stream` does not cancel the query on PostgreSQL, so a
+            // recycled connection would sit draining the remaining rows until
+            // ReadyForQuery.
+            drop(deadpool_postgres::Object::take(client));
+            return Err(QueryError::Unexpected(format!(
+                "query result exceeds the host limit of {max_result_bytes} bytes; \
+                 select fewer rows or columns, or use the streaming 0.2.0 interface"
+            )));
+        }
+        rows.push(
+            into_result_row(row)
+                .map_err(|e| QueryError::Unexpected(format!("failed to convert row: {e}")))?,
+        );
+    }
+    Ok(rows)
 }
 
 // ── HostPlugin implementation ───────────────────────────────────────────────
@@ -918,6 +1311,395 @@ mod tests {
             &["postgres://db.internal:5432"],
         )
         .unwrap();
+    }
+
+    fn plugin(url: &str) -> anyhow::Result<WasmcloudPostgres> {
+        WasmcloudPostgres::new(&Url::parse(url).unwrap())
+    }
+
+    /// `pool_size` and the `verify-*` sslmodes are read by this plugin, not by
+    /// `tokio_postgres`, which rejects a key or value it does not know.
+    #[test]
+    fn the_documented_url_options_are_read() {
+        let pg = plugin("postgres://u:p@bouncer:6432?sslmode=require&pool_size=10").unwrap();
+        assert_eq!(pg.pool_size, 10);
+        assert!(pg.tls);
+        assert_eq!(pg.base_config.get_ports(), &[6432]);
+
+        let pg = plugin("postgres://u:p@bouncer:6432?pool_size=3&application_name=app").unwrap();
+        assert_eq!(pg.pool_size, 3);
+        assert!(!pg.tls);
+        assert_eq!(pg.base_config.get_application_name(), Some("app"));
+
+        let pg = plugin("postgres://u:p@bouncer/").unwrap();
+        assert_eq!(pg.pool_size, DEFAULT_POOL_SIZE);
+    }
+
+    #[test]
+    fn only_sslmodes_that_ask_for_tls_turn_it_on() {
+        use tokio_postgres::config::SslMode;
+
+        for mode in ["require", "verify-ca", "verify-full"] {
+            let pg = plugin(&format!("postgres://u:p@bouncer/?sslmode={mode}")).unwrap();
+            assert!(pg.tls, "{mode}");
+            assert_eq!(pg.base_config.get_ssl_mode(), SslMode::Require, "{mode}");
+        }
+        for (mode, expected) in [("disable", SslMode::Disable), ("prefer", SslMode::Prefer)] {
+            let pg = plugin(&format!("postgres://u:p@bouncer/?sslmode={mode}")).unwrap();
+            assert!(!pg.tls, "{mode}");
+            assert_eq!(pg.base_config.get_ssl_mode(), expected, "{mode}");
+        }
+        let pg = plugin("postgres://u:p@bouncer/").unwrap();
+        assert!(!pg.tls);
+        assert_eq!(pg.base_config.get_ssl_mode(), SslMode::Prefer);
+        assert!(plugin("postgres://u:p@bouncer/?sslmode=verify-everything").is_err());
+    }
+
+    /// A pool of zero connections would make every query wait forever, and an
+    /// oversized pool would panic deadpool when building the pool/semaphore.
+    #[test]
+    fn a_pool_size_outside_the_valid_range_is_refused() {
+        let too_large = (MAX_POOL_SIZE + 1).to_string();
+        let max_usize = usize::MAX.to_string();
+        for size in ["0", "-1", "+1", "ten", "", &too_large, &max_usize] {
+            let err = plugin(&format!("postgres://u:p@bouncer/?pool_size={size}"))
+                .err()
+                .unwrap();
+            assert!(
+                format!("{err:#}").contains("must be a positive integer"),
+                "{size:?}: {err:#}"
+            );
+        }
+
+        let err = plugin("postgres://u:p@bouncer/?pool_size").err().unwrap();
+        assert!(
+            format!("{err:#}").contains("must be a positive integer"),
+            "{err:#}"
+        );
+
+        let pg = plugin(&format!(
+            "postgres://u:p@bouncer/?pool_size={MAX_POOL_SIZE}"
+        ))
+        .unwrap();
+        assert_eq!(pg.pool_size, MAX_POOL_SIZE);
+    }
+
+    #[test]
+    fn percent_encoded_options_fragments_and_literal_plus_are_handled() {
+        use tokio_postgres::config::SslMode;
+
+        let pg = plugin("postgres://u:p@bouncer/?pool%5Fsize=7&sslmode=verify%2Dfull").unwrap();
+        assert_eq!(pg.pool_size, 7);
+        assert!(pg.tls);
+        assert_eq!(pg.base_config.get_ssl_mode(), SslMode::Require);
+
+        let pg = plugin("postgres://u:p@bouncer/?sslmode=verify-full#primary").unwrap();
+        assert!(pg.tls);
+        assert_eq!(pg.base_config.get_ssl_mode(), SslMode::Require);
+
+        let pg = plugin("postgres://u:p@bouncer/?pool_size=4#primary").unwrap();
+        assert_eq!(pg.pool_size, 4);
+
+        let pg = plugin("postgres://u:p@bouncer/?pool_size=3&application_name=a+b%20c").unwrap();
+        assert_eq!(pg.pool_size, 3);
+        assert_eq!(pg.base_config.get_application_name(), Some("a+b c"));
+
+        let parsed =
+            parse_pg_url("postgres://u:p@h1:5432,h2:5433/app?pool_size=3&sslmode=verify-ca")
+                .unwrap();
+        assert_eq!(parsed.pool_size, 3);
+        assert!(parsed.tls);
+        assert_eq!(parsed.config.get_ports(), &[5432, 5433]);
+    }
+
+    /// The sync `query` result ceiling defaults to 64 MiB, and an operator can
+    /// raise or lower it with a positive `max_result_bytes`.
+    #[test]
+    fn max_result_bytes_defaults_to_64_mib_and_is_operator_settable() {
+        let pg = plugin("postgres://u:p@bouncer/").unwrap();
+        assert_eq!(pg.max_result_bytes, 64 * 1024 * 1024);
+
+        let pg = plugin("postgres://u:p@bouncer/?max_result_bytes=1048576&pool_size=3").unwrap();
+        assert_eq!(pg.max_result_bytes, 1_048_576);
+        assert_eq!(pg.pool_size, 3);
+
+        let pg = plugin("postgres://u:p@bouncer/?max_result_bytes=134217728").unwrap();
+        assert_eq!(pg.max_result_bytes, 128 * 1024 * 1024);
+
+        let pg = plugin("postgres://u:p@bouncer/?max%5Fresult%5Fbytes=4096").unwrap();
+        assert_eq!(pg.max_result_bytes, 4096);
+
+        for value in ["0", "-1", "+1", "1MiB", ""] {
+            let err = plugin(&format!("postgres://u:p@bouncer/?max_result_bytes={value}"))
+                .err()
+                .unwrap();
+            assert!(
+                format!("{err:#}").contains("max_result_bytes must be a positive integer"),
+                "{value:?}: {err:#}"
+            );
+        }
+        assert!(plugin("postgres://u:p@bouncer/?max_result_bytes").is_err());
+        assert!(plugin("postgres://u:p@bouncer/?max_result_bytes=10&max_result_bytes=20").is_err());
+    }
+
+    fn wire<T: postgres_types::ToSql>(value: &T, ty: &PgType) -> Vec<u8> {
+        let mut buf = bytes::BytesMut::new();
+        value.to_sql(ty, &mut buf).unwrap();
+        buf.to_vec()
+    }
+
+    /// An array of empty elements is a few bytes on the wire per element but a
+    /// whole struct per element once decoded. The cap must count the struct,
+    /// or one query could hold several times `max_result_bytes`.
+    #[test]
+    fn array_elements_count_their_decoded_struct_not_their_wire_bytes() {
+        const N: usize = 100_000;
+        let ty = PgType::TEXT_ARRAY;
+        let raw = wire(&vec![String::new(); N], &ty);
+        assert!(raw.len() < N * 5, "4 bytes per empty element on the wire");
+        let decoded = <PgValue as postgres_types::FromSql>::from_sql(&ty, &raw).unwrap();
+        let PgValue::TextArray(texts) = decoded else {
+            panic!("decoded {decoded:?}")
+        };
+        let held = texts.capacity() * std::mem::size_of::<String>();
+        assert!(
+            decoded_len(&ty, &raw) >= held,
+            "{} < {held}",
+            decoded_len(&ty, &raw)
+        );
+
+        let ty = PgType::BYTEA_ARRAY;
+        let raw = wire(&vec![Vec::<u8>::new(); N], &ty);
+        assert!(decoded_len(&ty, &raw) >= N * std::mem::size_of::<Vec<u8>>());
+
+        let ty = PgType::UUID_ARRAY;
+        let raw = wire(&vec![uuid::Uuid::nil(); N], &ty);
+        assert!(decoded_len(&ty, &raw) >= N * (std::mem::size_of::<String>() + 36));
+
+        let ty = PgType::TIMESTAMPTZ_ARRAY;
+        let raw = wire(&vec![time::OffsetDateTime::UNIX_EPOCH; N], &ty);
+        assert!(decoded_len(&ty, &raw) >= N * std::mem::size_of::<types::TimestampTz>());
+    }
+
+    /// An array whose elements decode no larger than they travel keeps the
+    /// wire size it was charged before, so results that fit still fit.
+    #[test]
+    fn compact_arrays_and_scalars_are_charged_their_wire_size() {
+        let ty = PgType::INT4_ARRAY;
+        let raw = wire(&vec![7i32; 1000], &ty);
+        assert_eq!(decoded_len(&ty, &raw), raw.len());
+
+        let ty = PgType::TEXT;
+        let raw = wire(&"hello", &ty);
+        assert_eq!(decoded_len(&ty, &raw), raw.len());
+
+        let ty = PgType::INT8;
+        let raw = wire(&7i64, &ty);
+        assert_eq!(decoded_len(&ty, &raw), raw.len());
+    }
+
+    /// A path's points are 16 bytes each on the wire and twice that decoded.
+    #[test]
+    fn points_count_their_decoded_size() {
+        let ty = PgType::PATH;
+        let points = vec![geo_types::coord! { x: 0.0, y: 0.0 }; 1000];
+        let raw = wire(&geo_types::LineString::new(points), &ty);
+        assert!(decoded_len(&ty, &raw) >= 1000 * std::mem::size_of::<types::Point>());
+    }
+
+    /// Each `hstore` entry decodes to a key and an optional value, however
+    /// short they are on the wire.
+    #[test]
+    fn hstore_entries_count_their_decoded_struct() {
+        let ty = PgType::new(
+            "hstore".into(),
+            16384,
+            postgres_types::Kind::Simple,
+            "public".into(),
+        );
+        let map: HashMap<String, Option<String>> =
+            (0..1000).map(|i| (i.to_string(), None)).collect();
+        let raw = wire(&map, &ty);
+        assert!(decoded_len(&ty, &raw) >= 1000 * std::mem::size_of::<(String, Option<String>)>());
+    }
+
+    /// A `numeric` of a few wire bytes can state a weight that prints as
+    /// 131072 digits. The cap charges the printed text, element by element.
+    #[test]
+    fn numeric_is_charged_its_printed_text() {
+        // ndigits 0, weight 32767, positive, scale 0: prints as "0" padded
+        // through 32768 base-10000 groups.
+        let huge = [0, 0, 0x7f, 0xff, 0, 0, 0, 0];
+        let ty = PgType::NUMERIC;
+        let charged = decoded_len(&ty, &huge);
+        let PgValue::Numeric(text) =
+            <PgValue as postgres_types::FromSql>::from_sql(&ty, &huge).unwrap()
+        else {
+            panic!()
+        };
+        assert!(text.len() >= 131_000, "{}", text.len());
+        assert!(charged >= text.len(), "{charged} < {}", text.len());
+
+        // The same value, 1000 times in an array, with a null among them.
+        let mut raw = vec![
+            0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0x06, 0xa4, 0, 0, 0x03, 0xe9, 0, 0, 0, 1,
+        ];
+        raw.extend_from_slice(&[0xff; 4]);
+        for _ in 0..1000 {
+            raw.extend_from_slice(&8i32.to_be_bytes());
+            raw.extend_from_slice(&huge);
+        }
+        let ty = PgType::NUMERIC_ARRAY;
+        assert!(decoded_len(&ty, &raw) >= 1000 * text.len());
+    }
+
+    /// A malformed array header, or one stating more elements than it holds,
+    /// does not panic or inflate the estimate; the value is left to fail
+    /// conversion.
+    #[test]
+    fn malformed_array_is_charged_its_wire_size() {
+        let ty = PgType::TEXT_ARRAY;
+        // The last states i32::MAX elements in a single dimension and holds none.
+        let overstated = [
+            0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 25, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 1,
+        ];
+        for raw in [&[][..], &[0, 0, 0, 1][..], &[0xff; 12][..], &overstated[..]] {
+            assert_eq!(decoded_len(&ty, raw), raw.len());
+        }
+    }
+
+    /// A sync `query` whose rows add up past the ceiling fails before the rest
+    /// of the result is read or converted, and one under it is returned whole.
+    /// A Postgres 16 container and a pool of one connection to it, once it
+    /// accepts connections. Keep the container alive while the pool is used.
+    pub(super) async fn postgres_pool() -> anyhow::Result<(
+        testcontainers::ContainerAsync<testcontainers::GenericImage>,
+        Pool,
+    )> {
+        use testcontainers::{
+            GenericImage, ImageExt,
+            core::{IntoContainerPort, WaitFor},
+            runners::AsyncRunner,
+        };
+
+        let container = GenericImage::new("postgres", "16-alpine")
+            .with_exposed_port(5432.tcp())
+            .with_wait_for(WaitFor::message_on_stderr(
+                "database system is ready to accept connections",
+            ))
+            .with_env_var("POSTGRES_PASSWORD", "postgres")
+            .start()
+            .await?;
+        let port = container.get_host_port_ipv4(5432).await?;
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+        let parsed = parse_pg_url(&url)?;
+        let pool = build_pool(parsed.config, 1, false)?;
+        for _ in 0..40 {
+            match pool.get().await {
+                Ok(_) => return Ok((container, pool)),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            }
+        }
+        anyhow::bail!("postgres did not become ready")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker (postgres)"]
+    async fn a_sync_query_result_over_the_ceiling_is_refused() -> anyhow::Result<()> {
+        let (_container, pool) = postgres_pool().await?;
+        let client = pool.get().await?;
+
+        // Ten rows of one 1000-byte column named `v`.
+        let per_row = std::mem::size_of::<ResultRow>()
+            + std::mem::size_of::<types::ResultRowEntry>()
+            + 1
+            + 1000;
+        let sql = "SELECT repeat('x', 1000) AS v FROM generate_series(1, 10)";
+        let rows = execute_query(client, sql, &[], 10 * per_row).await;
+        assert_eq!(rows.map(|r| r.len()).ok(), Some(10));
+
+        let over_limit = 10 * per_row - 1;
+        match execute_query(pool.get().await?, sql, &[], over_limit).await {
+            Err(QueryError::Unexpected(msg)) => {
+                assert!(
+                    msg.contains(&format!("exceeds the host limit of {over_limit} bytes")),
+                    "{msg}"
+                )
+            }
+            other => panic!("expected the result to be refused, got {other:?}"),
+        }
+
+        // Zero-column rows still count their host row struct and cannot bypass the ceiling.
+        let empty_row_sql = "SELECT FROM generate_series(1, 10)";
+        let empty_exact = 10 * std::mem::size_of::<ResultRow>();
+        let rows = execute_query(pool.get().await?, empty_row_sql, &[], empty_exact).await;
+        assert_eq!(rows.map(|r| r.len()).ok(), Some(10));
+
+        match execute_query(pool.get().await?, empty_row_sql, &[], empty_exact - 1).await {
+            Err(QueryError::Unexpected(msg)) => {
+                assert!(
+                    msg.contains(&format!(
+                        "exceeds the host limit of {} bytes",
+                        empty_exact - 1
+                    )),
+                    "{msg}"
+                )
+            }
+            other => panic!("expected zero-column result to be refused, got {other:?}"),
+        }
+
+        // 100000 empty text elements are about 400 KB on the wire and 2.4 MB
+        // of `String`s decoded, so a 1 MiB ceiling refuses them.
+        let empty_texts = "SELECT array_fill(''::text, ARRAY[100000]) AS v";
+        match execute_query(pool.get().await?, empty_texts, &[], 1 << 20).await {
+            Err(QueryError::Unexpected(msg)) => {
+                assert!(msg.contains("exceeds the host limit"), "{msg}")
+            }
+            other => panic!("expected the empty-text array to be refused, got {other:?}"),
+        }
+
+        // numeric, money and jsonb decode to the text PostgreSQL prints.
+        let sql = "SELECT 1.50::numeric AS n, '-12345.6789'::numeric AS m, \
+                   ARRAY[0.001, 1e20]::numeric[] AS na, 'NaN'::numeric AS nan, \
+                   '12.34'::money AS cash, '{\"b\": 1, \"a\": 2}'::jsonb AS j";
+        let rows = execute_query(pool.get().await?, sql, &[], 1 << 20)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let values: Vec<_> = rows[0].iter().map(|e| e.value.clone()).collect();
+        assert!(
+            matches!(
+                values.as_slice(),
+                [
+                    PgValue::Numeric(n),
+                    PgValue::Numeric(m),
+                    PgValue::NumericArray(na),
+                    PgValue::Numeric(nan),
+                    PgValue::Money(cash),
+                    PgValue::Jsonb(j),
+                ] if n == "1.50"
+                    && m == "-12345.6789"
+                    && na == &["0.001", "100000000000000000000"]
+                    && nan == "NaN"
+                    && cash == "12.34"
+                    && j == r#"{"a": 2, "b": 1}"#
+            ),
+            "{values:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_pool_size_and_sslmode_are_refused() {
+        for url in [
+            "postgres://u:p@bouncer/?sslmode=verify-full&sslmode=prefer",
+            "postgres://u:p@bouncer/?sslmode=disable&sslmode=require",
+            "postgres://u:p@bouncer/?sslmode=require&sslmode=require",
+            "postgres://u:p@bouncer/?pool_size=5&pool_size=0",
+            "postgres://u:p@bouncer/?pool_size=5&pool_size=invalid",
+            "postgres://u:p@bouncer/?pool_size=5&pool_size=10",
+        ] {
+            assert!(plugin(url).is_err(), "{url}");
+        }
     }
 
     /// The operator's base url is checked when the ceiling is installed, so a

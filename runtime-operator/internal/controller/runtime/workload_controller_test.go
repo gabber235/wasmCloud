@@ -12,6 +12,8 @@ import (
 
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -74,7 +76,7 @@ func TestPlacementCarriesComponentInstanceLimits(t *testing.T) {
 
 	// Placement ends by skipping the rest of the reconciliation, having sent
 	// the start request this test reads back.
-	if err := r.reconcilePlacement(context.Background(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
+	if err := place(context.Background(), r, workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
 		t.Fatalf("reconcilePlacement: %v", err)
 	}
 
@@ -105,12 +107,150 @@ func TestPlacementCarriesComponentInstanceLimits(t *testing.T) {
 	}
 }
 
+const (
+	testIdentityRef      = "reports"
+	testIdentityWorkload = "identity"
+)
+
+// identityWorkload is a workload placed on the heartbeat host that names ref.
+func identityWorkload(ref *corev1.LocalObjectReference) *runtimev1alpha1.Workload {
+	return &runtimev1alpha1.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: testIdentityWorkload, Namespace: metav1.NamespaceDefault},
+		Spec: runtimev1alpha1.WorkloadSpec{
+			Components:  []runtimev1alpha1.WorkloadComponent{{Name: "web", Image: "example.com/web:1"}},
+			IdentityRef: ref,
+		},
+		Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID},
+	}
+}
+
+// TestPlacementCarriesIdentityRef checks that a workload's identityRef reaches
+// the host, that a workload without one is sent no identity, and that one is
+// refused rather than started without its identity when its identityRef names
+// nothing or its host would ignore it.
+func TestPlacementCarriesIdentityRef(t *testing.T) {
+	reply, err := protojson.Marshal(&runtimev2.WorkloadStartResponse{
+		WorkloadStatus: &runtimev2.WorkloadStatus{
+			WorkloadId:    "workload-1",
+			WorkloadState: runtimev2.WorkloadState_WORKLOAD_STATE_RUNNING,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal start response: %v", err)
+	}
+	current := &runtimev1alpha1.Host{
+		ObjectMeta: metav1.ObjectMeta{Name: testHeartbeatHostID, Namespace: testNamespace},
+		HostID:     testHeartbeatHostID,
+		Status:     runtimev1alpha1.HostStatus{WorkloadIdentity: true},
+	}
+	old := current.DeepCopy()
+	old.Status.WorkloadIdentity = false
+	named := &corev1.LocalObjectReference{Name: testIdentityRef}
+	for _, tt := range []struct {
+		name    string
+		host    *runtimev1alpha1.Host
+		ref     *corev1.LocalObjectReference
+		want    *runtimev2.WorkloadIdentity
+		refused bool
+	}{
+		{name: "named", host: current, ref: named, want: &runtimev2.WorkloadIdentity{IdentityRef: testIdentityRef}},
+		{name: "unset", host: current},
+		{name: "unset on a host without identity support", host: old},
+		{name: "empty", host: current, ref: &corev1.LocalObjectReference{}, refused: true},
+		{name: "named on a host without identity support", host: old, ref: named, refused: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bus := &mockBus{reply: &wasmbus.Message{Data: reply}}
+			r := &WorkloadReconciler{Client: newWorkloadClient(t, tt.host), Bus: bus, OperatorNamespace: testNamespace}
+			workload := identityWorkload(tt.ref)
+			workload.Spec.HostID = tt.host.HostID
+			err := place(context.Background(), r, workload)
+			if tt.refused {
+				if err == nil || errors.Is(err, condition.ErrSkipReconciliation()) {
+					t.Fatalf("reconcilePlacement: %v, want a refusal", err)
+				}
+				if bus.gotData != nil {
+					t.Fatal("a workload that would run without its identity reached the host")
+				}
+				return
+			}
+			if !errors.Is(err, condition.ErrSkipReconciliation()) {
+				t.Fatalf("reconcilePlacement: %v", err)
+			}
+			var req runtimev2.WorkloadStartRequest
+			if err := protojson.Unmarshal(bus.gotData, &req); err != nil {
+				t.Fatalf("unmarshal start request: %v", err)
+			}
+			if got := req.GetWorkload().GetIdentity(); !proto.Equal(got, tt.want) {
+				t.Fatalf("identity reached the host as %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReselectIncompatibleIdentityHostAfterConfirmedStop(t *testing.T) {
+	for _, state := range []runtimev2.WorkloadState{
+		runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING, runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND,
+		runtimev2.WorkloadState_WORKLOAD_STATE_ERROR,
+	} {
+		workload := identityWorkload(&corev1.LocalObjectReference{Name: testIdentityRef})
+		workload.UID = testWorkloadUID
+		workload.Status.SetConditions(condition.ReadyCondition(runtimev1alpha1.WorkloadConditionConfig))
+		old := readyHost("old", workload.Namespace)
+		spare := readyHost("spare", workload.Namespace)
+		spare.Status.WorkloadIdentity = true
+		workload.Status.HostID, workload.Status.Environment = old.HostID, old.Environment
+		bus := &mockBus{}
+		r := &WorkloadReconciler{Client: schedulingClient(t, interceptor.Funcs{}, old, spare), Bus: bus, OperatorNamespace: testNamespace}
+		bus.reply = &wasmbus.Message{Data: []byte(fmt.Sprintf(
+			`{"workloadStatus":{"workloadId":%q,"workloadState":%q}}`, workload.UID, state.String()))}
+		if err := r.reconcilePlacement(t.Context(), workload); err == nil {
+			t.Fatal("expected placement to wait")
+		}
+		if len(bus.requests) != 1 || !strings.HasSuffix(bus.requests[0].Subject, ".workload.stop") {
+			t.Fatal("expected one stop on the previous host")
+		}
+		absent := state == runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND
+		if cleared := workload.Status.HostID == "" && workload.Status.Environment == ""; cleared != absent {
+			t.Fatalf("state %s: assignment cleared = %t", state, cleared)
+		}
+		if absent {
+			if err := r.reconcileHostSelection(t.Context(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) || workload.Status.HostID != spare.HostID {
+				t.Fatalf("reselection chose %q, want %q: %v", workload.Status.HostID, spare.HostID, err)
+			}
+		}
+	}
+}
+
+func TestSupportsIdentity(t *testing.T) {
+	plain := &runtimev1alpha1.WorkloadSpec{}
+	named := &runtimev1alpha1.WorkloadSpec{IdentityRef: &corev1.LocalObjectReference{Name: testIdentityRef}}
+	current := &runtimev1alpha1.Host{Status: runtimev1alpha1.HostStatus{WorkloadIdentity: true}}
+	old := &runtimev1alpha1.Host{}
+	for _, tt := range []struct {
+		name string
+		host *runtimev1alpha1.Host
+		spec *runtimev1alpha1.WorkloadSpec
+		want bool
+	}{
+		{"no identity on an old host", old, plain, true},
+		{"no identity on an unregistered host", nil, plain, true},
+		{"identity on a current host", current, named, true},
+		{"identity on an old host", old, named, false},
+		{"identity on an unregistered host", nil, named, false},
+	} {
+		if got := supportsIdentity(tt.host, tt.spec, false); got != tt.want {
+			t.Errorf("%s: supportsIdentity = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
 const testWorkloadUID = "workload-uid"
 
 // A Workload deleted mid-start has a host but no recorded workload id; it must still be stopped.
 func TestFinalizeStopsWorkloadWithoutRecordedPlacement(t *testing.T) {
 	reply, err := protojson.Marshal(&runtimev2.WorkloadStopResponse{
-		WorkloadStatus: &runtimev2.WorkloadStatus{WorkloadId: testWorkloadUID},
+		WorkloadStatus: &runtimev2.WorkloadStatus{WorkloadId: testWorkloadUID, WorkloadState: runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING},
 	})
 	if err != nil {
 		t.Fatalf("marshal stop response: %v", err)
@@ -164,6 +304,7 @@ func newWorkloadClient(t *testing.T, objs ...client.Object) client.WithWatch {
 		WithScheme(newScaleTestScheme(t)).
 		WithObjects(objs...).
 		WithStatusSubresource(&runtimev1alpha1.Workload{}).
+		WithIndex(&corev1.ConfigMap{}, pendingStopHostIndex, pendingStopIndexValue).
 		WithIndex(&runtimev1alpha1.Host{}, hostIDIndex,
 			func(obj client.Object) []string {
 				host, ok := obj.(*runtimev1alpha1.Host)
@@ -177,7 +318,7 @@ func newWorkloadClient(t *testing.T, objs ...client.Object) client.WithWatch {
 
 func placedWorkload() *runtimev1alpha1.Workload {
 	w := &runtimev1alpha1.Workload{
-		ObjectMeta: metav1.ObjectMeta{Name: placedName},
+		ObjectMeta: metav1.ObjectMeta{Name: placedName, UID: testWorkloadUID},
 	}
 	w.Status.HostID = testHeartbeatHostID
 	w.Status.WorkloadID = "workload-id"
@@ -360,7 +501,7 @@ func TestHostSelectionHoldsPinnedHostToEnvironment(t *testing.T) {
 // allowSharedHosts was turned off, is stopped there and selected again.
 func TestHostSelectionEvictsPlacedWorkloadOutsideEnvironment(t *testing.T) {
 	stopped, err := protojson.Marshal(&runtimev2.WorkloadStopResponse{
-		WorkloadStatus: &runtimev2.WorkloadStatus{WorkloadId: testWorkloadUID},
+		WorkloadStatus: &runtimev2.WorkloadStatus{WorkloadId: testWorkloadUID, WorkloadState: runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING},
 	})
 	if err != nil {
 		t.Fatalf("marshal stop response: %v", err)
@@ -472,7 +613,7 @@ func TestPlacementSkipsHostBeingDeleted(t *testing.T) {
 			workload.Spec.HostID = testHeartbeatHostID
 		}
 
-		if err := r.reconcilePlacement(context.Background(), workload); err == nil {
+		if err := place(context.Background(), r, workload); err == nil {
 			t.Fatalf("pinned=%v: placement succeeded on a host being deleted", pinned)
 		}
 		if bus.gotSubject != "" {
@@ -501,7 +642,7 @@ func TestPlacementSkipsHostThatIsGone(t *testing.T) {
 			workload.Spec.HostID = testHeartbeatHostID
 		}
 
-		_ = r.reconcilePlacement(context.Background(), workload)
+		_ = place(context.Background(), r, workload)
 		if sent := bus.gotSubject != ""; sent != pinned {
 			t.Errorf("pinned=%v: start sent = %v", pinned, sent)
 		}
@@ -557,76 +698,40 @@ func TestFinalizeGivesUpFailedStopWhenHostIsGone(t *testing.T) {
 	}
 }
 
-// The host matches plugin secret grants by the replica set and deployment
-// names a start request carries, so placement takes them from the Workload's
-// controlling owners and never from annotations written on the Workload.
+// The host matches plugin secret grants by the replica set, daemon set, and
+// deployment names a start request carries, so placement takes them from the
+// verified controller chain and never from annotations written on the Workload.
 func TestReplicaAnnotationsComeFromOwners(t *testing.T) {
-	controller := true
-	ownedBy := func(kind, name, uid string) []metav1.OwnerReference {
-		return []metav1.OwnerReference{{
-			APIVersion: runtimev1alpha1.GroupVersion.String(),
-			Kind:       kind,
-			Name:       name,
-			UID:        types.UID(uid),
-			Controller: &controller,
-		}}
-	}
-	replicaSet := &runtimev1alpha1.WorkloadReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "billing-api-5d8f9c",
-			Namespace:       metav1.NamespaceDefault,
-			UID:             "rs-uid",
-			OwnerReferences: ownedBy("WorkloadDeployment", "billing-api", "deployment-uid"),
-		},
-	}
-	daemonSet := &runtimev1alpha1.WorkloadDaemonSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "log-shipper",
-			Namespace: metav1.NamespaceDefault,
-			UID:       "ds-uid",
-		},
-	}
-	r := &WorkloadReconciler{Client: newWorkloadClient(t, replicaSet, daemonSet)}
 	const keptAnnotation, keptValue = "example.com/kept", "yes"
 	spoofed := map[string]string{
-		workloadDeploymentNameAnnotation:   "billing-api",
-		workloadDaemonSetNameAnnotation:    daemonSet.Name,
-		workloadReplicaSetNameAnnotation:   replicaSet.Name,
-		workloadReplicaSetLegacyAnnotation: replicaSet.Name,
+		workloadDeploymentNameAnnotation:   "spoofed-deployment",
+		workloadDaemonSetNameAnnotation:    "spoofed-daemonset",
+		workloadReplicaSetNameAnnotation:   "spoofed-replicaset",
+		workloadReplicaSetLegacyAnnotation: "spoofed-replicaset",
 		keptAnnotation:                     keptValue,
 	}
 
 	for _, tc := range []struct {
 		name   string
-		owners []metav1.OwnerReference
+		owners ownerAnnotations
 		want   map[string]string
 	}{
-		{"unowned", nil, map[string]string{keptAnnotation: keptValue}},
-		{"a stale owner", ownedBy("WorkloadReplicaSet", replicaSet.Name, "other-uid"), map[string]string{keptAnnotation: keptValue}},
-		{"a missing owner", ownedBy("WorkloadReplicaSet", "gone", "gone-uid"), map[string]string{keptAnnotation: keptValue}},
-		{"a replica", ownedBy("WorkloadReplicaSet", replicaSet.Name, "rs-uid"), map[string]string{
+		{"unowned", ownerAnnotations{}, map[string]string{keptAnnotation: keptValue}},
+		{"a deployment replica", ownerAnnotations{replicaSet: "billing-api-5d8f9c", deployment: "billing-api"}, map[string]string{
 			keptAnnotation:                   keptValue,
-			workloadReplicaSetNameAnnotation: replicaSet.Name,
+			workloadReplicaSetNameAnnotation: "billing-api-5d8f9c",
 			workloadDeploymentNameAnnotation: "billing-api",
 		}},
-		{"a stale daemonset owner", ownedBy(workloadDaemonSetKind, daemonSet.Name, "other-uid"), map[string]string{keptAnnotation: keptValue}},
-		{"a daemonset replica", ownedBy(workloadDaemonSetKind, daemonSet.Name, "ds-uid"), map[string]string{
+		{"a standalone replica", ownerAnnotations{replicaSet: "standalone"}, map[string]string{
+			keptAnnotation:                   keptValue,
+			workloadReplicaSetNameAnnotation: "standalone",
+		}},
+		{"a daemonset replica", ownerAnnotations{daemonSet: "log-shipper"}, map[string]string{
 			keptAnnotation:                  keptValue,
-			workloadDaemonSetNameAnnotation: daemonSet.Name,
+			workloadDaemonSetNameAnnotation: "log-shipper",
 		}},
 	} {
-		workload := &runtimev1alpha1.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            "scraper",
-				Namespace:       metav1.NamespaceDefault,
-				Annotations:     spoofed,
-				OwnerReferences: tc.owners,
-			},
-		}
-		got, err := r.replicaAnnotations(context.Background(), workload)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
+		got := annotationsForOwner(spoofed, tc.owners)
 		if !maps.Equal(got, tc.want) {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
@@ -710,6 +815,10 @@ func TestEvictionGivesUpOnlyOnFailedHost(t *testing.T) {
 			t.Errorf("%s: second dropped = %v, stop sent %q; want dropped = %v without asking",
 				tc.name, dropped, bus.gotSubject, tc.wantDropped)
 		}
+		// Each dropped workload's stop stays pending in case the host recovers.
+		if records, want := pendingStopRecords(t, r), map[bool]int{true: 2}[tc.wantDropped]; len(records) != want {
+			t.Errorf("%s: %d pending stops recorded, want %d", tc.name, len(records), want)
+		}
 	}
 }
 
@@ -770,8 +879,11 @@ func TestWorkloadsForHostEnqueuesThoseItCanTake(t *testing.T) {
 	// A host was chosen but the start has not succeeded; another Host cannot help.
 	chosenElsewhere := pending("chosen-elsewhere", tenant, runtimev1alpha1.WorkloadSpec{HostSelector: matching})
 	chosenElsewhere.Status.HostID = otherID
+	// Chosen for this host before it was Ready: its arrival is the retry.
+	chosenHere := pending("chosen-here", tenant, runtimev1alpha1.WorkloadSpec{HostSelector: matching})
+	chosenHere.Status.HostID = arrivingID
 	objects := []client.Object{
-		placedHere, pinnedRecorded, chosenElsewhere,
+		placedHere, pinnedRecorded, chosenElsewhere, chosenHere,
 		pending("selected", tenant, runtimev1alpha1.WorkloadSpec{HostSelector: matching}),
 		pending("no-selector", tenant, runtimev1alpha1.WorkloadSpec{}),
 		pending("own-environment", tenant, runtimev1alpha1.WorkloadSpec{HostSelector: matching, Environment: tenant}),
@@ -780,6 +892,11 @@ func TestWorkloadsForHostEnqueuesThoseItCanTake(t *testing.T) {
 		pending("other-environment", tenant, runtimev1alpha1.WorkloadSpec{HostSelector: matching, Environment: "tenant-b"}),
 		pending("pinned", tenant, runtimev1alpha1.WorkloadSpec{HostID: arrivingID, HostSelector: map[string]string{testHostGroupLabel: otherGroup}}),
 		pending("pinned-elsewhere", tenant, runtimev1alpha1.WorkloadSpec{HostID: otherID, HostSelector: matching}),
+		// Woken only by a Host that enforces its identity.
+		pending("identity", tenant, runtimev1alpha1.WorkloadSpec{
+			HostSelector: matching,
+			IdentityRef:  &corev1.LocalObjectReference{Name: testIdentityRef},
+		}),
 		placed,
 	}
 
@@ -796,6 +913,10 @@ func TestWorkloadsForHostEnqueuesThoseItCanTake(t *testing.T) {
 		return host
 	}
 
+	isolated := []string{"chosen-here", "no-selector", "own-environment", "pinned", "pinned-recorded", "selected"}
+	withIdentity := append(slices.Clone(isolated), "identity")
+	slices.Sort(withIdentity)
+
 	for _, tc := range []struct {
 		name         string
 		allowSharing bool
@@ -805,13 +926,18 @@ func TestWorkloadsForHostEnqueuesThoseItCanTake(t *testing.T) {
 		{
 			name: "isolated, a Host in the Workload's namespace",
 			host: ready(nil),
-			want: []string{"no-selector", "own-environment", "pinned", "pinned-recorded", "selected"},
+			want: isolated,
 		},
 		{
 			name:         "shared, a Host in any Environment",
 			allowSharing: true,
 			host:         ready(func(h *runtimev1alpha1.Host) { h.Environment = "elsewhere" }),
-			want:         []string{"no-selector", "other-namespace", "pinned", "pinned-recorded", "selected"},
+			want:         []string{"chosen-here", "no-selector", "other-namespace", "pinned", "pinned-recorded", "selected"},
+		},
+		{
+			name: "isolated, a Host that enforces identity",
+			host: ready(func(h *runtimev1alpha1.Host) { h.Status.WorkloadIdentity = true }),
+			want: withIdentity,
 		},
 		{
 			name: "a Host not Ready yet",

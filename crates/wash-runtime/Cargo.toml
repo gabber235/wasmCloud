@@ -3,20 +3,19 @@ name = "wash-runtime"
 version.workspace = true
 description = "Opinionated wasmtime wrapper that provides a runtime and workload API for executing Wasm components"
 edition = "2024"
+rust-version.workspace = true
 license = "Apache-2.0"
 repository = "https://github.com/wasmCloud/wasmCloud"
 authors = ["The wasmCloud Team"]
 categories = ["wasm"]
 readme = "README.md"
-# Not published to crates.io: this is an internal runtime crate.
-publish = false
-# Allowlist preserved for the eventual re-enable of publishing. Cargo
-# always includes Cargo.toml, Cargo.lock, Cargo.toml.orig, and
-# .cargo_vcs_info.json regardless. Anything else in the crate directory
-# (notably tests/ with hundreds of MB of gitignored-but-still-cargo-
-# visible fixtures, and any future scratch directory a contributor
-# commits) stays out of the published crate unless explicitly added
-# here.
+# Published to crates.io by .github/workflows/wash-runtime.yml on each
+# vX.Y.Z tag. Allowlist what ships: Cargo always includes Cargo.toml,
+# Cargo.lock, Cargo.toml.orig, and .cargo_vcs_info.json regardless. Anything
+# else in the crate directory (notably tests/ with hundreds of MB of
+# gitignored-but-still-cargo-visible fixtures, and any future scratch
+# directory a contributor commits) stays out of the published crate unless
+# explicitly added here.
 include = [
     "src/**/*",
     "wit/**/*",
@@ -32,22 +31,25 @@ path = "src/lib.rs"
 workspace = true
 
 [features]
-default = ["wasi-config", "wasi-logging", "wasi-blobstore", "wasi-keyvalue", "wasmcloud-postgres", "washlet", "wasi-otel", "wasi-webgpu", "wasm_component_model_implements", "wasmcloud-nats"]
-oci = ["dep:oci-client", "dep:oci-wasm", "dep:docker_credential", "dep:hmac", "dep:wit-component"]
+default = ["wasi-config", "wasi-logging", "wasi-blobstore", "wasi-keyvalue", "wasmcloud-postgres", "washlet", "wasi-otel", "wasi-webgpu", "wasm_component_model_implements", "wasmcloud-nats", "host-component-plugins"]
+oci = ["dep:oci-client", "dep:oci-wasm", "dep:docker_credential", "dep:wit-component"]
 wasi-otel = []
-washlet = ["oci", "dep:nkeys"]
+washlet = ["oci", "dep:nkeys", "dep:pbjson", "dep:pbjson-types", "dep:prost", "dep:tonic-prost"]
 wasi-config = []
 wasi-logging = []
 wasi-blobstore = ["dep:object_store", "wasmcloud-nats"]
-wasi-keyvalue = []
+wasi-keyvalue = ["dep:redis"]
 # Component-model `(implements ..)` / `named_imports` multiplexing. On by
 # default; disable with `--no-default-features` for a build that neither
 # accepts nor routes named imports.
 wasm_component_model_implements = []
 # Host component plugins: a component providing a host capability from its own
 # long-lived, supervised store, serving cross-store capability calls.
-# See `plugin::component_host` for the adapter and how it wires up.
-host-component-plugins = []
+# See `plugin::component_host` for the adapter and how it wires up. On by
+# default; it brings in `oci`. A plugin importing `wasi:tls` also needs the
+# `wasi-tls` feature. Disable with
+# `--no-default-features` for a build that rejects component plugins.
+host-component-plugins = ["oci"]
 # NATS-native capability: core pub/sub, JetStream, and KV.
 wasmcloud-nats = ["dep:nkeys"]
 wasi-webgpu = ["dep:wasi-webgpu-wasmtime"]
@@ -55,7 +57,7 @@ wasmcloud-postgres = [
     "dep:tokio-postgres", "dep:tokio-postgres-rustls",
     "dep:deadpool-postgres", "dep:postgres-types",
     "dep:bigdecimal", "dep:pg_bigdecimal",
-    "dep:bit-vec", "dep:cidr", "dep:geo-types",
+    "dep:bit-vec", "dep:cidr", "dep:geo-types", "time/large-dates",
 ]
 wasi-tls = ["dep:wasmtime-wasi-tls"]
 # Internal and unstable: global allocator for this crate's benches only, so
@@ -67,31 +69,34 @@ bench-jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
 anyhow = { workspace = true }
+base64 = { workspace = true }
 arc-swap = { workspace = true }
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 x509-parser = { workspace = true }
 async-nats = { workspace = true, features = ["server_2_10", "server_2_11", "server_2_12"] }
 async-trait = { workspace = true }
 bon = { workspace = true }
 bytes = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 etcetera = { workspace = true }
 fastrand = { workspace = true }
 rand = { workspace = true, features = ["std", "thread_rng"] }
 futures = { workspace = true }
 getrandom = { workspace = true }
-hmac = { workspace = true, optional = true }
+hmac = { workspace = true }
 hostname = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
-humantime = { workspace = true }
 hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-rustls = { workspace = true, features = ["http1", "http2", "tls12", "aws-lc-rs"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio", "server-auto"] }
 imbl = { workspace = true }
+iri-string = { workspace = true }
+memchr = { workspace = true }
 moka = { workspace = true, features = ["sync"]}
 names = { workspace = true }
 object_store = { workspace = true, optional = true }
-redis = { workspace = true }
+redis = { workspace = true, optional = true }
 semver = { workspace = true }
 sysinfo = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v7"] }
@@ -118,7 +123,7 @@ wasmtime-wasi-http = { workspace = true, features = ["default-send-request", "p2
 wasmtime-wasi-tls = { workspace = true, optional = true, features = ["p3", "rustls"] }
 io-lifetimes = { workspace = true }
 cap-primitives = { workspace = true }
-rustix = { workspace = true, features = ["param"] }
+rustix = { workspace = true, features = ["param", "process"] }
 rustls = { workspace = true, features = ["std", "tls12"] }
 rustls-native-certs = { workspace = true }
 tower-service = { workspace = true }
@@ -136,10 +141,10 @@ tonic = { workspace = true, features = [
 ] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "ansi", "time", "json"] }
 tracing-opentelemetry = { workspace = true }
-pbjson = { workspace = true, default-features = true }
-pbjson-types = { workspace = true, default-features = true }
-prost = { workspace = true, default-features = true }
-tonic-prost = { workspace = true, default-features = true }
+pbjson = { workspace = true, default-features = true, optional = true }
+pbjson-types = { workspace = true, default-features = true, optional = true }
+prost = { workspace = true, default-features = true, optional = true }
+tonic-prost = { workspace = true, default-features = true, optional = true }
 opentelemetry = { workspace = true, features = ["trace", "metrics", "logs"] }
 opentelemetry-appender-tracing = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["logs"] }
@@ -154,6 +159,7 @@ docker_credential = { workspace = true, optional = true }
 nkeys = { workspace = true, optional = true }
 oci-client = { workspace = true, optional = true, features = ["rustls-tls"] }
 oci-wasm = { workspace = true, optional = true, features = ["rustls-tls"] }
+rcgen = { workspace = true, features = ["crypto", "aws_lc_rs", "zeroize"] }
 sha2 = { workspace = true }
 wit-component = { workspace = true, optional = true }
 
@@ -164,15 +170,21 @@ cidr = { optional = true, workspace = true, features = ["std"] }
 deadpool-postgres = { optional = true, workspace = true, features = ["rt_tokio_1"] }
 geo-types = { optional = true, workspace = true }
 pg_bigdecimal = { optional = true, workspace = true }
-postgres-types = { optional = true, workspace = true, features = ["derive", "with-serde_json-1", "with-chrono-0_4", "with-uuid-1", "with-geo-types-0_7", "with-bit-vec-0_6", "with-cidr-0_2", "array-impls"] }
-tokio-postgres = { optional = true, workspace = true, features = [ "runtime", "with-serde_json-1", "with-chrono-0_4", "with-geo-types-0_7", "array-impls", "with-bit-vec-0_6", "with-uuid-1" ] }
+postgres-types = { optional = true, workspace = true, features = ["derive", "with-serde_json-1", "with-time-0_3", "with-uuid-1", "with-geo-types-0_7", "with-bit-vec-0_6", "with-cidr-0_2", "array-impls"] }
+time = { workspace = true, features = ["formatting", "parsing"] }
+tokio-postgres = { optional = true, workspace = true, features = [ "runtime", "with-serde_json-1", "with-time-0_3", "with-geo-types-0_7", "array-impls", "with-bit-vec-0_6", "with-uuid-1" ] }
 tokio-postgres-rustls = { optional = true, workspace = true }
 ulid = { workspace = true, features = ["std"] }
 url = { workspace = true }
 webpki-roots = { workspace = true }
+webpki = { package = "rustls-webpki", version = "0.103.16", default-features = false, features = ["std", "aws-lc-rs"] }
 
 # Bench-only global allocators; see the `bench-mimalloc` and `bench-jemalloc` features.
 mimalloc = { workspace = true, optional = true }
+
+# Secret files are opened without following links only on Unix.
+[target.'cfg(unix)'.dependencies]
+cap-fs-ext = { workspace = true }
 
 # `proc_pid_rusage`, for the process footprint `max-process-memory` is held
 # against: RSS understates a macOS process whose pages were compressed.
@@ -188,7 +200,7 @@ tikv-jemallocator = { workspace = true, optional = true }
 # fails to build on Windows and s390x, so the deps are gated to match the
 # `#[cfg]` on `plugin::wasi_webgpu`.
 [target.'cfg(all(not(target_os = "windows"), not(target_arch = "s390x")))'.dependencies]
-wasi-webgpu-wasmtime = { version = "0.5.2", optional = true }
+wasi-webgpu-wasmtime = { version = "0.7.0", optional = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
@@ -211,7 +223,10 @@ http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 wasmtime-wasi-http = { workspace = true, features = ["p2"] }
 gag = "1.0"
-rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
+rcgen = { workspace = true, features = ["crypto", "aws_lc_rs", "pem", "x509-parser"] }
+# An independent SigV4 signer the re-signing is checked against.
+aws-sigv4 = { workspace = true, features = ["sign-http", "http1"] }
+aws-credential-types = { workspace = true, features = ["hardcoded-credentials"] }
 testcontainers = { workspace = true }
 # redis client for the keyvalue redis interop test
 redis = { workspace = true }
@@ -223,8 +238,10 @@ criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
 # scripts/bench/run-bench.sh installs a matching one when the lock moves.
 gungraun = "0.20.0"
 
-# The scale_density bench pins itself to its CPU limit and reads CPU time.
 [target.'cfg(unix)'.dev-dependencies]
+# Valgrind client requests are unsupported on Windows.
+gungraun = { version = "0.20.0", features = ["act"] }
+# The scale_density bench pins itself to its CPU limit and reads CPU time.
 rustix = { workspace = true, features = ["thread", "time"] }
 
 # Integration tests that build a host through `tests/common`'s standard
@@ -263,6 +280,10 @@ required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-log
 
 [[test]]
 name = "integration_instance_concurrency"
+required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
+name = "integration_loopback_service_restart"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]
@@ -350,6 +371,10 @@ name = "integration_http_allowed_hosts"
 required-features = ["wasi-config", "wasi-logging"]
 
 [[test]]
+name = "integration_http_egress_credential"
+required-features = ["wasi-config", "wasi-logging"]
+
+[[test]]
 name = "integration_http_egress_pooling"
 required-features = ["wasi-config", "wasi-logging"]
 
@@ -389,6 +414,10 @@ harness = false
 name = "ids"
 harness = false
 
+[[bench]]
+name = "loopback_lease"
+harness = false
+
 # Ramps warm and scale-to-zero HTTP workloads to max-process-memory; see the
 # module docs for the knobs.
 [[bench]]
@@ -399,7 +428,7 @@ harness = false
 name = "memory_pressure"
 harness = false
 
-# Requires `--features host-component-plugins`, plus valgrind and a
+# Requires the default `host-component-plugins` feature, plus valgrind and a
 # version-matched gungraun-runner on PATH.
 [[bench]]
 name = "gungraun_plugin"

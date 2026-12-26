@@ -62,13 +62,8 @@ func (a *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
-	if workload.DeletionTimestamp != nil {
+	if workload.DeletionTimestamp != nil || !workload.Status.AllTrue(runtimev1alpha1.WorkloadConditionPlacement) {
 		return ctrl.Result{}, a.Registry.DeregisterWorkload(ctx, req.NamespacedName)
-	}
-
-	// workload hasn't been placed, do nothing
-	if !workload.Status.AllTrue(runtimev1alpha1.WorkloadConditionPlacement) {
-		return ctrl.Result{}, nil
 	}
 
 	hostname := workloadHostname(workload)
@@ -159,8 +154,8 @@ func (a *HostReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			return ctrl.Result{}, err
 		}
 	} else {
-		if err := a.Registry.DeregisterHost(ctx, req.NamespacedName); err != nil {
-			log.Error(err, "failed to deregister host")
+		if err := a.Registry.SuspendHost(ctx, req.NamespacedName, host.HostID); err != nil {
+			log.Error(err, "failed to suspend host")
 			return ctrl.Result{}, err
 		}
 	}

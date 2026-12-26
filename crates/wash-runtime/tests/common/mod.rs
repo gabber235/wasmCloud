@@ -101,60 +101,24 @@ pub fn http_incoming_handler_interface(host_header: &str, aliases: Option<&str>)
         interfaces: ["incoming-handler".to_string()].into_iter().collect(),
         version: Some(semver::Version::parse("0.2.2").unwrap()),
         config,
-        name: None,
+        ..Default::default()
     }
 }
 
 fn wasi_blobstore_interface() -> WitInterface {
-    WitInterface {
-        namespace: "wasi".to_string(),
-        package: "blobstore".to_string(),
-        interfaces: [
-            "blobstore".to_string(),
-            "container".to_string(),
-            "types".to_string(),
-        ]
-        .into_iter()
-        .collect(),
-        version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasi:blobstore/blobstore,container,types@0.2.0-draft")
 }
 
 fn wasi_keyvalue_interface() -> WitInterface {
-    WitInterface {
-        namespace: "wasi".to_string(),
-        package: "keyvalue".to_string(),
-        interfaces: ["store".to_string(), "atomics".to_string()]
-            .into_iter()
-            .collect(),
-        version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasi:keyvalue/store,atomics@0.2.0-draft")
 }
 
 fn wasi_logging_interface() -> WitInterface {
-    WitInterface {
-        namespace: "wasi".to_string(),
-        package: "logging".to_string(),
-        interfaces: ["logging".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0-draft").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasi:logging/logging@0.1.0-draft")
 }
 
 fn wasi_config_interface() -> WitInterface {
-    WitInterface {
-        namespace: "wasi".to_string(),
-        package: "config".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.2.0-rc.1").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasi:config/store@0.2.0-rc.1")
 }
 
 /// Interfaces used by the `http-counter` component: HTTP, blobstore,
@@ -188,14 +152,7 @@ pub fn http_only_host_interfaces(host_header: &str) -> Vec<WitInterface> {
 /// host component plugin.
 #[cfg(feature = "host-component-plugins")]
 pub fn acme_kv_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "kv".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:kv/store@0.1.0")
 }
 
 /// Interfaces for the `kv-plugin-caller` workload: HTTP ingress plus the imported
@@ -253,7 +210,7 @@ pub fn secrets_interface(config: HashMap<String, String>) -> WitInterface {
             .collect(),
         version: Some(semver::Version::parse("2.1.0").unwrap()),
         config: config.into(),
-        name: None,
+        ..Default::default()
     }
 }
 
@@ -288,6 +245,8 @@ pub fn component_workload_request(
     WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: workload_name.to_string(),
             annotations: HashMap::new(),
@@ -341,6 +300,73 @@ fn with_standard_plugins(
         .with_plugin(Arc::new(TracingLogger::default()))?
         .with_plugin(Arc::new(DynamicConfig::default()))?
         .with_plugin(Arc::new(WasmcloudSecrets::new()))
+}
+
+/// Start a host running one host component plugin that declares `ports`, with
+/// no HTTP ingress: the plugin's own listener is the only way in.
+///
+/// Takes the [`PortTable`](wash_runtime::host::ports::PortTable) rather than
+/// making one, so a caller can start two hosts against the same table and see
+/// the conflict a real host would.
+#[cfg(feature = "host-component-plugins")]
+#[allow(dead_code)]
+pub async fn start_bare_host_with_plugin_ports(
+    plugin_id: &'static str,
+    plugin_wasm: &'static [u8],
+    ports: Vec<wash_runtime::host::declared_port::DeclaredPort>,
+    publish_config: wash_runtime::host::ports::PublishConfig,
+    port_table: Arc<wash_runtime::host::ports::PortTable>,
+) -> Result<impl HostApi> {
+    start_bare_host_with_plugin_ports_and_restarts(
+        plugin_id,
+        plugin_wasm,
+        ports,
+        publish_config,
+        port_table,
+        None,
+    )
+    .await
+}
+
+/// [`start_bare_host_with_plugin_ports`] with the plugin's restart budget set.
+#[cfg(feature = "host-component-plugins")]
+#[allow(dead_code)]
+pub async fn start_bare_host_with_plugin_ports_and_restarts(
+    plugin_id: &'static str,
+    plugin_wasm: &'static [u8],
+    ports: Vec<wash_runtime::host::declared_port::DeclaredPort>,
+    publish_config: wash_runtime::host::ports::PublishConfig,
+    port_table: Arc<wash_runtime::host::ports::PortTable>,
+    max_restarts: Option<u32>,
+) -> Result<impl HostApi> {
+    let socket_policy = Arc::new(wash_runtime::sockets::policy::SocketPolicy {
+        host_owned_ports: Some(port_table),
+        ..Default::default()
+    });
+    let engine = Engine::builder()
+        .with_socket_policy(Arc::clone(&socket_policy))
+        .build()?;
+    let builder = with_standard_plugins(HostBuilder::new().with_engine(engine.clone()))?;
+    let native_plugins = builder.native_plugins();
+    let host_ref = builder.host_ref();
+    let plugin = ComponentHostPlugin::builder()
+        .id(plugin_id)
+        .wasm(plugin_wasm)
+        .engine(engine)
+        .native_plugins(native_plugins)
+        .maybe_host_ref(Some(host_ref))
+        .ports(Arc::from(ports))
+        .socket_policy(socket_policy)
+        .publish_config(Arc::new(publish_config))
+        .build()
+        .await
+        .with_context(|| format!("failed to build host component plugin '{plugin_id}'"))?;
+    let plugin = match max_restarts {
+        Some(max_restarts) => plugin.with_max_restarts(max_restarts),
+        None => plugin,
+    };
+    let host = builder.with_plugin(Arc::new(plugin))?.build()?;
+    host.start().await.context("failed to start host")
 }
 
 /// Start a host with a "DevRouter" backed HTTP server and the standard plugin
@@ -497,7 +523,13 @@ async fn start_host_with_component_plugin_router(
 
 /// Start a p3 host with a component plugin whose `host.plugins` entry declares
 /// `bindings`, the way an operator turns label routing on for one.
-#[cfg(feature = "host-component-plugins")]
+#[cfg(all(
+    feature = "host-component-plugins",
+    feature = "wasi-blobstore",
+    feature = "wasi-config",
+    feature = "wasi-keyvalue",
+    feature = "wasi-logging"
+))]
 pub async fn start_host_with_component_plugin_bindings(
     addr: &str,
     plugin_id: &'static str,

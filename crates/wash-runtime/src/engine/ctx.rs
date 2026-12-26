@@ -12,7 +12,7 @@ use std::{
 };
 
 use wasmtime::StoreContextMut;
-use wasmtime::component::{Accessor, Instance, ResourceTable};
+use wasmtime::component::{Accessor, Instance, Linker, ResourceTable};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView};
 #[cfg(feature = "wasi-tls")]
@@ -121,6 +121,16 @@ pub struct SharedCtx {
     ///
     /// Wasmtime disposes guest fibers and host tasks before dropping store data.
     pub dropped: StoreDropped,
+    /// The component this store was built for, which [`Self::active_ctx`]
+    /// returns to once no cross-component call is in flight.
+    root_component_id: Arc<str>,
+    /// Cross-component calls in flight (see [`AccessorActiveCtxGuard`] and
+    /// [`StoreActiveCtxGuard`]).
+    linked_calls_in_flight: usize,
+    /// What a component linked through [`link_denied_egress`] reaches, made
+    /// on first use.
+    #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
+    denied_egress: Option<Box<DeniedEgress>>,
 }
 
 /// Lazily creates a token and cancels it when dropped.
@@ -226,6 +236,9 @@ impl BindGeneration {
 /// does not exist, and would collide with a genuinely unresolvable caller.
 #[derive(Clone, Debug)]
 pub struct WorkloadCaller {
+    /// Host-captured network authority of the calling component, absent for lifecycle or unattested calls.
+    #[cfg_attr(not(feature = "host-component-plugins"), allow(dead_code))]
+    pub(crate) network: Option<Arc<crate::host::CallerNetwork>>,
     /// Present only for an on-workload-bind call or its replay.
     pub bind_generation: Option<BindGeneration>,
     pub workload_id: Arc<str>,
@@ -245,6 +258,9 @@ impl SharedCtx {
     pub fn new(context: Ctx) -> Self {
         Self {
             guest_traces: Default::default(),
+            root_component_id: context.component_id.clone(),
+            linked_calls_in_flight: 0,
+            denied_egress: None,
             active_ctx: context,
             stream_payloads: Arc::default(),
             table: ResourceTable::new(),
@@ -293,18 +309,51 @@ impl SharedCtx {
     }
 }
 
+impl SharedCtx {
+    /// Point the active context at `id` for a cross-component call, returning
+    /// the component to restore when it ends.
+    fn enter_linked_call(&mut self, id: &Arc<str>) -> wasmtime::Result<Arc<str>> {
+        let previous = self.active_ctx.component_id.clone();
+        self.set_active_ctx(id)?;
+        self.linked_calls_in_flight += 1;
+        Ok(previous)
+    }
+
+    /// End a call begun by [`Self::enter_linked_call`]. The last one to end
+    /// returns the store to its own component, since interleaved restores can
+    /// otherwise leave it on whichever component was saved last.
+    fn leave_linked_call(&mut self, previous: &Arc<str>) -> wasmtime::Result<()> {
+        self.linked_calls_in_flight = self.linked_calls_in_flight.saturating_sub(1);
+        if self.linked_calls_in_flight == 0 {
+            let root = self.root_component_id.clone();
+            self.set_active_ctx(&root)
+        } else {
+            self.set_active_ctx(previous)
+        }
+    }
+
+    /// Whether the active component is certainly the one making a host call.
+    ///
+    /// Only in a store that holds one component. Once a store links others,
+    /// any of their tasks may run while the slot names another: a callee's
+    /// task (a stream producer, say) outlives the call that started it, and
+    /// with concurrency support even a synchronous linked call lets other
+    /// tasks run. So attestation never resumes for such a store.
+    pub(crate) fn caller_is_attested(&self) -> bool {
+        self.contexts.is_empty()
+    }
+}
+
 /// RAII guard that points [`SharedCtx::active_ctx`] at a linked component for
 /// the duration of a cross-component call, restoring the previous component on
 /// drop.
 ///
-/// TODO(concurrency): the single `active_ctx` slot with LIFO save/restore is
-/// only correct for *sequential* linked calls. `func_new_concurrent` allows
-/// several in flight on one shared store, and their save/restore interleaves —
-/// A sets B; C (concurrent) saves B, sets D; A restores B; C restores B — so
-/// the original ctx is lost and `active_ctx` is wrong even after both finish
-/// (and mid-flight, across awaits, it need not match the running call). The
-/// single-call fixtures issue one at a time so they don't exercise this; a real
-/// fix needs per-call ctx scoping rather than a shared slot. Tracked follow-up.
+/// `func_new_concurrent` allows several of these in flight on one store, and
+/// tasks of other components may run while one is, so the single slot need
+/// not name the component making a given host call. Callers that key
+/// authority on the component read [`SharedCtx::caller_is_attested`] first.
+/// The slot also selects the WASI context and `allowed_hosts`, which are
+/// therefore per component only while linked calls are sequential.
 pub(crate) struct AccessorActiveCtxGuard<'a> {
     accessor: &'a Accessor<SharedCtx>,
     previous_component_id: Arc<str>,
@@ -312,11 +361,8 @@ pub(crate) struct AccessorActiveCtxGuard<'a> {
 
 impl<'a> AccessorActiveCtxGuard<'a> {
     pub(crate) fn new(accessor: &'a Accessor<SharedCtx>, id: &Arc<str>) -> wasmtime::Result<Self> {
-        let previous_component_id = accessor.with(|mut access| -> wasmtime::Result<_> {
-            let previous_component_id = access.data_mut().active_ctx.component_id.clone();
-            access.data_mut().set_active_ctx(id)?;
-            Ok(previous_component_id)
-        })?;
+        let previous_component_id =
+            accessor.with(|mut access| access.data_mut().enter_linked_call(id))?;
 
         Ok(Self {
             accessor,
@@ -330,7 +376,7 @@ impl Drop for AccessorActiveCtxGuard<'_> {
         let _ = self.accessor.with(|mut access| {
             access
                 .data_mut()
-                .set_active_ctx(&self.previous_component_id)
+                .leave_linked_call(&self.previous_component_id)
         });
     }
 }
@@ -345,8 +391,7 @@ impl<'a> StoreActiveCtxGuard<'a> {
         mut store: StoreContextMut<'a, SharedCtx>,
         id: &Arc<str>,
     ) -> wasmtime::Result<Self> {
-        let previous_component_id = store.data().active_ctx.component_id.clone();
-        store.data_mut().set_active_ctx(id)?;
+        let previous_component_id = store.data_mut().enter_linked_call(id)?;
         Ok(Self {
             store,
             previous_component_id,
@@ -363,7 +408,7 @@ impl Drop for StoreActiveCtxGuard<'_> {
         let _ = self
             .store
             .data_mut()
-            .set_active_ctx(&self.previous_component_id);
+            .leave_linked_call(&self.previous_component_id);
     }
 }
 
@@ -385,6 +430,69 @@ pub fn extract_sockets(ctx: &mut SharedCtx) -> crate::sockets::WasiSocketsCtxVie
         ctx: &mut ctx.active_ctx.sockets,
         table: &mut ctx.table,
     }
+}
+
+/// A network that reaches nothing: every `wasi:http` request is refused, and
+/// sockets have a policy of their own that allows nothing, not even the
+/// workload's virtual network, on a private one.
+#[derive(Default)]
+#[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
+struct DeniedEgress {
+    http: WasiHttpCtx,
+    hooks: DenyAllHttp,
+    // The default address check refuses socket creation before allocating an FD.
+    sockets: crate::sockets::WasiSocketsCtx,
+}
+
+#[derive(Default)]
+struct DenyAllHttp;
+
+impl WasiHttpHooks for DenyAllHttp {
+    fn send_request(
+        &mut self,
+        request: hyper::Request<wasmtime_wasi_http::WasiBody>,
+        _options: Option<wasmtime_wasi_http::RequestOptions>,
+        _fut: crate::host::http::RequestIoFuture,
+    ) -> crate::host::http::SendFuture {
+        crate::host::http::deny_request(request)
+    }
+}
+
+#[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
+fn denied_http(ctx: &mut SharedCtx) -> WasiHttpCtxView<'_> {
+    let denied = ctx.denied_egress.get_or_insert_default();
+    WasiHttpCtxView {
+        ctx: &mut denied.http,
+        table: &mut ctx.table,
+        hooks: &mut denied.hooks,
+    }
+}
+
+#[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
+fn denied_sockets(ctx: &mut SharedCtx) -> crate::sockets::WasiSocketsCtxView<'_> {
+    crate::sockets::WasiSocketsCtxView {
+        ctx: &mut ctx.denied_egress.get_or_insert_default().sockets,
+        table: &mut ctx.table,
+    }
+}
+
+/// Redefine `wasi:http` egress (p2 `outgoing-handler`, p3 `client`) and every
+/// `wasi:sockets` interface on `linker` to reach nothing. The view is fixed at
+/// link time, so it holds whichever component the store's active context
+/// names when the call is made.
+#[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
+pub(crate) fn link_denied_egress(linker: &mut Linker<SharedCtx>) -> anyhow::Result<()> {
+    use wasmtime_wasi_http::{
+        WasiHttp, p2::bindings::http::outgoing_handler, p3::bindings::http::client,
+    };
+    linker.allow_shadowing(true);
+    let linked = (|| {
+        outgoing_handler::add_to_linker::<_, WasiHttp>(linker, denied_http)?;
+        client::add_to_linker::<_, WasiHttp>(linker, denied_http)?;
+        crate::sockets::add_to_linker_with(linker, denied_sockets)
+    })();
+    linker.allow_shadowing(false);
+    linked
 }
 
 pub struct ActiveCtx<'a> {
@@ -443,9 +551,42 @@ pub struct Ctx {
     /// The cumulative metric totals this guest instance has reported.
     #[cfg(feature = "wasi-otel")]
     pub(crate) cumulative_totals: crate::plugin::wasi_otel::CumulativeTotals,
+    /// Invocation registry of this component plugin, absent in workload stores.
+    #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+    pub(crate) plugin_callers: Option<Arc<crate::plugin::component_host::ComponentHostPluginState>>,
+    /// The TLS trust declared by this plugin's allowedHosts.
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) plugin_tls: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) plugin_network: Option<Arc<crate::plugin::tls::PluginNetwork>>,
 }
 
 impl Ctx {
+    #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+    pub(crate) fn delegated_network(&self) -> Option<Arc<crate::host::CallerNetwork>> {
+        Some(Arc::new(crate::host::CallerNetwork::new(
+            Arc::clone(&self.http_hooks.allowed_hosts),
+            self.sockets.socket_addr_check.clone(),
+            self.sockets.http_egress_gate.clone()?,
+            Arc::clone(self.http_hooks.run_released.as_ref()?),
+            crate::host::egress_credential::EgressCaller::new(
+                &self.workload_id,
+                &self.http_hooks.workload_namespace,
+                self.http_hooks.workload_owner.as_ref(),
+                Some(&self.component_id),
+            ),
+            self.http_hooks.http_quota.clone().unwrap_or_else(|| {
+                crate::host::quota::default_registry().for_guest(&self.workload_id)
+            }),
+        )))
+    }
+
     /// Get a plugin by its string ID and downcast to the expected type
     ///
     /// **Panics** if the plugin is not found or does not match the expected type.
@@ -501,6 +642,18 @@ impl Ctx {
     pub(crate) fn host_link(&self) -> HostLink {
         self.http_hooks.host.clone()
     }
+
+    /// The handler this store's egress goes through, or why there is none.
+    #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
+    pub(crate) fn egress_handler(&self) -> Result<Arc<dyn crate::host::http::HostHandler>, String> {
+        self.http_hooks.host.handler()
+    }
+
+    /// The namespace this store's egress is attributed to.
+    #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
+    pub(crate) fn egress_namespace(&self) -> Arc<str> {
+        Arc::clone(&self.http_hooks.workload_namespace)
+    }
 }
 
 impl std::fmt::Debug for Ctx {
@@ -530,6 +683,7 @@ impl wasmtime_wasi_io::IoView for SharedCtx {
 
 impl WasiHttpView for SharedCtx {
     fn http(&mut self) -> WasiHttpCtxView<'_> {
+        self.active_ctx.http_hooks.caller_attested = self.caller_is_attested();
         WasiHttpCtxView {
             ctx: &mut self.active_ctx.http,
             table: &mut self.table,
@@ -584,10 +738,53 @@ impl HostLink {
 struct CtxHttpHooks {
     host: HostLink,
     workload_id: Arc<str>,
+    component_id: Arc<str>,
+    workload_namespace: Arc<str>,
+    workload_owner: Option<crate::types::WorkloadOwner>,
+    /// Refreshed each time the store hands out its HTTP view: whether
+    /// `component_id` is certainly the caller (see
+    /// [`SharedCtx::caller_is_attested`]).
+    caller_attested: bool,
     allowed_hosts: Arc<[AllowedHost]>,
+    /// Set once this store's run has begun teardown. From then on a later run
+    /// may hold the workload id, and with it the id's SVIDs and secrets.
+    run_released: Option<Arc<std::sync::atomic::AtomicBool>>,
+    socket_addr_check: crate::sockets::SocketAddrCheck,
+    http_egress_gate: Option<crate::host::egress_policy::EgressAddressGate>,
+    http_quota: Option<crate::host::quota::GuestConnectionQuota>,
     /// Set once this store has reported that its egress cannot be served, so a
     /// guest that keeps calling out does not repeat the warning per call.
     warned_unserved: bool,
+    /// Set once this store has explained a refused HTTP loopback request, so
+    /// a guest retrying it does not repeat the explanation.
+    warned_host_loopback: bool,
+    /// The workload's virtual network, which `service.wasmcloud.internal`
+    /// dials. The outgoing handler is host-scoped and cannot reach it.
+    ///
+    /// This is how a component in the workload makes a `wasi:http` request to
+    /// its own workload's service, which listens only on this network. Nothing
+    /// outside the workload reaches the service this way: other workloads have
+    /// their own networks, and the host's real interfaces never route here.
+    loopback: Arc<std::sync::Mutex<crate::sockets::loopback::Network>>,
+}
+
+/// `send`, refused at any poll once `released` is set. A request accepted
+/// just before teardown connects later, and by then a new run may hold the
+/// workload id and its SVID.
+fn until_released(
+    send: crate::host::http::SendFuture,
+    released: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> crate::host::http::SendFuture {
+    let Some(released) = released else {
+        return send;
+    };
+    let mut send = Box::into_pin(send);
+    Box::new(std::future::poll_fn(move |cx| {
+        if released.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::task::Poll::Ready(Err(wasmtime_wasi_http::Error::HttpRequestDenied));
+        }
+        send.as_mut().poll(cx)
+    }))
 }
 
 impl WasiHttpHooks for CtxHttpHooks {
@@ -597,13 +794,196 @@ impl WasiHttpHooks for CtxHttpHooks {
         options: Option<wasmtime_wasi_http::RequestOptions>,
         fut: crate::host::http::RequestIoFuture,
     ) -> crate::host::http::SendFuture {
+        if self
+            .run_released
+            .as_ref()
+            .is_some_and(|released| released.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            tracing::debug!(
+                workload_id = %self.workload_id,
+                "refused an outgoing request from a workload run that has begun teardown"
+            );
+            return crate::host::http::deny_request(request);
+        }
+        // The workload's own service is answered here, inside its virtual
+        // network, and never reaches the outgoing handler. It needs an
+        // `allowedHosts` entry that names it; `*` grants the internet only.
+        if let Some(target) = crate::host::loopback_http::service_target(request.uri()) {
+            if !self
+                .allowed_hosts
+                .iter()
+                .any(|entry| entry.grants_service(request.uri()))
+            {
+                tracing::debug!(
+                    workload_id = %self.workload_id,
+                    "refused an HTTP request to service.wasmcloud.internal: list it in \
+                     `allowedHosts`; `*` does not grant the workload's own service"
+                );
+                return crate::host::http::deny_request(request);
+            }
+            // A service name must never fall through to DNS, even when the
+            // virtual transport cannot speak the requested protocol.
+            if request.uri().scheme() != Some(&http::uri::Scheme::HTTP) {
+                return crate::host::http::refuse_request(
+                    request,
+                    wasmtime_wasi_http::Error::HttpProtocolError,
+                );
+            }
+            let allowed = self
+                .socket_addr_check
+                .check(target, crate::sockets::SocketAddrUse::TcpConnect);
+            if !matches!(allowed, Ok(route) if route.plane == crate::sockets::Plane::Virtual && route.addr == target)
+            {
+                return crate::host::http::deny_request(request);
+            }
+            let quota = self.http_quota.get_or_insert_with(|| {
+                crate::host::quota::default_registry().for_guest(&self.workload_id)
+            });
+            let Some(slot) = quota.try_acquire_outbound_http() else {
+                return crate::host::http::refuse_request(
+                    request,
+                    wasmtime_wasi_http::Error::ConnectionLimitReached,
+                );
+            };
+            return until_released(
+                Box::new(crate::host::loopback_http::send(
+                    Arc::clone(&self.loopback),
+                    target,
+                    request,
+                    options,
+                    slot,
+                )),
+                self.run_released.clone(),
+            );
+        }
+        // This grant belongs to wasi:http only. Raw socket loopback stays on
+        // the virtual network and the host sentinel still needs its port grant.
+        if let Some(host) = request.uri().host()
+            && let Some(addrs) = crate::host::http_client::http_loopback_addrs(
+                host,
+                request.uri().port_u16().unwrap_or_else(|| {
+                    crate::host::allowed_hosts::default_port(
+                        request.uri().scheme_str().unwrap_or("http"),
+                    )
+                    .unwrap_or(80)
+                }),
+            )
+            && (!self
+                .allowed_hosts
+                .iter()
+                .any(|entry| entry.grants_http_loopback(request.uri()))
+                || self.http_egress_gate.as_ref().is_none_or(|gate| {
+                    addrs
+                        .iter()
+                        .any(|addr| gate.check_host_loopback(*addr).is_err())
+                }))
+        {
+            if !self.warned_host_loopback {
+                self.warned_host_loopback = true;
+                tracing::warn!(
+                    workload_id = %self.workload_id,
+                    host,
+                    scheme = request.uri().scheme_str().unwrap_or("http"),
+                    port = ?request.uri().port_u16(),
+                    "refused an HTTP loopback request: explicitly list this HTTP(S) host and port \
+                     in `allowedHosts` and enable `wash host --allow-host-loopback`; wildcard \
+                     entries do not grant host loopback and host-owned ports are never granted"
+                );
+            }
+            return crate::host::http::deny_request(request);
+        }
+        // Check the active component on every request, before a pooled socket
+        // can be reused by another component in the same workload. The socket
+        // policy owns both halves of the grant and the host's reservations.
+        //
+        // The TCP port grant authorizes host access. HTTP must also satisfy
+        // allowedHosts, including any scheme restriction on that endpoint.
+        let granted_hosts;
+        let mut allowed_hosts: &[AllowedHost] = &self.allowed_hosts;
+        if let Some(host) = request.uri().host()
+            && let Some(target) = crate::host::http_client::host_loopback_addr(
+                host,
+                request.uri().port_u16().unwrap_or_else(|| {
+                    crate::host::allowed_hosts::default_port(
+                        request.uri().scheme_str().unwrap_or("http"),
+                    )
+                    .unwrap_or(80)
+                }),
+            )
+        {
+            let sentinel = std::net::SocketAddr::new(
+                crate::sockets::internal_names::HOST_SENTINEL.into(),
+                target.port(),
+            );
+            let allowed = self
+                .socket_addr_check
+                .check(sentinel, crate::sockets::SocketAddrUse::TcpConnect);
+            if !matches!(allowed, Ok(allowed) if allowed.plane == crate::sockets::Plane::Host && allowed.addr == target)
+            {
+                if !self.warned_host_loopback {
+                    self.warned_host_loopback = true;
+                    tracing::warn!(
+                        workload_id = %self.workload_id,
+                        port = target.port(),
+                        "refused an HTTP request to host.wasmcloud.internal: the host must allow \
+                         host loopback (`wash host --allow-host-loopback`, or \
+                         `networking.allowHostLoopback` in the chart) and the component must \
+                         list this TCP port in `allowedHostLoopbackPorts`; a port the host \
+                         itself listens on is never granted"
+                    );
+                }
+                return crate::host::http::deny_request(request);
+            }
+            if crate::host::http::check_allowed_hosts(&request, &self.allowed_hosts).is_err() {
+                if !self.warned_host_loopback {
+                    self.warned_host_loopback = true;
+                    tracing::warn!(
+                        workload_id = %self.workload_id,
+                        host,
+                        port = target.port(),
+                        "refused an HTTP host-loopback request: allowedHosts must permit its \
+                         scheme, host and port in addition to the TCP loopback grant"
+                    );
+                }
+                return crate::host::http::deny_request(request);
+            }
+            // Custom handlers receive only the URL authorized for this call,
+            // with no authority to change its scheme, host, or effective port.
+            if let Some(granted) = self
+                .allowed_hosts
+                .iter()
+                .find(|entry| entry.is_scoped_http_grant(request.uri()))
+            {
+                allowed_hosts = std::slice::from_ref(granted);
+            } else {
+                let Some(scheme @ ("http" | "https")) = request.uri().scheme_str() else {
+                    return crate::host::http::deny_request(request);
+                };
+                let Ok(granted) =
+                    format!("{scheme}://{host}:{}", target.port()).parse::<AllowedHost>()
+                else {
+                    return crate::host::http::deny_request(request);
+                };
+                granted_hosts = [granted];
+                allowed_hosts = &granted_hosts;
+            }
+        }
         match self.host.handler() {
-            Ok(handler) => handler.outgoing_request(
-                &self.workload_id,
-                request,
-                options,
-                fut,
-                &self.allowed_hosts,
+            Ok(handler) => until_released(
+                handler.egress().outgoing_request_from(
+                    crate::host::egress_credential::EgressCaller::new(
+                        &self.workload_id,
+                        &self.workload_namespace,
+                        self.workload_owner.as_ref(),
+                        Some(&*self.component_id)
+                            .filter(|id| self.caller_attested && !id.is_empty()),
+                    ),
+                    request,
+                    options,
+                    fut,
+                    allowed_hosts,
+                ),
+                self.run_released.clone(),
             ),
             Err(message) => {
                 // The hook cannot trap, so the guest gets a handleable error
@@ -634,6 +1014,8 @@ pub struct CtxBuilder {
     store_id: Option<Arc<str>>,
     workload_id: Arc<str>,
     component_id: Arc<str>,
+    workload_namespace: Arc<str>,
+    workload_owner: Option<crate::types::WorkloadOwner>,
     ctx: Option<WasiCtx>,
     sockets: Option<crate::sockets::WasiSocketsCtx>,
     plugins: HashMap<&'static str, Arc<dyn HostPlugin + Send + Sync>>,
@@ -642,6 +1024,10 @@ pub struct CtxBuilder {
     store_plugins: Option<Arc<StorePlugins>>,
     http_handler: Option<crate::host::HostRef>,
     allowed_hosts: Arc<[AllowedHost]>,
+    run_released: Option<Arc<std::sync::atomic::AtomicBool>>,
+    plugin_tls: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    plugin_network: Option<Arc<crate::plugin::tls::PluginNetwork>>,
+    egress_caller: Option<Arc<str>>,
     /// TLS provider override for `wasi:tls` client connections.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
@@ -654,12 +1040,18 @@ impl CtxBuilder {
             store_id: None,
             component_id: component_id.into(),
             workload_id: workload_id.into(),
+            workload_namespace: Arc::from(""),
+            workload_owner: None,
             ctx: None,
             sockets: None,
             http_handler: None,
             plugins: HashMap::new(),
             store_plugins: None,
             allowed_hosts: Default::default(),
+            run_released: None,
+            plugin_tls: None,
+            plugin_network: None,
+            egress_caller: None,
             #[cfg(feature = "wasi-tls")]
             tls_provider: None,
         }
@@ -729,6 +1121,63 @@ impl CtxBuilder {
         self
     }
 
+    /// Refuse every outgoing HTTP request once `released` is set: the run
+    /// this store belongs to has begun teardown.
+    pub(crate) fn with_run_released(
+        mut self,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.run_released = Some(released);
+        self
+    }
+
+    /// The workload's namespace and owner, which its egress is attributed to
+    /// and its grants are matched by.
+    pub fn with_workload_owner(
+        mut self,
+        namespace: Arc<str>,
+        owner: Option<crate::types::WorkloadOwner>,
+    ) -> Self {
+        self.workload_namespace = namespace;
+        self.workload_owner = owner;
+        self
+    }
+    /// The TLS trust a host component plugin's grant declared.
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_plugin_tls(
+        mut self,
+        plugin_tls: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    ) -> Self {
+        self.plugin_tls = plugin_tls;
+        self
+    }
+
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_plugin_network(
+        mut self,
+        network: crate::plugin::tls::PluginNetwork,
+    ) -> Self {
+        self.plugin_network = Some(Arc::new(network));
+        self
+    }
+
+    /// The id outgoing HTTP from this context is sent as, when it is not the
+    /// workload id — a host component plugin's own caller id.
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_egress_caller(mut self, caller: impl Into<Arc<str>>) -> Self {
+        self.egress_caller = Some(caller.into());
+        self
+    }
+
     pub fn build(self) -> Ctx {
         let plugins = match (self.store_plugins, self.plugins.is_empty()) {
             (Some(shared), true) => shared,
@@ -744,11 +1193,24 @@ impl CtxBuilder {
             }
         };
 
+        let mut sockets = self.sockets.unwrap_or_default();
         let http_hooks = CtxHttpHooks {
             host: HostLink(self.http_handler),
-            workload_id: self.workload_id.clone(),
+            workload_id: self
+                .egress_caller
+                .unwrap_or_else(|| self.workload_id.clone()),
+            component_id: self.component_id.clone(),
+            workload_namespace: self.workload_namespace,
+            workload_owner: self.workload_owner,
+            caller_attested: true,
             allowed_hosts: self.allowed_hosts,
+            run_released: self.run_released,
+            socket_addr_check: sockets.socket_addr_check.clone(),
+            http_egress_gate: sockets.http_egress_gate.clone(),
+            http_quota: sockets.http_quota.take(),
             warned_unserved: false,
+            warned_host_loopback: false,
+            loopback: Arc::clone(&sockets.loopback),
         };
 
         Ctx {
@@ -766,7 +1228,7 @@ impl CtxBuilder {
             component_id: self.component_id,
             volume_mounts: Vec::new(),
             http: WasiHttpCtx::new(),
-            sockets: self.sockets.unwrap_or_default(),
+            sockets,
             #[cfg(feature = "wasi-tls")]
             tls: {
                 // EngineBuilder::build already warns once if no provider was
@@ -783,6 +1245,10 @@ impl CtxBuilder {
             trap_hints: Arc::default(),
             #[cfg(feature = "wasi-otel")]
             cumulative_totals: Default::default(),
+            #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+            plugin_callers: None,
+            plugin_tls: self.plugin_tls,
+            plugin_network: self.plugin_network,
         }
     }
 }
@@ -792,9 +1258,557 @@ impl CtxBuilder {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn service_http_checks_policy_protocol_and_quota() -> anyhow::Result<()> {
+        use crate::host::quota::{GuestConnectionQuota, QuotaLimits};
+        use crate::sockets::{WasiSocketsCtx, policy::SocketPolicy};
+        use wasmtime_wasi_http::Error;
+
+        setup();
+        let quota = GuestConnectionQuota::new(
+            QuotaLimits {
+                outbound_http: 1,
+                ..Default::default()
+            },
+            None,
+        );
+        let _held = quota.try_acquire_outbound_http().unwrap();
+        for (sealed, scheme) in [(true, "http"), (false, "https"), (false, "http")] {
+            let policy = Arc::new(SocketPolicy {
+                no_virtual_connect: sealed,
+                quota: Some(quota.clone()),
+                ..Default::default()
+            });
+            let sockets = WasiSocketsCtx::for_store(policy, Arc::default(), Arc::default());
+            let mut ctx = Ctx::builder("workload", "component")
+                .with_sockets(sockets)
+                .with_allowed_hosts(Arc::from(["api.svc.wasmcloud.internal".parse()?]))
+                .build();
+            let request = hyper::Request::get(format!("{scheme}://api.svc.wasmcloud.internal/"))
+                .body(wasmtime_wasi_http::WasiBody::default())?;
+            let result = Box::into_pin(ctx.http_hooks.send_request(
+                request,
+                None,
+                Box::new(async { Ok(()) }),
+            ))
+            .await;
+            assert!(
+                matches!(
+                    (sealed, scheme, result),
+                    (true, _, Err(Error::HttpRequestDenied))
+                        | (_, "https", Err(Error::HttpProtocolError))
+                        | (false, "http", Err(Error::ConnectionLimitReached))
+                ),
+                "sealed={sealed}, scheme={scheme}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Components in one workload share an HTTP pool, but never port grants.
+    /// A permitted request reaches the missing-handler error in this test;
+    /// a refused one must stop at the hook before dispatch.
+    #[tokio::test]
+    async fn http_host_loopback_checks_each_components_socket_grant() -> anyhow::Result<()> {
+        use crate::host::allowed_loopback::AllowedLoopbackPort;
+        use crate::host::declared_port::Protocol;
+        use crate::host::ports::{PortOwner, PortTable};
+        use crate::sockets::policy::SocketPolicy;
+
+        setup();
+        let table = PortTable::new();
+        let _owned = table.reserve(
+            Protocol::Tcp,
+            "127.0.0.1:8000".parse()?,
+            PortOwner::Host("ingress".into()),
+        )?;
+        for (enabled, ports, uri, permitted) in [
+            (
+                false,
+                vec![AllowedLoopbackPort::tcp(3000)],
+                "http://host.wasmcloud.internal:3000/",
+                false,
+            ),
+            (true, vec![], "http://host.wasmcloud.internal:3000/", false),
+            (
+                true,
+                vec![AllowedLoopbackPort::udp(3000)],
+                "http://host.wasmcloud.internal:3000/",
+                false,
+            ),
+            (
+                true,
+                vec![AllowedLoopbackPort::tcp(3001)],
+                "http://host.wasmcloud.internal:3000/",
+                false,
+            ),
+            (
+                true,
+                vec![AllowedLoopbackPort::tcp(3000)],
+                "http://host.wasmcloud.internal:3000/",
+                true,
+            ),
+            (
+                true,
+                vec![AllowedLoopbackPort::tcp(3000)],
+                "http://HOST.WASMCLOUD.INTERNAL.:3000/",
+                true,
+            ),
+            (
+                true,
+                vec![AllowedLoopbackPort::tcp(80)],
+                "http://host.wasmcloud.internal/",
+                true,
+            ),
+            (
+                true,
+                vec![AllowedLoopbackPort::tcp(443)],
+                "https://host.wasmcloud.internal/",
+                true,
+            ),
+            (
+                true,
+                vec![AllowedLoopbackPort::tcp(8000)],
+                "http://host.wasmcloud.internal:8000/",
+                false,
+            ),
+        ] {
+            let policy = Arc::new(SocketPolicy {
+                host_loopback_enabled: enabled,
+                host_loopback: ports.into(),
+                host_owned_ports: Some(Arc::clone(&table)),
+                ..Default::default()
+            });
+            let sockets =
+                crate::sockets::WasiSocketsCtx::for_store(policy, Arc::default(), Arc::default());
+            let mut ctx = Ctx::builder("same-workload", "component")
+                .with_sockets(sockets)
+                .with_allowed_hosts(Arc::from([AllowedHost::Any]))
+                .build();
+            let request = hyper::Request::builder()
+                .uri(uri)
+                .body(wasmtime_wasi_http::WasiBody::default())?;
+            let result = Box::into_pin(ctx.http_hooks.send_request(
+                request,
+                None,
+                Box::new(async { Ok(()) }),
+            ))
+            .await;
+            if permitted {
+                assert!(
+                    matches!(result, Err(wasmtime_wasi_http::Error::InternalError(_))),
+                    "{uri}: expected dispatch to the missing handler"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(wasmtime_wasi_http::Error::HttpRequestDenied)),
+                    "{uri}: expected the port grant to refuse dispatch"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Guest code still running after its run began teardown cannot egress,
+    /// so it cannot act with the credentials of a later run under its id.
+    #[tokio::test]
+    async fn a_released_run_cannot_egress() -> anyhow::Result<()> {
+        setup();
+        let recorder = Arc::new(LoopbackGrantRecorder::default());
+        let host = crate::host::HostBuilder::new()
+            .with_http_handler(Arc::new(LoopbackGrantHost(Arc::clone(&recorder))))
+            .build()?;
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut ctx = Ctx::builder("reused-workload", "component")
+            .with_allowed_hosts(Arc::from([AllowedHost::Any]))
+            .with_run_released(Arc::clone(&released))
+            .with_host(&host.host_ref())
+            .build();
+        let send = |ctx: &mut Ctx| {
+            let request = hyper::Request::builder()
+                .uri("https://example.com/")
+                .body(wasmtime_wasi_http::WasiBody::default())
+                .unwrap();
+            Box::into_pin(
+                ctx.http_hooks
+                    .send_request(request, None, Box::new(async { Ok(()) })),
+            )
+        };
+
+        let result = send(&mut ctx).await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::InternalError(_))
+        ));
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = send(&mut ctx).await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert_eq!(
+            recorder.0.lock().unwrap().len(),
+            1,
+            "a released run's request must not reach the handler"
+        );
+        Ok(())
+    }
+
+    /// A request accepted before teardown is refused at its next poll after
+    /// it, before it can connect with whatever credentials the id holds then.
+    #[test]
+    fn an_accepted_request_is_refused_once_its_run_is_released() {
+        use futures::FutureExt as _;
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut send = Box::into_pin(until_released(
+            Box::new(std::future::pending()),
+            Some(Arc::clone(&released)),
+        ));
+        assert!((&mut send).now_or_never().is_none());
+
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            send.now_or_never(),
+            Some(Err(wasmtime_wasi_http::Error::HttpRequestDenied))
+        ));
+    }
+
+    #[derive(Default)]
+    struct LoopbackGrantRecorder(std::sync::Mutex<Vec<Vec<AllowedHost>>>);
+
+    struct LoopbackGrantHost(Arc<LoopbackGrantRecorder>);
+
+    #[async_trait::async_trait]
+    impl crate::host::http::HostHandler for LoopbackGrantHost {
+        fn egress(&self) -> &dyn crate::host::http::HostEgress {
+            self.0.as_ref()
+        }
+
+        async fn start(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn stop(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn port(&self) -> u16 {
+            0
+        }
+        async fn on_workload_resolved(
+            &self,
+            _: &crate::engine::workload::ResolvedWorkload,
+            _: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn on_workload_unbind(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::host::http::HostEgress for LoopbackGrantRecorder {
+        fn install_egress_gate(&self, _: crate::host::egress_policy::EgressAddressGate) {}
+
+        fn install_workload_credentials(
+            &self,
+            _: crate::host::workload_identity::WorkloadCredentials,
+        ) {
+        }
+
+        fn sends_brokered_requests(&self) -> bool {
+            false
+        }
+
+        fn allow_brokered_request(
+            &self,
+            caller: crate::host::egress_credential::EgressCaller<'_>,
+            call: crate::host::http::BrokeredCall<'_>,
+            request: &hyper::Request<wasmtime_wasi_http::WasiBody>,
+        ) -> anyhow::Result<()> {
+            crate::host::http::HostEgress::allow_brokered_request(
+                &crate::host::http::NullServer {},
+                caller,
+                call,
+                request,
+            )
+        }
+
+        fn outgoing_request_from(
+            &self,
+            caller: crate::host::egress_credential::EgressCaller<'_>,
+            request: hyper::Request<wasmtime_wasi_http::WasiBody>,
+            options: Option<wasmtime_wasi_http::RequestOptions>,
+            fut: crate::host::http::RequestIoFuture,
+            allowed_hosts: &[AllowedHost],
+        ) -> crate::host::http::SendFuture {
+            crate::host::http::outgoing_request_without_credentials(
+                self,
+                caller,
+                request,
+                options,
+                fut,
+                allowed_hosts,
+            )
+        }
+
+        fn outgoing_request(
+            &self,
+            _: &str,
+            _: hyper::Request<wasmtime_wasi_http::WasiBody>,
+            _: Option<wasmtime_wasi_http::RequestOptions>,
+            _: crate::host::http::RequestIoFuture,
+            allowed_hosts: &[AllowedHost],
+        ) -> crate::host::http::SendFuture {
+            self.0.lock().unwrap().push(allowed_hosts.to_vec());
+            Box::new(async {
+                Err(wasmtime_wasi_http::Error::InternalError(Some(
+                    "recorded request".into(),
+                )))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn host_loopback_preserves_http_policy_and_passes_only_an_exact_grant()
+    -> anyhow::Result<()> {
+        use crate::host::allowed_loopback::AllowedLoopbackPort;
+        use crate::sockets::policy::SocketPolicy;
+
+        setup();
+        let policy = Arc::new(SocketPolicy {
+            host_loopback_enabled: true,
+            host_loopback: [80, 443, 3000, 3001]
+                .into_iter()
+                .map(AllowedLoopbackPort::tcp)
+                .collect(),
+            ..Default::default()
+        });
+        let recorder = Arc::new(LoopbackGrantRecorder::default());
+        let engine = crate::engine::Engine::builder()
+            .with_socket_policy(Arc::clone(&policy))
+            .build()?;
+        let host = crate::host::HostBuilder::new()
+            .with_engine(engine)
+            .with_http_handler(Arc::new(LoopbackGrantHost(Arc::clone(&recorder))))
+            .build()?;
+        for (entry, uri, permitted) in [
+            (
+                Some("https://host.wasmcloud.internal:3000"),
+                "http://host.wasmcloud.internal:3000/",
+                false,
+            ),
+            (
+                Some("https://host.wasmcloud.internal:3000"),
+                "https://host.wasmcloud.internal:3000/",
+                true,
+            ),
+            (
+                Some("http://host.wasmcloud.internal:3000"),
+                "https://host.wasmcloud.internal:3000/",
+                false,
+            ),
+            (
+                Some("https://host.wasmcloud.internal:3000"),
+                "https://host.wasmcloud.internal:3001/",
+                false,
+            ),
+            (
+                Some("https://host.wasmcloud.internal"),
+                "https://HOST.WASMCLOUD.INTERNAL./",
+                true,
+            ),
+            (
+                Some("https://host.wasmcloud.internal"),
+                "https://host.wasmcloud.internal:443/",
+                true,
+            ),
+            (
+                Some("https://host.wasmcloud.internal"),
+                "https://host.wasmcloud.internal:3000/",
+                false,
+            ),
+            (
+                Some("host.wasmcloud.internal:80"),
+                "http://host.wasmcloud.internal/",
+                true,
+            ),
+            (Some("*"), "http://host.wasmcloud.internal:3000/", true),
+            (
+                Some("http://user:password@host.wasmcloud.internal:3000"),
+                "http://host.wasmcloud.internal:3000/",
+                true,
+            ),
+            (
+                Some(
+                    "*,http://host.wasmcloud.internal:3001,https://host.wasmcloud.internal:3000,http://host.wasmcloud.internal:3000",
+                ),
+                "http://host.wasmcloud.internal:3000/",
+                true,
+            ),
+            (None, "http://host.wasmcloud.internal:3000/", false),
+        ] {
+            let allowed_hosts = entry
+                .into_iter()
+                .flat_map(|entry| entry.split(','))
+                .map(str::parse::<AllowedHost>)
+                .collect::<Result<_, _>>()?;
+            let sockets = crate::sockets::WasiSocketsCtx::for_store(
+                Arc::clone(&policy),
+                Arc::default(),
+                Arc::default(),
+            );
+            let mut ctx = Ctx::builder("shared-workload", "component")
+                .with_sockets(sockets)
+                .with_allowed_hosts(allowed_hosts)
+                .with_host(&host.host_ref())
+                .build();
+            let before = recorder.0.lock().unwrap().len();
+            let request = hyper::Request::builder()
+                .uri(uri)
+                .body(wasmtime_wasi_http::WasiBody::default())?;
+            let result = Box::into_pin(ctx.http_hooks.send_request(
+                request,
+                None,
+                Box::new(async { Ok(()) }),
+            ))
+            .await;
+            let records = recorder.0.lock().unwrap();
+            if !permitted {
+                assert!(
+                    matches!(result, Err(wasmtime_wasi_http::Error::HttpRequestDenied)),
+                    "{entry:?}: {uri}"
+                );
+                assert_eq!(
+                    records.len(),
+                    before,
+                    "a denied request must not reach the custom handler"
+                );
+                continue;
+            }
+            assert!(
+                matches!(result, Err(wasmtime_wasi_http::Error::InternalError(_))),
+                "{uri}"
+            );
+            let grant = records.last().unwrap();
+            assert_eq!(grant.len(), 1);
+            let AllowedHost::Url(url) = &grant[0] else {
+                panic!("the handler must receive an endpoint URL grant");
+            };
+            assert!(url.username().is_empty());
+            assert!(url.password().is_none());
+            assert_eq!(url.path(), "/");
+            assert!(url.query().is_none());
+            assert!(url.fragment().is_none());
+            let uri: hyper::Uri = uri.parse()?;
+            assert!(
+                grant[0].matches(&uri),
+                "the scoped grant must match the original request"
+            );
+            let scheme = uri.scheme_str().unwrap();
+            let host = uri.host().unwrap();
+            let port = uri
+                .port_u16()
+                .or_else(|| crate::host::allowed_hosts::default_port(scheme))
+                .unwrap();
+            for forbidden in [
+                format!("{scheme}://example.com:{port}/"),
+                format!("{scheme}://{host}:{}/", port + 1),
+                format!(
+                    "{}://{host}:{port}/",
+                    if scheme == "https" { "http" } else { "https" }
+                ),
+            ] {
+                assert!(
+                    !grant[0].matches(&forbidden.parse()?),
+                    "the custom handler must not be granted {forbidden}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn setup() {
         #[cfg(feature = "wasi-tls")]
         crate::init_crypto();
+    }
+
+    #[tokio::test]
+    async fn explicit_http_loopback_grants_do_not_grant_host_sockets() -> anyhow::Result<()> {
+        use crate::sockets::{Plane, SocketAddrUse, WasiSocketsCtx, policy::SocketPolicy};
+
+        setup();
+        for (enabled, entries) in [
+            (true, vec!["http://localhost:3000"]),
+            (false, vec!["http://localhost:3000"]),
+            (true, vec!["*"]),
+            (true, vec![]),
+        ] {
+            let allowed_hosts: Arc<[AllowedHost]> =
+                entries.iter().map(|entry| entry.parse().unwrap()).collect();
+            let policy = Arc::new(SocketPolicy {
+                host_loopback_enabled: enabled,
+                allowed_hosts: Arc::clone(&allowed_hosts),
+                ..Default::default()
+            });
+            let sockets = WasiSocketsCtx::for_store(policy, Arc::default(), Arc::default());
+            for addr in ["127.0.0.1:3000", "[::1]:3000", "[::ffff:127.0.0.1]:3000"] {
+                assert_eq!(
+                    sockets
+                        .socket_addr_check
+                        .check(addr.parse()?, SocketAddrUse::TcpConnect)?
+                        .plane,
+                    Plane::Virtual
+                );
+            }
+            assert!(
+                sockets
+                    .socket_addr_check
+                    .check("127.255.255.254:3000".parse()?, SocketAddrUse::TcpConnect)
+                    .is_err()
+            );
+
+            let mut ctx = Ctx::builder("shared-workload", "component")
+                .with_allowed_hosts(allowed_hosts)
+                .with_sockets(sockets)
+                .build();
+            let request = hyper::Request::builder()
+                .uri("http://localhost:3000/")
+                .body(wasmtime_wasi_http::WasiBody::default())?;
+            let result = Box::into_pin(ctx.http_hooks.send_request(
+                request,
+                None,
+                Box::new(async { Ok(()) }),
+            ))
+            .await;
+            if enabled && entries == ["http://localhost:3000"] {
+                assert!(matches!(
+                    result,
+                    Err(wasmtime_wasi_http::Error::InternalError(_))
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn denied_egress_refuses_creation_before_a_socket_is_allocated() {
+        use crate::sockets::SocketAddrUse::{TcpCreate, UdpCreate};
+        let egress = DeniedEgress::default();
+        for reason in [TcpCreate, UdpCreate] {
+            assert!(
+                egress
+                    .sockets
+                    .socket_addr_check
+                    .check("0.0.0.0:0".parse().unwrap(), reason)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -861,6 +1875,56 @@ mod tests {
         let result = shared.set_active_ctx(&unknown);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("not found"));
+    }
+
+    /// A sets B; C (concurrent) saves B and sets D; A restores A; C restores B.
+    /// Restoring by the last save would leave the store on B with nothing in
+    /// flight.
+    #[test]
+    fn interleaved_linked_calls_return_the_store_to_its_own_component() {
+        setup();
+        let mut shared = SharedCtx::new(Ctx::builder("wk", "comp-a").build());
+        for id in ["comp-b", "comp-d"] {
+            shared
+                .contexts
+                .insert(Arc::from(id), Ctx::builder("wk", id).build());
+        }
+        let (b, d): (Arc<str>, Arc<str>) = (Arc::from("comp-b"), Arc::from("comp-d"));
+
+        let first = shared.enter_linked_call(&b).unwrap();
+        let second = shared.enter_linked_call(&d).unwrap();
+        assert_eq!(second.as_ref(), "comp-b");
+        shared.leave_linked_call(&first).unwrap();
+        shared.leave_linked_call(&second).unwrap();
+
+        assert_eq!(shared.active_ctx.component_id.as_ref(), "comp-a");
+    }
+
+    /// A callee's task can outlive the call that started it, so a store that
+    /// links components never attests one, before, during or after a call.
+    #[test]
+    fn a_store_that_links_components_never_attests_one() {
+        setup();
+        let mut single = SharedCtx::new(Ctx::builder("wk", "comp-a").build());
+        let _ = single.http();
+        assert!(single.active_ctx.http_hooks.caller_attested);
+
+        let mut shared = SharedCtx::new(Ctx::builder("wk", "comp-a").build());
+        shared
+            .contexts
+            .insert(Arc::from("comp-b"), Ctx::builder("wk", "comp-b").build());
+        let b: Arc<str> = Arc::from("comp-b");
+        let _ = shared.http();
+        assert!(!shared.active_ctx.http_hooks.caller_attested, "before");
+        let previous = shared.enter_linked_call(&b).unwrap();
+        let _ = shared.http();
+        assert!(!shared.active_ctx.http_hooks.caller_attested, "during");
+        shared.leave_linked_call(&previous).unwrap();
+        let _ = shared.http();
+        assert!(
+            !shared.active_ctx.http_hooks.caller_attested,
+            "after the call returned, while its task may still run"
+        );
     }
 
     #[test]

@@ -27,11 +27,13 @@
 //! }
 //! ```
 
-mod client;
-mod coalescer;
-use client::{TrustId, TrustSnapshot, pull_client};
+pub(crate) mod client;
+use crate::cache::coalescer;
+#[cfg(test)]
+use client::TrustId;
+use client::{TrustSnapshot, pull_client};
 mod credentials;
-mod disk_cache;
+pub(crate) mod disk_cache;
 #[cfg(test)]
 #[path = "../tests/common/oci_ca.rs"]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -40,10 +42,10 @@ mod test_ca;
 #[path = "../tests/common/oci_registry.rs"]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod test_registry;
+use crate::cache::{ArtifactKey, Identity, OciCache, PullKey, Pulled};
 use coalescer::Coalescer;
 use credentials::CredentialResolver;
 #[cfg(test)]
-use credentials::cached_credentials;
 use disk_cache::CacheManager;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -334,7 +336,7 @@ fn docker_config_dir(
 /// Note: This implementation does not include retry logic or exponential backoff for
 /// authentication failures. Repeated failures may trigger registry rate limits or
 /// account lockouts. Consider implementing retry logic at a higher level if needed.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct OciConfig {
     /// Optional explicit credentials (username, password)
     pub credentials: Option<(String, String)>,
@@ -347,12 +349,67 @@ pub struct OciConfig {
     /// them. Entry names are keyed with a random secret the cache creates in
     /// `cache.key` (owner-only on Unix); removing it orphans every entry.
     pub cache_dir: Option<PathBuf>,
+    /// Explicit backend. It owns its storage: `cache_dir` is not used with it.
+    /// Without one, calls naming the same `cache_dir` share a default backend.
+    pub cache: Option<Arc<dyn OciCache>>,
     /// Timeout for OCI operations (pull, push, etc.)
-    /// If None, uses default timeout from oci-client
+    /// If None, a pull has no overall deadline, but still fails once the
+    /// registry sends nothing for [`PULL_READ_TIMEOUT`].
     pub timeout: Option<Duration>,
+    /// The largest component, in bytes, a pull accepts. If None,
+    /// [`DEFAULT_MAX_COMPONENT_SIZE_BYTES`] applies.
+    ///
+    /// A pull holds the whole component in memory, so this bounds what one
+    /// registry can make the host allocate. A layer that declares more is
+    /// refused before it is downloaded, and one that sends more than it
+    /// declared is cut off.
+    pub max_component_size_bytes: Option<u64>,
 }
 
+impl std::fmt::Debug for OciConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OciConfig")
+            .field(
+                "credentials",
+                &self
+                    .credentials
+                    .as_ref()
+                    .map(|(username, _)| (username, "[REDACTED]")),
+            )
+            .field("insecure", &self.insecure)
+            .field("cache_dir", &self.cache_dir)
+            .field("cache", &self.cache)
+            .field("timeout", &self.timeout)
+            .field("max_component_size_bytes", &self.max_component_size_bytes)
+            .finish()
+    }
+}
+
+/// The largest component a pull accepts when [`OciConfig::max_component_size_bytes`]
+/// is unset.
+pub const DEFAULT_MAX_COMPONENT_SIZE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How long a pull waits for the registry to send anything before failing.
+/// It applies to each read, so a large component that keeps arriving is never
+/// cut off; [`OciConfig::timeout`] is the overall deadline.
+pub const PULL_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a pull waits to connect to the registry.
+pub const PULL_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl OciConfig {
+    /// Use an embedder's backend, including for helper and completed-pull reuse.
+    pub fn with_cache(mut self, cache: Arc<dyn OciCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    pub(crate) fn effective_cache(&self) -> Arc<dyn OciCache> {
+        self.cache
+            .clone()
+            .unwrap_or_else(|| crate::cache::oci::standalone(self.cache_dir.clone()))
+    }
+
     /// Create a new OciConfig with a specific cache directory
     pub fn new_with_cache(cache_dir: PathBuf) -> Self {
         Self {
@@ -389,6 +446,18 @@ impl OciConfig {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
+    }
+
+    /// Set the largest component, in bytes, a pull accepts.
+    pub fn with_max_component_size_bytes(mut self, max_component_size_bytes: u64) -> Self {
+        self.max_component_size_bytes = Some(max_component_size_bytes);
+        self
+    }
+
+    /// The largest component a pull accepts, the default applied.
+    pub fn effective_max_component_size_bytes(&self) -> u64 {
+        self.max_component_size_bytes
+            .unwrap_or(DEFAULT_MAX_COMPONENT_SIZE_BYTES)
     }
 }
 
@@ -481,7 +550,7 @@ pub fn parse_reference(reference: &str) -> Result<Reference> {
 ///
 /// Concurrent pulls of one reference with the same credentials and settings
 /// are folded into one. Except for `Always`, its result answers the same
-/// request for [`PULL_REUSE`] after it finishes: a host restoring workloads
+/// request for five seconds after it finishes: a host restoring workloads
 /// from a few images would otherwise read each image from disk and ask the
 /// registry for its digest once per workload.
 #[instrument(skip(config), fields(reference = %reference, pull_policy = ?pull_policy))]
@@ -497,8 +566,9 @@ pub(crate) async fn pull_component_bytes(
     Box::pin(with_pull_timeout(reference, config.timeout, async {
         let reference_parsed = parse_reference(reference)?;
 
+        let cache = config.effective_cache();
         let auth = CredentialResolver::new(config.credentials.clone())
-            .resolve_credentials(reference_parsed.registry())
+            .resolve_credentials(reference_parsed.registry(), Arc::clone(&cache))
             .await;
         let trust = TrustSnapshot::load().await?;
 
@@ -506,24 +576,56 @@ pub(crate) async fn pull_component_bytes(
         // return at all, is in the key. The credentials above all: a result one
         // caller was authorised to fetch must never answer a caller who was not.
         let key = PullKey {
-            reference: reference.to_string(),
-            auth: AuthId::of(&auth),
-            insecure: config.insecure,
-            cache_dir: config.cache_dir.clone(),
+            artifact: ArtifactKey::new(reference, &auth, config.insecure, trust.id),
             pull_policy: pull_policy.clone(),
             timeout: config.timeout,
-            trust: trust.id,
+            max_component_size_bytes: config.effective_max_component_size_bytes(),
         };
+        let reuse = pull_policy != OciPullPolicy::Always;
         let pulled = pull_coalescer()
-            .run_with_reuse(key, pull_policy != OciPullPolicy::Always, || {
-                Box::pin(pull_uncoalesced(
+            .run((Identity(Arc::clone(&cache)), key.clone()), || async {
+                // Completed-pull reuse only saves registry work. A backend
+                // that cannot serve or keep it costs that work, not the pull.
+                if reuse {
+                    match cache.oci_get_pull(&key).await {
+                        Ok(Some(pulled))
+                            if pulled.bytes.len() as u64 <= key.max_component_size_bytes =>
+                        {
+                            return Ok(pulled);
+                        }
+                        Ok(Some(pulled)) => warn!(
+                            size = pulled.bytes.len(),
+                            max_size = key.max_component_size_bytes,
+                            "completed pull cache returned a component over the size limit; ignoring it"
+                        ),
+                        Ok(None) => {}
+                        Err(error) => warn!(
+                            error = format!("{error:#}"),
+                            "completed pull cache lookup failed; pulling instead"
+                        ),
+                    }
+                }
+                let pulled = Box::pin(pull_uncoalesced(
                     reference,
                     &reference_parsed,
                     &config,
                     &auth,
                     &pull_policy,
                     &trust,
+                    cache.as_ref(),
+                    &key.artifact,
                 ))
+                .await?;
+                if reuse {
+                    // The pull is done: keeping it must not delay or fail it.
+                    let write = {
+                        let (cache, key, pulled) =
+                            (Arc::clone(&cache), key.clone(), Arc::clone(&pulled));
+                        async move { cache.oci_put_pull(&key, pulled).await }
+                    };
+                    crate::cache::publish("oci", "completed pull", write).await;
+                }
+                Ok(pulled)
             })
             .await?;
         Ok((pulled.bytes.clone(), pulled.digest.clone()))
@@ -546,40 +648,15 @@ async fn with_pull_timeout<T>(
     }
 }
 
-/// What one pull produced, shared by every caller it answered.
-struct Pulled {
-    bytes: bytes::Bytes,
-    digest: String,
-}
-
-/// How long a finished pull answers identical requests: long enough to fold a
-/// burst of starts of one image into one pull, short enough that a re-pushed
-/// tag is seen almost at once.
-const PULL_REUSE: Duration = Duration::from_secs(5);
-
-/// The longest a pull still in flight is joined by identical requests. Past it
-/// a new caller starts its own pull rather than wait on one that may be stuck.
+/// The longest a pull in flight is joined by identical requests.
 const PULL_JOIN: Duration = Duration::from_secs(600);
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct PullKey {
-    reference: String,
-    auth: AuthId,
-    insecure: bool,
-    cache_dir: Option<PathBuf>,
-    pull_policy: OciPullPolicy,
-    /// A caller joining a pull waits as long as that pull is allowed to take,
-    /// so callers that set different timeouts must not wait on each other.
-    timeout: Option<Duration>,
-    trust: TrustId,
-}
 
 /// Which credentials a pull or a client uses, without holding the secret.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct AuthId([u8; 32]);
+pub(crate) struct AuthId(pub(crate) [u8; 32]);
 
 impl AuthId {
-    fn of(auth: &RegistryAuth) -> Self {
+    pub(crate) fn of(auth: &RegistryAuth) -> Self {
         let mut hasher = Sha256::new();
         // Length-prefixed, so no two different credentials hash the same bytes.
         let mut field = |bytes: &[u8]| {
@@ -602,33 +679,10 @@ impl AuthId {
     }
 }
 
-fn pull_coalescer() -> &'static Coalescer<PullKey, Arc<Pulled>> {
-    static PULLS: OnceLock<Coalescer<PullKey, Arc<Pulled>>> = OnceLock::new();
-    // Bounded by the bytes finished pulls hold, not their count: each keeps
-    // its whole component for the reuse window, and a burst of large images
-    // would otherwise all stay resident. Pulls in flight are not counted and
-    // never refused: they hold only what their callers are waiting on.
-    PULLS.get_or_init(|| {
-        Coalescer::with_min_weight(
-            PULL_REUSE_BYTES,
-            PULL_JOIN,
-            PULL_REUSE,
-            PULL_ENTRY_WEIGHT,
-            |pulled| {
-                u32::try_from(pulled.bytes.len())
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(PULL_ENTRY_WEIGHT)
-            },
-        )
-    })
+fn pull_coalescer() -> &'static Coalescer<(Identity, PullKey), Arc<Pulled>> {
+    static PULLS: OnceLock<Coalescer<(Identity, PullKey), Arc<Pulled>>> = OnceLock::new();
+    PULLS.get_or_init(|| Coalescer::flights(PULL_JOIN))
 }
-
-/// The most component bytes finished pulls hold for reuse at once.
-const PULL_REUSE_BYTES: u64 = 256 * 1024 * 1024;
-/// Account for keys and bookkeeping even when a result holds few bytes.
-/// This also limits the cache to about 16k small results. Moka's
-/// maintenance is eventual; this is a retention target, not a strict RSS cap.
-const PULL_ENTRY_WEIGHT: u32 = 16 * 1024;
 
 /// Bound synchronous client and trust-store work without blocking Tokio's
 /// worker threads. A cancelled caller does not release a running task's permit.
@@ -662,6 +716,7 @@ async fn blocking_on<T: Send + 'static>(
 
 /// One pull as [`pull_component`] documents it, with nothing shared but the
 /// client.
+#[allow(clippy::too_many_arguments)]
 async fn pull_uncoalesced(
     reference: &str,
     reference_parsed: &Reference,
@@ -669,116 +724,199 @@ async fn pull_uncoalesced(
     auth: &RegistryAuth,
     pull_policy: &OciPullPolicy,
     trust: &TrustSnapshot,
+    cache: &dyn OciCache,
+    key: &ArtifactKey,
 ) -> Result<Arc<Pulled>> {
-    // Initialize cache manager
-    let cache_manager = match &config.cache_dir {
-        Some(dir) => Some(
-            CacheManager::open(dir.clone(), auth, config.insecure, trust.id)
-                .await
-                .context("failed to open the OCI cache")?,
-        ),
-        None => None,
-    };
-    if let Some(cache_manager) = &cache_manager {
-        // Check cache first
-        if *pull_policy != OciPullPolicy::Always && cache_manager.is_cached(reference).await {
-            debug!("Found cached artifact");
-            let (component_data, digest) = cache_manager.read_cached(reference).await?;
-
-            // Never explicitly requests offline reuse. The cache key covers
-            // configured extra roots, but cannot encode all native trust-store
-            // policies or changes to the registry's authorization decisions.
-            // Entries are shared by user, so the password must be the one the
-            // registry last accepted for this entry.
-            if *pull_policy == OciPullPolicy::Never {
-                if !cache_manager.credential_matches(reference).await {
-                    bail!(
-                        "component is cached for this user under other credentials, and pull \
-                         policy 'Never' cannot check these with the registry; pull it once \
-                         with another policy"
+    // A cache shared with a host that allows more must not let this one load
+    // past its own limit, so a larger entry is a miss: `IfNotPresent` asks the
+    // registry, which may now serve a version that fits.
+    let max_size = config.effective_max_component_size_bytes();
+    if *pull_policy != OciPullPolicy::Always
+        && let Some(entry) = cache
+            .oci_get_artifact_within(key, max_size)
+            .await
+            .context("OCI artifact cache lookup failed")?
+            .filter(|entry| {
+                let fits = entry.artifact.bytes.len() as u64 <= max_size;
+                if !fits {
+                    warn!(
+                        size = entry.artifact.bytes.len(),
+                        max_size,
+                        "OCI artifact cache returned a component over the size limit; ignoring it"
                     );
                 }
-                return Ok(Arc::new(Pulled {
-                    bytes: component_data.into(),
-                    digest,
-                }));
+                fits
+            })
+    {
+        if *pull_policy == OciPullPolicy::Never {
+            if !entry.credentials_match {
+                bail!(
+                    "component is cached for this user under other credentials, and pull policy 'Never' cannot check these with the registry; pull it once with another policy"
+                );
             }
-
-            // Even a pinned digest must pass the caller's current registry
-            // authorization and TLS policy before a disk entry can be reused.
-            let fetched_digest = pull_client(reference_parsed, config.insecure, auth, trust)
-                .await?
-                .fetch_manifest_digest(reference_parsed, auth)
-                .await?;
-
-            if digest == fetched_digest {
-                // The registry has just accepted these credentials, e.g. a
-                // rotated password: let Never reuse the entry with them.
-                if !cache_manager.credential_matches(reference).await
-                    && let Err(error) = cache_manager.record_credential(reference).await
-                {
-                    warn!(%error, "failed to record revalidated OCI cache credentials");
-                }
-                return Ok(Arc::new(Pulled {
-                    bytes: component_data.into(),
-                    digest,
-                }));
-            }
-
-            debug!("Cached artifact expired; pulling new component version");
+            return Ok(Arc::new(entry.artifact));
         }
+        let fetched_digest = pull_client(reference_parsed, config.insecure, auth, trust)
+            .await?
+            .fetch_manifest_digest(reference_parsed, auth)
+            .await?;
+        if entry.artifact.digest == fetched_digest {
+            if !entry.credentials_match
+                && let Err(error) = cache.oci_record_credentials(key).await
+            {
+                warn!(%error, "failed to record revalidated OCI cache credentials");
+            }
+            return Ok(Arc::new(entry.artifact));
+        }
+        debug!("Cached artifact expired; pulling new component version");
     }
 
     if *pull_policy == OciPullPolicy::Never {
-        bail!("component not found in cache and pull policy is 'Never'");
+        bail!(
+            "component not found in cache within the {max_size}-byte component size limit, \
+             and pull policy is 'Never'"
+        );
     }
 
     let client = pull_client(reference_parsed, config.insecure, auth, trust).await?;
 
-    // Pull the component using oci-client. Boxed: its future is large, and
-    // would otherwise sit inline in the coalesced pull's.
-    let pull_future = Box::pin(client.pull(
+    // Boxed: its future is large, and would otherwise sit inline in the
+    // coalesced pull's.
+    let (component_data, digest) = Box::pin(pull_component_layer(
+        &client,
         reference_parsed,
         auth,
-        vec![
-            WASM_LAYER_MEDIA_TYPE,
-            #[allow(deprecated)]
-            WASMCLOUD_MEDIA_TYPE,
-        ],
-    ));
-
-    let image_data = pull_future
-        .await
-        .with_context(|| format!("failed to pull component from {reference}"))?;
-
-    // Extract the component bytes from the first layer
-    let component_data = image_data
-        .layers
-        .first()
-        .ok_or_else(|| anyhow!("no layers found in pulled artifact"))?
-        .data
-        .clone();
-    let digest = image_data
-        .digest
-        .ok_or_else(|| anyhow!("no digest found in pulled artifact"))?;
+        max_size,
+    ))
+    .await
+    .with_context(|| format!("failed to pull component from {reference}"))?;
 
     // Validate that it's a valid WebAssembly component
     validate_component(&component_data)
         .await
         .with_context(|| "pulled artifact is not a valid WebAssembly component")?;
 
-    // Cache the component with its digest
-    if let Some(cache_manager) = &cache_manager {
-        cache_manager
-            .write_to_cache(reference, &component_data, &digest)
-            .await
-            .with_context(|| "failed to cache component")?;
-    }
-
-    Ok(Arc::new(Pulled {
+    let pulled = Arc::new(Pulled {
         bytes: component_data,
         digest,
-    }))
+    });
+    cache
+        .oci_put_artifact(key, &pulled)
+        .await
+        .context("failed to cache component")?;
+    Ok(pulled)
+}
+
+/// Fetch the manifest and only the component layer, with no more than
+/// `max_size` bytes of it in memory.
+///
+/// `Client::pull` would also download the config and every other layer, each
+/// into a buffer that grows for as long as the registry keeps sending. The
+/// digests are checked the same way: the manifest against the reference and
+/// the `Docker-Content-Digest` header, the layer as it streams in.
+async fn pull_component_layer(
+    client: &Client,
+    reference: &Reference,
+    auth: &RegistryAuth,
+    max_size: u64,
+) -> Result<(bytes::Bytes, String)> {
+    #[allow(deprecated)]
+    const ACCEPTED: [&str; 2] = [WASM_LAYER_MEDIA_TYPE, WASMCLOUD_MEDIA_TYPE];
+
+    let (manifest, digest) = client.pull_image_manifest(reference, auth).await?;
+    // The same rule `Client::pull` applies: an artifact with any other kind of
+    // layer is not a component image.
+    if let Some(layer) = manifest
+        .layers
+        .iter()
+        .find(|layer| !ACCEPTED.contains(&layer.media_type.as_str()))
+    {
+        bail!("incompatible layer media type: {}", layer.media_type);
+    }
+    let layer = manifest
+        .layers
+        .first()
+        .ok_or_else(|| anyhow!("no layers found in pulled artifact"))?;
+    let declared = u64::try_from(layer.size)
+        .map_err(|_| anyhow!("component layer declares a negative size ({})", layer.size))?;
+    if declared > max_size {
+        bail!(
+            "component layer declares {declared} bytes, over the {max_size}-byte limit \
+             (raise the component size limit to pull it)"
+        );
+    }
+    let declared =
+        usize::try_from(declared).context("component layer is too large for this platform")?;
+
+    let mut out = BoundedBuffer::with_limit(declared);
+    client.pull_blob(reference, layer, &mut out).await?;
+    Ok((out.data.into(), digest))
+}
+
+/// An in-memory writer that refuses to grow past `limit` bytes.
+///
+/// It is given the layer's declared size, which the manifest digest vouches
+/// for: a registry that sends more than it declared is cut off there rather
+/// than when its digest finally fails to match.
+///
+/// The declared size is only a claim until the bytes arrive, so the buffer
+/// starts at no more than [`BOUNDED_BUFFER_INITIAL_CAPACITY`] and grows with
+/// what is actually received. Growth that cannot be allocated fails the pull
+/// instead of aborting the host.
+struct BoundedBuffer {
+    data: Vec<u8>,
+    limit: usize,
+}
+
+/// The most a pull reserves before any of its layer has arrived. Most
+/// components fit, so they are still never copied while the buffer grows.
+const BOUNDED_BUFFER_INITIAL_CAPACITY: usize = 8 * 1024 * 1024;
+
+impl BoundedBuffer {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(limit.min(BOUNDED_BUFFER_INITIAL_CAPACITY)),
+            limit,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedBuffer {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if buf.len() > this.limit - this.data.len() {
+            return std::task::Poll::Ready(Err(std::io::Error::other(format!(
+                "component layer is larger than the {} bytes its manifest declares",
+                this.limit
+            ))));
+        }
+
+        if let Err(error) = this.data.try_reserve(buf.len()) {
+            return std::task::Poll::Ready(Err(std::io::Error::other(format!(
+                "cannot allocate memory for the component layer: {error}"
+            ))));
+        }
+        this.data.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 /// Push a WebAssembly component to an OCI registry
@@ -837,9 +975,10 @@ pub async fn push_component(
         .with_context(|| "component data is not a valid WebAssembly component")?;
 
     // Setup credential resolver
+    let cache = config.effective_cache();
     let credential_resolver = CredentialResolver::new(config.credentials);
     let auth = credential_resolver
-        .resolve_credentials(reference_parsed.registry())
+        .resolve_credentials(reference_parsed.registry(), Arc::clone(&cache))
         .await;
 
     // Use one trust snapshot for the client and any disk entry it publishes.
@@ -850,6 +989,8 @@ pub async fn push_component(
     let (wasm_config, image_layer) = WasmConfig::from_raw_component(component_data.to_vec(), None)
         .with_context(|| "failed to create WebAssembly configuration from component")?;
 
+    // The layer owns the one copy made of the component.
+    let component = image_layer.data.clone();
     let layers = vec![image_layer];
     let config_obj = wasm_config
         .to_config()
@@ -896,7 +1037,8 @@ pub async fn push_component(
     // Push the component
     let push_future = client.push(&reference_parsed, &layers, config_obj, &auth, manifest);
 
-    // Apply timeout if configured, otherwise just await the push
+    // The timeout bounds the push alone. Once the registry has accepted it,
+    // a slow digest fetch or cache write must not report the push as timed out.
     let push_result = if let Some(timeout) = config.timeout {
         tokio::time::timeout(timeout, push_future)
             .await
@@ -919,16 +1061,16 @@ pub async fn push_component(
             .await
             .with_context(|| format!("failed to fetch manifest digest for {reference}"))?
     };
-    // Cache the pushed component with its digest
-    if let Some(cache_dir) = config.cache_dir {
-        let cache_manager = CacheManager::open(cache_dir, &auth, config.insecure, trust.id)
-            .await
-            .context("failed to open the OCI cache")?;
-        cache_manager
-            .write_to_cache(reference, component_data, &digest)
-            .await
-            .with_context(|| "failed to cache pushed component")?;
-    }
+    cache
+        .oci_put_artifact(
+            &ArtifactKey::new(reference, &auth, config.insecure, trust.id),
+            &Pulled {
+                bytes: component,
+                digest: digest.clone(),
+            },
+        )
+        .await
+        .context("failed to cache pushed component")?;
 
     Ok(digest)
 }
@@ -973,6 +1115,187 @@ pub async fn cleanup_cache(cache_dir: impl AsRef<Path>, age: Duration) -> Result
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_debug_redacts_the_password() {
+        let password = rand::random::<u128>().to_string();
+        let config = OciConfig::new_with_credentials("registry-user", password.clone());
+        for output in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(output.contains("registry-user"));
+            assert!(output.contains("[REDACTED]"));
+            assert!(!output.contains(&password));
+        }
+        assert!(format!("{:?}", OciConfig::default()).contains("credentials: None"));
+    }
+
+    /// A registry serving `image`, and a config that pulls from it over HTTP
+    /// with the credentials it accepts.
+    async fn serving(image: test_registry::Image) -> (test_registry::Registry, OciConfig) {
+        let registry = test_registry::Registry::start().await;
+        *registry.image.write().unwrap() = image;
+        let config = OciConfig {
+            credentials: Some(("user".into(), "secret".into())),
+            insecure: true,
+            timeout: Some(Duration::from_secs(30)),
+            ..Default::default()
+        };
+        (registry, config)
+    }
+
+    fn component() -> Vec<u8> {
+        wat::parse_str("(component)").unwrap()
+    }
+
+    fn blob_requests(registry: &test_registry::Registry) -> Vec<String> {
+        let paths = registry.paths.lock().unwrap();
+        paths
+            .iter()
+            .filter(|p| p.contains("/blobs/"))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_layer_declared_over_the_limit_is_refused_before_download() {
+        let (registry, config) = serving(test_registry::Image::build(
+            component(),
+            Some(1 << 40),
+            Vec::new(),
+        ))
+        .await;
+        let err = pull_component(&registry.reference(), config, OciPullPolicy::Always)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("over the"), "{err:#}");
+        assert_eq!(blob_requests(&registry), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn the_limit_is_configurable() {
+        let wasm = component();
+        let limit = wasm.len() as u64 - 1;
+        let (registry, config) = serving(test_registry::Image::build(wasm, None, Vec::new())).await;
+        let err = pull_component(
+            &registry.reference(),
+            config.clone().with_max_component_size_bytes(limit),
+            OciPullPolicy::Always,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("over the"), "{err:#}");
+        assert_eq!(blob_requests(&registry), Vec::<String>::new());
+
+        pull_component(&registry.reference(), config, OciPullPolicy::Always)
+            .await
+            .expect("the default limit admits it");
+    }
+
+    #[tokio::test]
+    async fn a_layer_larger_than_declared_is_cut_off() {
+        let wasm = component();
+        let declared = wasm.len() as i64 - 1;
+        let (registry, config) = serving(test_registry::Image::build(
+            wasm,
+            Some(declared),
+            Vec::new(),
+        ))
+        .await;
+        let err = pull_component(&registry.reference(), config, OciPullPolicy::Always)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("larger than the"), "{err:#}");
+    }
+
+    #[test]
+    fn the_declared_size_is_not_reserved_up_front() {
+        let buffer = BoundedBuffer::with_limit(usize::MAX);
+        assert!(
+            buffer.data.capacity() <= BOUNDED_BUFFER_INITIAL_CAPACITY,
+            "{}",
+            buffer.data.capacity()
+        );
+
+        let small = BoundedBuffer::with_limit(16);
+        assert!(small.data.capacity() >= 16, "{}", small.data.capacity());
+    }
+
+    #[tokio::test]
+    async fn a_layer_declaring_more_than_memory_is_not_reserved() {
+        let wasm = component();
+        let (registry, config) = serving(test_registry::Image::build(
+            wasm.clone(),
+            Some(1 << 62),
+            Vec::new(),
+        ))
+        .await;
+        let (bytes, _) = pull_component(
+            &registry.reference(),
+            config.with_max_component_size_bytes(u64::MAX),
+            OciPullPolicy::Always,
+        )
+        .await
+        .expect("only the bytes that arrive are held");
+        assert_eq!(bytes, wasm);
+    }
+
+    #[tokio::test]
+    async fn a_negative_declared_size_is_refused() {
+        let (registry, config) = serving(test_registry::Image::build(
+            component(),
+            Some(-1),
+            Vec::new(),
+        ))
+        .await;
+        let err = pull_component(&registry.reference(), config, OciPullPolicy::Always)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("negative size"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn only_the_component_layer_is_downloaded() {
+        let wasm = component();
+        let (registry, config) = serving(test_registry::Image::build(
+            wasm.clone(),
+            None,
+            vec![b"second layer".to_vec(), b"third layer".to_vec()],
+        ))
+        .await;
+        let (bytes, _) = pull_component(&registry.reference(), config, OciPullPolicy::Always)
+            .await
+            .unwrap();
+        assert_eq!(bytes, wasm);
+        let image = registry.image.read().unwrap();
+        let blobs = blob_requests(&registry);
+        assert_eq!(blobs.len(), 1, "{blobs:?}");
+        assert!(blobs[0].ends_with(image.wasm_digest()), "{blobs:?}");
+        for extra in image.extra_layer_digests() {
+            assert!(!blobs.iter().any(|b| b.ends_with(&extra)), "{blobs:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bounded_pull_round_trips_through_the_cache() {
+        let wasm = component();
+        let cache = tempfile::TempDir::new().unwrap();
+        let (registry, mut config) =
+            serving(test_registry::Image::build(wasm.clone(), None, Vec::new())).await;
+        config.cache_dir = Some(cache.path().to_path_buf());
+        let (pulled, digest) =
+            pull_component(&registry.reference(), config.clone(), OciPullPolicy::Always)
+                .await
+                .unwrap();
+        assert_eq!(pulled, wasm);
+        // Offline: only the cache entry written above can answer.
+        registry
+            .unavailable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (cached, cached_digest) =
+            pull_component(&registry.reference(), config, OciPullPolicy::Never)
+                .await
+                .unwrap();
+        assert_eq!((cached, cached_digest), (wasm, digest));
+    }
 
     #[test]
     fn reference_validation_preserves_valid_references() {
@@ -1045,14 +1368,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_and_oversized_pulls_have_bounded_retention() {
-        let cache: Coalescer<String, u32> = Coalescer::with_min_weight(
-            16 * u64::from(PULL_ENTRY_WEIGHT),
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            PULL_ENTRY_WEIGHT,
-            |size| *size,
-        );
+    async fn failed_pulls_release_their_flights() {
+        let cache: Coalescer<String, u32> = Coalescer::flights(Duration::from_secs(60));
         for index in 0..256 {
             assert!(
                 cache
@@ -1063,110 +1380,12 @@ mod tests {
                     .is_err()
             );
         }
-        cache.finished.run_pending_tasks();
-        assert_eq!(cache.finished.entry_count(), 0);
         assert_eq!(cache.in_flight_count(), 0);
-        assert_eq!(
-            cache
-                .run("oversized".into(), || async { Ok(u32::MAX) })
-                .await
-                .unwrap(),
-            u32::MAX
-        );
-        cache.finished.run_pending_tasks();
-        assert!(!cache.finished.contains_key("oversized"));
-        assert_eq!(cache.in_flight_count(), 0);
-    }
-
-    /// Requests in flight are never refused for space: a full reuse cache,
-    /// here one too small to hold any result, must not stop coalescing.
-    #[tokio::test]
-    async fn a_full_reuse_cache_still_coalesces() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let coalescer: Coalescer<&str, u32> =
-            Coalescer::new(1, Duration::from_secs(60), Duration::from_secs(60), |_| {
-                u32::MAX
-            });
-        let runs = AtomicUsize::new(0);
-        let (open, gate) = tokio::sync::watch::channel(false);
-        let work = || async {
-            runs.fetch_add(1, Ordering::SeqCst);
-            gate.clone().wait_for(|open| *open).await.unwrap();
-            Ok(1)
-        };
-        let (a, b, c, ()) = tokio::join!(
-            coalescer.run("ref", work),
-            coalescer.run("ref", work),
-            coalescer.run("ref", work),
-            open_once(|| coalescer.waiters(&"ref") == 3, &open),
-        );
-        assert_eq!((a.unwrap(), b.unwrap(), c.unwrap()), (1, 1, 1));
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn credential_misses_coalesce_without_blocking_the_runtime() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let cache: &'static Coalescer<String, RegistryAuth> = Box::leak(Box::new(Coalescer::new(
-            16,
-            Duration::from_secs(60),
-            Duration::from_secs(60),
-            |_| 1,
-        )));
-        let runs = Arc::new(AtomicUsize::new(0));
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let first = tokio::spawn(cached_credentials(cache, "registry".into(), {
-            let runs = Arc::clone(&runs);
-            move || {
-                runs.fetch_add(1, Ordering::SeqCst);
-                let _ = started.send(());
-                wait.recv_timeout(Duration::from_secs(2))?;
-                Ok(RegistryAuth::Basic("user".into(), "secret".into()))
-            }
-        }));
-        ready.await.unwrap();
-        let second = tokio::spawn(cached_credentials(cache, "registry".into(), {
-            let runs = Arc::clone(&runs);
-            move || {
-                runs.fetch_add(1, Ordering::SeqCst);
-                Ok(RegistryAuth::Anonymous)
-            }
-        }));
-        // On a current-thread runtime the second caller cannot join while the
-        // helper blocks, unless the helper runs on the bounded blocking pool.
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while cache.waiters(&"registry".to_string()) < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the second caller joins while the helper blocks");
-        release.send(()).unwrap();
-        let expected = AuthId::of(&first.await.unwrap().unwrap());
-        assert!(expected == AuthId::of(&second.await.unwrap().unwrap()));
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-
-        assert!(
-            cached_credentials(cache, "broken".into(), || bail!("bad config"))
-                .await
-                .is_err()
-        );
-        assert!(
-            cached_credentials(cache, "broken".into(), || Ok(RegistryAuth::Anonymous))
-                .await
-                .is_ok()
-        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_cancelled_leader_does_not_extend_the_waiters_deadline() {
-        let coalescer = Arc::new(Coalescer::<&str, u32>::new(
-            16,
-            Duration::from_secs(60),
-            Duration::from_secs(5),
-            |_| 1,
-        ));
+        let coalescer = Arc::new(Coalescer::<&str, u32>::flights(Duration::from_secs(60)));
         let deadline = Some(Duration::from_secs(30));
         let began = tokio::time::Instant::now();
         let leader = tokio::spawn({
@@ -1191,7 +1410,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_pulls_share_active_work_but_never_completed_results() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let coalescer = Coalescer::new(16, Duration::from_secs(60), Duration::from_secs(60), |_| 1);
+        let coalescer = Coalescer::flights(Duration::from_secs(60));
         let runs = AtomicUsize::new(0);
         let (open, gate) = tokio::sync::watch::channel(false);
         let work = || async {
@@ -1200,19 +1419,13 @@ mod tests {
             Ok(value)
         };
         let (a, b, ()) = tokio::join!(
-            coalescer.run_with_reuse("ref", false, work),
-            coalescer.run_with_reuse("ref", false, work),
+            coalescer.run("ref", work),
+            coalescer.run("ref", work),
             open_once(|| coalescer.waiters(&"ref") == 2, &open),
         );
         assert_eq!(a.unwrap(), 0);
         assert_eq!(b.unwrap(), 0);
-        assert_eq!(
-            coalescer.run_with_reuse("ref", false, work).await.unwrap(),
-            1
-        );
-        // Nothing could reuse an `Always` result, so none is kept.
-        coalescer.finished.run_pending_tasks();
-        assert_eq!(coalescer.finished.entry_count(), 0);
+        assert_eq!(coalescer.run("ref", work).await.unwrap(), 1);
         assert_eq!(coalescer.in_flight_count(), 0);
     }
     use tempfile::TempDir;
@@ -1223,8 +1436,7 @@ mod tests {
     async fn concurrent_identical_pulls_run_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let coalescer: Coalescer<&str, u32> =
-            Coalescer::new(16, Duration::from_secs(60), Duration::from_secs(60), |_| 1);
+        let coalescer: Coalescer<&str, u32> = Coalescer::flights(Duration::from_secs(60));
         let runs = AtomicUsize::new(0);
         let (open, gate) = tokio::sync::watch::channel(false);
         let work = |value| {
@@ -1250,29 +1462,11 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
-    /// Finished results are bounded by their weight, not their count, so a
-    /// burst of large pulls cannot all stay resident for the reuse window.
-    #[tokio::test]
-    async fn finished_results_are_bounded_by_weight() {
-        let coalescer: Coalescer<&str, u32> =
-            Coalescer::new(10, Duration::from_secs(60), Duration::from_secs(60), |v| *v);
-        for key in ["a", "b", "c"] {
-            assert_eq!(coalescer.run(key, || async { Ok(8) }).await.unwrap(), 8);
-        }
-        coalescer.finished.run_pending_tasks();
-        assert!(
-            coalescer.finished.weighted_size() <= 10,
-            "three results of 8 cannot all fit in 10: {}",
-            coalescer.finished.weighted_size()
-        );
-    }
-
     /// Every caller sharing a failure gets its whole chain, not just the top
     /// message: the cause underneath is usually the part worth reading.
     #[tokio::test]
     async fn a_shared_failure_keeps_its_chain() {
-        let coalescer: Coalescer<&str, u32> =
-            Coalescer::new(16, Duration::from_secs(60), Duration::from_secs(60), |_| 1);
+        let coalescer: Coalescer<&str, u32> = Coalescer::flights(Duration::from_secs(60));
         let err = coalescer
             .run("ref", || async {
                 Err(anyhow!("certificate not trusted").context("pulling ref"))
@@ -1287,8 +1481,7 @@ mod tests {
     /// retry in turn, but the next request after it tries again at once.
     #[tokio::test]
     async fn a_failed_pull_answers_only_its_waiters() {
-        let coalescer: Coalescer<&str, u32> =
-            Coalescer::new(16, Duration::from_secs(60), Duration::from_secs(60), |_| 1);
+        let coalescer: Coalescer<&str, u32> = Coalescer::flights(Duration::from_secs(60));
 
         let (open, gate) = tokio::sync::watch::channel(false);
         let (a, b, ()) = tokio::join!(

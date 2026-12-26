@@ -23,6 +23,9 @@
 //! Requires Docker (NATS) or `NATS_URL`; marked `#[ignore]`, run with
 //! `cargo test --include-ignored`. A local server exercises the same cases.
 
+// Like the library: the coverage nightly needs more depth to prove the large
+// `start` handler future `Send`.
+#![cfg_attr(coverage_nightly, recursion_limit = "256")]
 #![cfg(feature = "washlet")]
 
 use std::pin::Pin;
@@ -127,6 +130,7 @@ struct TestHarnessBuilder {
     ingress: bool,
     #[cfg_attr(not(feature = "wasi-config"), allow(dead_code))]
     config_plugin: bool,
+    handler: Option<Arc<dyn HostCommandHandler>>,
 }
 
 impl TestHarnessBuilder {
@@ -137,6 +141,11 @@ impl TestHarnessBuilder {
 
     fn with_max_concurrent_starts(mut self, starts: usize) -> Self {
         self.max_concurrent_starts = Some(starts);
+        self
+    }
+
+    fn with_handler(mut self, handler: Arc<dyn HostCommandHandler>) -> Self {
+        self.handler = Some(handler);
         self
     }
 
@@ -172,6 +181,9 @@ impl TestHarnessBuilder {
         }
         if let Some(starts) = self.max_concurrent_starts {
             builder = builder.with_max_concurrent_starts(starts);
+        }
+        if let Some(handler) = self.handler {
+            builder = builder.with_handler(handler);
         }
         #[cfg(feature = "wasi-config")]
         if self.config_plugin {
@@ -405,12 +417,15 @@ fn empty_start_request(workload_id: &str) -> v2::WorkloadStartRequest {
     v2::WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Some(v2::Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "default".to_string(),
             name: "washlet-api-e2e".to_string(),
             annotations: Default::default(),
             service: None,
             wit_world: None,
             volumes: vec![],
+            identity: None,
         }),
     }
 }
@@ -487,6 +502,8 @@ async fn check_attached_control(
     host.workload_start(wash_runtime::types::WorkloadStartRequest {
         workload_id: "local-1".into(),
         workload: wash_runtime::types::Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "default".into(),
             name: "local".into(),
             annotations: Default::default(),
@@ -746,6 +763,8 @@ async fn attached_control_reports_an_aborted_native_start_and_preserves_local_wo
     host.workload_start(wash_runtime::types::WorkloadStartRequest {
         workload_id: "local".into(),
         workload: wash_runtime::types::Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "default".into(),
             name: "local".into(),
             annotations: Default::default(),
@@ -1782,4 +1801,23 @@ async fn a_handler_panic_during_the_real_drain_is_reported() -> Result<()> {
     assert!(error.to_string().contains("command task failed"));
     assert_eq!(host.heartbeat().await?.id, host.id());
     host.stop().await
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (NATS) or NATS_URL"]
+async fn a_cluster_host_routes_commands_through_its_handler() -> Result<()> {
+    let harness = TestHarness::builder()
+        .with_handler(Arc::new(AttachedPolicy))
+        .start()
+        .await?;
+    let denied = harness.start(&empty_start_request("denied")).await?;
+    assert_eq!(denied.message, "admission denied");
+    let started = harness.start(&empty_start_request("owned-1")).await?;
+    assert_eq!(
+        started.workload_state(),
+        v2::WorkloadState::Running,
+        "{}",
+        started.message
+    );
+    harness.shutdown().await
 }

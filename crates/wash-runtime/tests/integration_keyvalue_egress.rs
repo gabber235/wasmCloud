@@ -46,16 +46,13 @@ const MULTIPLEXED_KEYVALUE_ID: &str = "wasi-keyvalue-multiplexed";
 /// fixture's isolation check holds on one server.
 fn redis_store(name: &str, url: &str) -> WitInterface {
     WitInterface {
-        namespace: "wasi".to_string(),
-        package: "keyvalue".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
         config: wash_runtime::wit::Config::from_iter([
             ("backend".to_string(), "redis".to_string()),
             ("url".to_string(), url.to_string()),
             ("prefix".to_string(), name.to_string()),
         ]),
         name: Some(name.to_string()),
+        ..WitInterface::from("wasi:keyvalue/store@0.2.0-draft")
     }
 }
 
@@ -96,6 +93,8 @@ fn start_request(url: &str) -> WorkloadStartRequest {
     WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "keyvalue-egress".to_string(),
             annotations: HashMap::new(),

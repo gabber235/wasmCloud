@@ -9,6 +9,7 @@ service WorkloadService {
   rpc WorkloadStart(WorkloadStartRequest) returns (WorkloadStartResponse);
   rpc WorkloadStatus(WorkloadStatusRequest) returns (WorkloadStatusResponse);
   rpc WorkloadStop(WorkloadStopRequest) returns (WorkloadStopResponse);
+  rpc WorkloadIdentityRenew(WorkloadIdentityRenewRequest) returns (WorkloadIdentityRenewResponse);
 }
 
 message WorkloadStartRequest {
@@ -40,4 +41,26 @@ message WorkloadStopRequest {
 
 message WorkloadStopResponse {
   WorkloadStatus workload_status = 1;
+}
+
+// Replace a running workload's scheduling lease. Hosts with a lease verifier
+// authenticate the signature and claims before changing any stored state.
+// Renewals must have a higher signed seq and cannot shorten the current lease.
+// Legacy unsigned leases require the host's explicit migration setting when a
+// verifier is configured.
+message WorkloadIdentityRenewRequest {
+  string workload_id = 1;
+  bytes scheduling_lease = 2;
+  // In seconds since the Unix epoch.
+  int64 scheduling_lease_expires_at = 3;
+  // The WorkloadIdentity.identity_ref the workload started with, so a renewal
+  // meant for another identity under the same workload_id is refused.
+  string identity_ref = 4;
+  // Same compact JWS format as WorkloadIdentity.signed_lease.
+  bytes signed_lease = 5;
+}
+
+message WorkloadIdentityRenewResponse {
+  // Empty when the lease was replaced; otherwise why it was not.
+  string error = 1;
 }

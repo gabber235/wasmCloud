@@ -25,6 +25,7 @@ import (
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
+	"go.wasmcloud.dev/runtime-operator/v2/pkg/workloadidentity"
 )
 
 const (
@@ -50,7 +51,10 @@ type WorkloadDaemonSetReconciler struct {
 	OperatorNamespace string
 	// AllowSharedHosts has the same meaning as on WorkloadReconciler.
 	AllowSharedHosts bool
-	reconciler       condition.AnyConditionedReconciler
+	// IdentityLeases limits identity-bearing instances to hosts that verify
+	// its leases and act on its policies.
+	IdentityLeases *workloadidentity.Signer
+	reconciler     condition.AnyConditionedReconciler
 }
 
 func (r *WorkloadDaemonSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -178,13 +182,27 @@ func (r *WorkloadDaemonSetReconciler) resolveTemplate(
 	}
 
 	template := daemonSet.Spec.Template.DeepCopy()
-	if err := resolveArtifacts(ctx, r.Client, daemonSet.Namespace, template, daemonSet.Spec.Artifacts); err != nil {
+	if err := resolveDaemonSetTemplate(ctx, r.Client, daemonSet, template); err != nil {
 		return nil, "", err
+	}
+	return template, template.Hash(), nil
+}
+
+// resolveDaemonSetTemplate fills template, a copy of daemonSet's, as its
+// instances are made from it.
+func resolveDaemonSetTemplate(
+	ctx context.Context,
+	c client.Reader,
+	daemonSet *runtimev1alpha1.WorkloadDaemonSet,
+	template *runtimev1alpha1.WorkloadReplicaTemplate,
+) error {
+	if err := resolveArtifacts(ctx, c, daemonSet.Namespace, template, daemonSet.Spec.Artifacts); err != nil {
+		return err
 	}
 	if daemonSet.Spec.Kubernetes != nil {
 		template.Spec.Kubernetes = daemonSet.Spec.Kubernetes.DeepCopy()
 	}
-	return template, template.Hash(), nil
+	return nil
 }
 
 // syncHosts brings every desired Host to the current template, respecting the
@@ -336,7 +354,9 @@ func daemonSetWorkloadName(daemonSetName, hostID, templateHash string, slot int)
 // matchingHosts returns the schedulable Hosts that spec selects, keyed by
 // HostID with their last Ready transition, and the matching Hosts that are
 // not schedulable right now but still exist. Instances on a retained Host
-// are left alone.
+// are left alone. A Host lacking a feature spec uses matches neither: an
+// instance there would start without it. Nor does a Host holding one of the
+// template's published ports for its plugins: an instance there is refused.
 func (r *WorkloadDaemonSetReconciler) matchingHosts(ctx context.Context, namespace string, spec *runtimev1alpha1.WorkloadSpec) (map[string]time.Time, map[string]bool, error) {
 	environmentFilter, err := hostEnvironmentFilter(r.AllowSharedHosts, namespace, spec)
 	if err != nil {
@@ -356,14 +376,22 @@ func (r *WorkloadDaemonSetReconciler) matchingHosts(ctx context.Context, namespa
 		return nil, nil, err
 	}
 
+	features := requiredHostFeatures(r.IdentityLeases, namespace, spec)
 	desired := make(map[string]time.Time)
 	retained := make(map[string]bool)
 	for i := range hostList.Items {
 		host := &hostList.Items[i]
 		switch {
 		case host.HostID == "":
-		case isSchedulable(host):
+		case len(missingHostFeatures(host, features)) > 0:
+		// The host holds one of the template's published ports for a plugin
+		// or its own listener, so an instance there would be refused.
+		case hostReservesPublishedPort(host, spec):
+		case isSchedulable(host) && supportsIdentity(host, spec, r.IdentityLeases != nil):
 			desired[host.HostID] = host.Status.GetCondition(condition.TypeReady).LastTransitionTime.Time
+		// A host that would ignore the template's identityRef gets no
+		// instances, and loses any it has.
+		case isSchedulable(host):
 		case host.DeletionTimestamp.IsZero():
 			retained[host.HostID] = true
 		}
@@ -445,6 +473,7 @@ func (r *WorkloadDaemonSetReconciler) createWorkload(
 
 	workload := &runtimev1alpha1.Workload{
 		ObjectMeta: metav1.ObjectMeta{
+			Finalizers:  []string{workloadFinalizerName},
 			Name:        name,
 			Namespace:   daemonSet.Namespace,
 			Labels:      workloadLabels,
@@ -651,6 +680,8 @@ var hostPlacementChanged = predicate.Funcs{
 		return isSchedulable(oldHost) != isSchedulable(newHost) ||
 			oldHost.HostID != newHost.HostID ||
 			oldHost.Environment != newHost.Environment ||
+			oldHost.Status.WorkloadIdentity != newHost.Status.WorkloadIdentity ||
+			!slices.Equal(oldHost.ReservedPorts, newHost.ReservedPorts) ||
 			!maps.Equal(oldHost.Labels, newHost.Labels)
 	},
 }
@@ -691,7 +722,7 @@ func (r *WorkloadDaemonSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&runtimev1alpha1.WorkloadDaemonSet{}).
-		Owns(&runtimev1alpha1.Workload{}).
+		Watches(&runtimev1alpha1.Workload{}, coalesce(handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &runtimev1alpha1.WorkloadDaemonSet{}, handler.OnlyControllerOwner())), builder.WithPredicates(childChanges())).
 		Watches(&runtimev1alpha1.Host{},
 			handler.EnqueueRequestsFromMapFunc(r.daemonSetsForHost),
 			builder.WithPredicates(hostPlacementChanged)).

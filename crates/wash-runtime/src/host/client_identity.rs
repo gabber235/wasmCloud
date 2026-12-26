@@ -3,6 +3,7 @@
 //! New connections use the latest valid credential. Existing connections keep
 //! their negotiated identity. Expired credentials are not presented.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -10,7 +11,7 @@ use anyhow::{Context as _, Result};
 use arc_swap::ArcSwapOption;
 use rustls::SignatureScheme;
 use rustls::client::ResolvesClientCert;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use tracing::{debug, error, warn};
 
@@ -66,6 +67,9 @@ impl Loaded {
 #[derive(Debug)]
 pub struct RotatingClientIdentity {
     current: ArcSwapOption<Loaded>,
+    /// Bumped each time the held credential is replaced or dropped; see
+    /// [`Self::rotation`].
+    rotation: AtomicU64,
     /// Throttles the refresh loop's expiry reports.
     last_report: Mutex<Option<Instant>>,
     /// Throttles handshake refusal reports.
@@ -80,29 +84,118 @@ impl RotatingClientIdentity {
         let loaded = Self::read(identity)?;
         Ok(Arc::new(Self {
             current: ArcSwapOption::from(Some(Arc::new(loaded))),
+            rotation: AtomicU64::new(0),
             last_report: Mutex::new(None),
             last_refusal: Mutex::new(None),
         }))
     }
 
+    /// Hold no credential until [`Self::install`] gives it one.
+    pub fn empty() -> Arc<Self> {
+        Arc::new(Self {
+            current: ArcSwapOption::empty(),
+            rotation: AtomicU64::new(0),
+            last_report: Mutex::new(None),
+            last_refusal: Mutex::new(None),
+        })
+    }
+
+    /// Replace the held credential with `certs` and `key`.
+    ///
+    /// Refused, keeping the current credential, when the chain is expired, not
+    /// yet valid, or not for `key`. Returns the chain's `notAfter`.
+    ///
+    /// `key` is borrowed so the caller can zeroize the only copy of it.
+    pub fn install(
+        &self,
+        certs: Vec<CertificateDer<'static>>,
+        key: &PrivateKeyDer<'_>,
+    ) -> Result<SystemTime> {
+        let loaded = Self::issued(certs, key)?;
+        let not_after = loaded.not_after;
+        self.replace(Some(Arc::new(loaded)));
+        Ok(not_after)
+    }
+
+    fn issued(certs: Vec<CertificateDer<'static>>, key: &PrivateKeyDer<'_>) -> Result<Loaded> {
+        crate::init_crypto();
+        let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(key)
+            .context("the issued credential's key is not usable")?;
+        Self::parts(certs, signing, &"the issued credential")
+    }
+
+    pub(super) fn issued_key(
+        certs: Vec<CertificateDer<'static>>,
+        key: &PrivateKeyDer<'_>,
+    ) -> Result<(Arc<CertifiedKey>, SystemTime)> {
+        let loaded = Self::issued(certs, key)?;
+        Ok((loaded.key, loaded.not_after))
+    }
+
+    /// The held credential, whether or not it has expired.
+    pub fn certified(&self) -> Option<Arc<CertifiedKey>> {
+        self.current
+            .load()
+            .as_ref()
+            .map(|loaded| Arc::clone(&loaded.key))
+    }
+
+    /// Drop the held credential, so none is presented.
+    pub fn clear(&self) {
+        self.replace(None);
+    }
+
+    /// Counts replacements of the held credential: [`Self::install`], a
+    /// [`Self::reload`] that changed it, and [`Self::clear`].
+    ///
+    /// A pool keyed on this stops handing out connections whose handshake
+    /// presented an earlier credential. It is read after the swap is
+    /// published, so a caller that sees a new value also sees the new
+    /// credential.
+    pub fn rotation(&self) -> u64 {
+        self.rotation.load(Ordering::Acquire)
+    }
+
+    fn replace(&self, loaded: Option<Arc<Loaded>>) {
+        self.current.store(loaded);
+        self.rotation.fetch_add(1, Ordering::Release);
+    }
+
     fn read(identity: &ClientIdentity) -> Result<Loaded> {
         // CertifiedKey requires the process crypto provider.
         crate::init_crypto();
-
         let (certs, key) = identity.load()?;
-        let (not_before, not_after) = validity(&certs)
-            .with_context(|| format!("failed to read the validity period of {identity}"))?;
-        let now = SystemTime::now();
-        anyhow::ensure!(not_after > now, "{identity} has expired");
-        anyhow::ensure!(
-            not_before <= now + CLOCK_SKEW_TOLERANCE,
-            "{identity} is not valid yet"
-        );
-
         let provider = rustls::crypto::CryptoProvider::get_default()
             .context("no rustls crypto provider installed")?;
-        let certified = CertifiedKey::from_der(certs, key, provider)
+        let signing = provider
+            .key_provider
+            .load_private_key(key)
             .with_context(|| format!("{identity} is not a usable client identity"))?;
+        Self::parts(certs, signing, identity)
+    }
+
+    fn parts(
+        certs: Vec<CertificateDer<'static>>,
+        signing: Arc<dyn rustls::sign::SigningKey>,
+        label: &dyn std::fmt::Display,
+    ) -> Result<Loaded> {
+        let (not_before, not_after) = chain_validity(&certs)
+            .with_context(|| format!("failed to read the validity period of {label}"))?;
+        let now = SystemTime::now();
+        anyhow::ensure!(not_after > now, "{label} has expired");
+        anyhow::ensure!(
+            not_before <= now + CLOCK_SKEW_TOLERANCE,
+            "{label} is not valid yet"
+        );
+
+        let certified = CertifiedKey::new(certs, signing);
+        match certified.keys_match() {
+            Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("{label} is not a usable client identity"));
+            }
+        }
         Ok(Loaded {
             key: Arc::new(certified),
             not_before,
@@ -122,7 +215,7 @@ impl RotatingClientIdentity {
             .as_ref()
             .is_none_or(|current| current.key.cert != loaded.key.cert);
         if changed {
-            self.current.store(Some(Arc::new(loaded)));
+            self.replace(Some(Arc::new(loaded)));
         }
         Ok(changed)
     }
@@ -133,6 +226,23 @@ impl RotatingClientIdentity {
             .load()
             .as_ref()
             .is_some_and(|c| c.remaining().is_some())
+    }
+
+    /// Move the held credential's expiry into the past, or back an hour ahead.
+    #[cfg(test)]
+    pub(crate) fn set_lapsed(&self, lapsed: bool) {
+        let current = self.current.load_full().expect("a credential is held");
+        let now = SystemTime::now();
+        let not_after = if lapsed {
+            now - Duration::from_secs(1)
+        } else {
+            now + Duration::from_secs(3_600)
+        };
+        self.current.store(Some(Arc::new(Loaded {
+            key: Arc::clone(&current.key),
+            not_before: current.not_before,
+            not_after,
+        })));
     }
 
     /// Whether enough time has passed to report `slot`'s condition again.
@@ -167,21 +277,28 @@ impl ResolvesClientCert for RotatingClientIdentity {
         None
     }
 
+    /// True while a credential is configured, even one that has lapsed:
+    /// whether a configuration resumes sessions is decided from this, and a
+    /// lapse must not let a later credential's sessions be resumed.
     fn has_certs(&self) -> bool {
-        self.is_usable()
+        self.current.load().is_some()
     }
 }
 
 /// Return the chain's effective `(notBefore, notAfter)` span.
-fn validity(certs: &[CertificateDer<'_>]) -> Result<(SystemTime, SystemTime)> {
+pub(super) fn chain_validity(certs: &[CertificateDer<'_>]) -> Result<(SystemTime, SystemTime)> {
     let at = |label: &str, seconds: i64| -> Result<SystemTime> {
-        let seconds = u64::try_from(seconds)
-            .map_err(|_| anyhow::anyhow!("certificate {label} predates the unix epoch"))?;
-        Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+        let offset = Duration::from_secs(seconds.unsigned_abs());
+        if seconds < 0 {
+            SystemTime::UNIX_EPOCH.checked_sub(offset)
+        } else {
+            SystemTime::UNIX_EPOCH.checked_add(offset)
+        }
+        .with_context(|| format!("certificate {label} is out of range"))
     };
     let parse = |(index, cert): (usize, &CertificateDer<'_>)| {
         let (_, parsed) = x509_parser::parse_x509_certificate(cert)
-            .map_err(|err| anyhow::anyhow!("failed to parse client certificate {index}: {err}"))?;
+            .map_err(|err| anyhow::anyhow!("failed to parse certificate {index}: {err}"))?;
         Ok::<_, anyhow::Error>((
             at("notBefore", parsed.validity().not_before.timestamp())?,
             at("notAfter", parsed.validity().not_after.timestamp())?,
@@ -189,9 +306,7 @@ fn validity(certs: &[CertificateDer<'_>]) -> Result<(SystemTime, SystemTime)> {
     };
 
     let mut certs = certs.iter().enumerate();
-    let first = certs
-        .next()
-        .context("the client certificate chain is empty")?;
+    let first = certs.next().context("the certificate chain is empty")?;
     let (mut not_before, mut not_after) = parse(first)?;
     for cert in certs {
         let (cert_not_before, cert_not_after) = parse(cert)?;
@@ -199,6 +314,45 @@ fn validity(certs: &[CertificateDer<'_>]) -> Result<(SystemTime, SystemTime)> {
         not_after = not_after.min(cert_not_after);
     }
     Ok((not_before, not_after))
+}
+
+/// One configuration for every workload, presenting `identity`, that reports
+/// its rotations so pooled connections that presented a replaced certificate
+/// are closed rather than reused.
+///
+/// Build `config` with
+/// [`ClientTlsOptions::build_with_resolver`](crate::host::http_client::ClientTlsOptions::build_with_resolver)
+/// from the same `identity`, and install this with
+/// [`DefaultOutgoingHandler::with_tls_config_resolver`](crate::host::http::DefaultOutgoingHandler::with_tls_config_resolver).
+#[derive(Debug)]
+pub struct RotatingIdentityTls {
+    config: Arc<rustls::ClientConfig>,
+    identity: Arc<RotatingClientIdentity>,
+}
+
+impl RotatingIdentityTls {
+    #[must_use]
+    pub fn new(config: Arc<rustls::ClientConfig>, identity: Arc<RotatingClientIdentity>) -> Self {
+        Self { config, identity }
+    }
+}
+
+impl crate::host::http_client::ClientTlsConfigResolver for RotatingIdentityTls {
+    fn config_for(&self, _workload_id: &str) -> Arc<rustls::ClientConfig> {
+        Arc::clone(&self.config)
+    }
+
+    fn host_config(&self) -> Arc<rustls::ClientConfig> {
+        Arc::clone(&self.config)
+    }
+
+    fn host_trusts_destination_overrides(&self) -> bool {
+        true
+    }
+
+    fn rotation(&self, _workload_id: &str) -> u64 {
+        self.identity.rotation()
+    }
 }
 
 /// Re-read `source` on an interval, replacing `identity` when it changes.
@@ -454,12 +608,16 @@ mod tests {
                 not_before: SystemTime::now() - Duration::from_secs(3_600),
                 not_after: SystemTime::now() - Duration::from_secs(1),
             }))),
+            rotation: AtomicU64::new(0),
             last_report: Mutex::new(None),
             last_refusal: Mutex::new(None),
         };
 
         assert!(!identity.is_usable());
-        assert!(!identity.has_certs());
+        assert!(
+            identity.has_certs(),
+            "a lapsed credential is still configured"
+        );
         assert!(
             identity.resolve(&[], &[SignatureScheme::ED25519]).is_none(),
             "an expired credential must never be presented"
@@ -603,6 +761,7 @@ mod tests {
     fn the_two_expiry_reports_throttle_independently() {
         let identity = RotatingClientIdentity {
             current: ArcSwapOption::empty(),
+            rotation: AtomicU64::new(0),
             last_report: Mutex::new(None),
             last_refusal: Mutex::new(None),
         };

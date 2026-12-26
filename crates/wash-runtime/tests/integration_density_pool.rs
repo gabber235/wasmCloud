@@ -40,6 +40,8 @@ async fn density_fixture_retains_warm_instances_and_releases_cold_ones() -> Resu
                 .workload_start(WorkloadStartRequest {
                     workload_id: format!("density-{index}"),
                     workload: Workload {
+                        owner: None,
+                        plugin_secrets: Vec::new(),
                         namespace: "test".into(),
                         name: hostname.clone(),
                         annotations: HashMap::new(),
@@ -56,7 +58,7 @@ async fn density_fixture_retains_warm_instances_and_releases_cold_ones() -> Resu
                             interfaces: ["handler".into()].into(),
                             version: Some(semver::Version::new(0, 3, 0)),
                             config: [("host", hostname)].into(),
-                            name: None,
+                            ..Default::default()
                         }],
                         volumes: vec![],
                     },

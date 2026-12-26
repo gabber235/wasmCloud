@@ -22,13 +22,17 @@ use std::sync::atomic::AtomicBool;
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use crate::engine::abandon::{AbandonFlag, AbandonOnDrop, DispatchedCall};
 use crate::host::allowed_hosts::AllowedHost;
+use crate::host::egress_credential::{
+    CarriesSecret, CredentialError, EgressCaller, EgressSecret, Refused, SecretUse, Substituted,
+    audit_authority, carries_placeholder,
+};
+use crate::host::egress_sigv4::{SigV4Secret, scrub_signed_response, substitute_and_sign};
 use crate::host::trigger_service::{BrokerMessage, MessagingJob};
 use crate::observability::rate_limit::RateLimitedWarn;
 use crate::{
@@ -38,9 +42,10 @@ use crate::{
 use url::Url;
 
 use crate::{engine::workload::ResolvedWorkload, observability::GuestMeter};
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use http_body_util::BodyExt;
 use hyper::client::conn::http2;
+use hyper::header::{HeaderMap, HeaderName};
 use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
     server::conn::auto,
@@ -64,10 +69,10 @@ use wasmtime_wasi_http::{
     p2::bindings::{ProxyPre, http::types::Scheme},
 };
 
-use rustls::ServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::sync::{RwLock, Semaphore, mpsc};
-use tokio_rustls::TlsAcceptor;
+
+use crate::host::ingress_tls::IngressTls;
+pub use crate::host::ingress_tls::{IngressPeer, TlsConfig};
 
 /// Validates a hostname according to RFC 1123.
 fn is_valid_hostname(host: &str) -> bool {
@@ -462,7 +467,95 @@ pub trait Router: Send + Sync + 'static {
         allowed_hosts: &[AllowedHost],
     ) -> anyhow::Result<()>;
 
+    /// Asked before a [`BrokeredRequest`] leaves, in place of
+    /// [`Self::allow_outgoing_request`]. The broker has checked the request
+    /// against its binding and canonicalized its destination, and asks before
+    /// it writes the credential in, so the router never sees the credential.
+    /// A request the broker sends again, with a fresh DPoP nonce, is asked
+    /// about again under the same `call`. An error refuses it. Default: allow.
+    fn allow_brokered_request(
+        &self,
+        _caller: EgressCaller<'_>,
+        _call: BrokeredCall<'_>,
+        _request: &hyper::Request<WasiBody>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// The secrets a workload instance may send by placeholder, optionally
+    /// scoped to its attested component. Bind grants to `workload_id` through
+    /// the trusted control plane. Namespace and application-name metadata
+    /// are available for auditing through [`SecretUse`], not authorization.
+    ///
+    /// For owner-based policy, resolve the verified owner through the control
+    /// plane at workload start and bind its grants to this instance ID.
+    /// Remove the binding in [`Self::on_workload_unbind`] before the ID can
+    /// be reused. A subsequent workload with the same ID needs a fresh grant.
+    ///
+    /// `component_id` is `None` when no single component can be attested:
+    /// the store links several components, or no component is behind the
+    /// request. Return only grants made to the whole workload then. Returning
+    /// a component's grants for `None` hands them to every component in the
+    /// workload, including ones it was never granted to.
+    ///
+    /// Asked only after [`Self::allow_outgoing_request`] accepted the request.
+    /// The host does the substituting and refuses a placeholder sent anywhere
+    /// its secret is not for. An error refuses the request. A request that had
+    /// a placeholder substituted always egresses over the network, never to a
+    /// co-located workload. Default: none.
+    fn egress_secrets(
+        &self,
+        _workload_id: &str,
+        _component_id: Option<&str>,
+    ) -> anyhow::Result<Arc<[EgressSecret]>> {
+        Ok(Arc::from([]))
+    }
+
+    /// The placeholder AWS access key IDs a caller's requests are re-signed
+    /// for, asked alongside [`Self::egress_secrets`] with the same rules. The
+    /// host substitutes the request's other placeholders first, then re-signs,
+    /// so the signature covers what is sent. Bind and remove grants on the same
+    /// workload lifecycle as [`Self::egress_secrets`], and never return a
+    /// component's signers for a `component_id` of `None`.
+    ///
+    /// Give each workload its own [`LeasedAwsCredentials`](crate::host::egress_sigv4::LeasedAwsCredentials):
+    /// one shared by several is revoked only with the identity that last
+    /// renewed it. Default: none.
+    fn egress_signers(
+        &self,
+        _workload_id: &str,
+        _component_id: Option<&str>,
+    ) -> anyhow::Result<Arc<[SigV4Secret]>> {
+        Ok(Arc::from([]))
+    }
+
+    /// [`Self::egress_secrets`] for the whole caller, including the owner its
+    /// control plane verified at start. Override this one to grant by owner;
+    /// the host asks only this, and it defaults to asking by workload ID.
+    /// The same rules apply: never return a component's grants when
+    /// [`EgressCaller::component_id`] is `None`.
+    fn egress_secrets_for(&self, caller: EgressCaller<'_>) -> anyhow::Result<Arc<[EgressSecret]>> {
+        self.egress_secrets(caller.workload_id(), caller.component_id())
+    }
+
+    /// [`Self::egress_signers`] for the whole caller, as
+    /// [`Self::egress_secrets_for`] is for secrets.
+    fn egress_signers_for(&self, caller: EgressCaller<'_>) -> anyhow::Result<Arc<[SigV4Secret]>> {
+        self.egress_signers(caller.workload_id(), caller.component_id())
+    }
+
+    /// Called once for each placeholder substituted into a request, and once
+    /// for a request refused over a placeholder, before anything egresses.
+    /// Default: no-op.
+    fn on_secret_use(&self, _event: &SecretUse<'_>) {}
+
     /// Pick a workload ID based on the incoming request.
+    ///
+    /// The request's extensions carry the [`IngressPeer`] it arrived from.
+    /// Headers are whatever the caller sent, so a router that routes on a
+    /// header set by a gateway should honor it only from an authorized gateway.
+    /// If [`TlsConfig::with_ca`] trusts a CA shared by other clients, check
+    /// the gateway's identity in the verified certificate.
     ///
     /// On failure, the returned [`RouteError`] determines the HTTP status
     /// code surfaced to the client (see [`RouteError::status`]).
@@ -1177,6 +1270,44 @@ pub type RequestIoFuture =
 pub type SendResult =
     Result<(hyper::Response<WasiBody>, RequestIoFuture), wasmtime_wasi_http::Error>;
 
+/// Set by the broker on a request it has already authorized and written its
+/// credential into. Only this crate can make one, so neither a guest nor an
+/// embedder's handler can mark a request of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct BrokeredRequest(());
+
+impl BrokeredRequest {
+    #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
+    pub(crate) fn new() -> Self {
+        Self(())
+    }
+}
+
+/// Which broker binding a brokered request came through, as the router is
+/// asked about it.
+#[derive(Clone, Copy, Debug)]
+pub struct BrokeredCall<'a> {
+    label: &'a str,
+    audit_id: &'a str,
+}
+
+impl<'a> BrokeredCall<'a> {
+    pub fn new(label: &'a str, audit_id: &'a str) -> Self {
+        Self { label, audit_id }
+    }
+
+    /// The broker import's label, which names the one binding it uses.
+    pub fn label(&self) -> &'a str {
+        self.label
+    }
+
+    /// The broker's ID for the operation: the same one its `BrokerUse` outcome
+    /// carries.
+    pub fn audit_id(&self) -> &'a str {
+        self.audit_id
+    }
+}
+
 /// Future returned by [`OutgoingHandler::send_request`].
 pub type SendFuture = Box<dyn std::future::Future<Output = SendResult> + Send>;
 
@@ -1202,6 +1333,10 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     /// it (`_fut`). It is provided so that custom transports with out-of-band
     /// error channels can still deliver upload errors to the component after
     /// the response has been returned.
+    ///
+    /// A request carrying
+    /// [`CarriesSecret`](crate::host::egress_credential::CarriesSecret)
+    /// reaches this only if [`Self::accepts_secrets`] says so.
     fn send_request(
         &self,
         workload_id: &str,
@@ -1222,6 +1357,123 @@ pub trait OutgoingHandler: Send + Sync + 'static {
         None
     }
 
+    /// Install `caller`'s per-destination TLS policy, or remove it with
+    /// `None`: which trust verifies each destination the caller reaches and
+    /// which identity it presents there.
+    ///
+    /// A handler accepting one must apply it to every request from `caller`,
+    /// gRPC included. The default refuses, so a caller whose declared TLS this
+    /// handler cannot apply fails to start instead of sending without it.
+    ///
+    /// # Errors
+    ///
+    /// This handler cannot apply per-caller TLS.
+    fn set_caller_tls(
+        &self,
+        caller: &str,
+        policy: Option<Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
+    ) -> anyhow::Result<()> {
+        match policy {
+            None => Ok(()),
+            Some(_) => anyhow::bail!(
+                "this host's outgoing HTTP handler cannot apply per-caller TLS, which '{caller}' \
+                 declares"
+            ),
+        }
+    }
+
+    /// The TLS decision for `caller`'s request to `uri`, made once, before the
+    /// host chooses between a co-located workload and the network: a request
+    /// whose TLS is selected or refused is never short-circuited, which would
+    /// bypass that decision. [`Self::send_request_with`] carries it to the
+    /// send. The default has nothing to decide.
+    fn destination_tls(
+        &self,
+        _caller: &str,
+        _uri: &http::Uri,
+    ) -> crate::host::http_client::TlsSelection {
+        crate::host::http_client::TlsSelection::Default
+    }
+
+    /// [`Self::send_request`] under the decision [`Self::destination_tls`]
+    /// made for this request. A handler that makes decisions sends by the one
+    /// it is given rather than deciding again. The default forwards `Default`
+    /// to [`Self::send_request`] and refuses any non-`Default` selection so a
+    /// partial override cannot silently bypass caller TLS policy.
+    fn send_request_with(
+        &self,
+        workload_id: &str,
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        fut: RequestIoFuture,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> SendFuture {
+        match tls {
+            crate::host::http_client::TlsSelection::Default => {
+                self.send_request(workload_id, request, options, fut)
+            }
+            _ => deny_request(request),
+        }
+    }
+
+    /// Whether this handler never presents a client certificate for any
+    /// caller. A component plugin that declared no `tls` may run on a handler
+    /// that cannot take its caller policy only when this holds: otherwise the
+    /// plugin could authenticate with a credential it was never granted.
+    fn never_presents_client_identity(&self) -> bool {
+        false
+    }
+
+    /// [`Self::grpc_transport_carrying_secret`] under a caller TLS `tls`
+    /// decision. The default falls back to [`Self::grpc_transport_carrying_secret`]
+    /// for `Default` and returns `Ok(None)` otherwise so custom handlers fail
+    /// closed rather than silently falling back to a non-secret transport.
+    fn grpc_transport_carrying_secret_with(
+        &self,
+        workload_id: &str,
+        _uri: &http::Uri,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        match tls {
+            crate::host::http_client::TlsSelection::Default => {
+                Ok(self.grpc_transport_carrying_secret(workload_id))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::grpc_transport`] for a request to `uri`, so a handler applying
+    /// per-caller TLS can select it per destination. The default ignores `uri`.
+    ///
+    /// # Errors
+    ///
+    /// The caller's TLS refuses the destination.
+    fn grpc_transport_for(
+        &self,
+        workload_id: &str,
+        _uri: &http::Uri,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        Ok(self.grpc_transport(workload_id))
+    }
+
+    /// The gRPC transport under the TLS decision already made for this request.
+    /// The default forwards `Default` to [`Self::grpc_transport_for`] and
+    /// refuses any non-`Default` selection so a partial override cannot
+    /// silently fall back to an unpolicied connection.
+    fn grpc_transport_with(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        match tls {
+            crate::host::http_client::TlsSelection::Default => {
+                self.grpc_transport_for(workload_id, uri)
+            }
+            _ => Err(wasmtime_wasi_http::Error::HttpRequestDenied),
+        }
+    }
+
     /// Pooled HTTP/2 transport for `workload_id`'s gRPC egress.
     ///
     /// gRPC requests never reach `send_request` — the
@@ -1232,6 +1484,45 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     /// HTTP/2 connection per request.
     fn grpc_transport(&self, _workload_id: &str) -> Option<crate::host::http_client::PooledClient> {
         None
+    }
+
+    /// [`Self::grpc_transport`] for a request carrying a secret, which must
+    /// use TLS that [`Self::accepts_secrets`] allows and the workload's
+    /// connection quota.
+    /// When ordinary gRPC uses a pool, returning `None` refuses secret-bearing
+    /// RPCs. Handlers using the direct transport for both use [`Self::client_tls_config`].
+    fn grpc_transport_carrying_secret(
+        &self,
+        _workload_id: &str,
+    ) -> Option<crate::host::http_client::PooledClient> {
+        None
+    }
+
+    /// Whether this handler may be given requests carrying a secret. Default:
+    /// `false`, and the host then refuses any request that would carry one.
+    ///
+    /// Return `true` only if every such request (marked
+    /// [`CarriesSecret`](crate::host::egress_credential::CarriesSecret)) is
+    /// sent over TLS verified against the host's own trust roots, or, to a
+    /// destination the workload's identity grant names for mTLS, over the TLS
+    /// that grant configures; never over trust roots or a client identity the
+    /// workload chose; never follows a redirect, which would carry the secret
+    /// to wherever the upstream points; and never logs a header value or the
+    /// request URL.
+    ///
+    /// An identity grant comes from the host's control plane, never the guest.
+    /// When it names the server's SPIFFE ID, the server is checked against that
+    /// ID and its trust bundle, not by host name.
+    fn accepts_secrets(&self) -> bool {
+        false
+    }
+
+    /// Whether `workload_id`'s request to `uri` must go out over the network
+    /// even when a co-located workload could serve it, because this handler
+    /// would connect to it with TLS specific to that destination (an mTLS
+    /// identity a local dispatch cannot present). Default: `false`.
+    fn network_only(&self, _workload_id: &str, _uri: &hyper::Uri) -> bool {
+        false
     }
 
     /// Called when a workload binds, before it serves anything, with the
@@ -1252,7 +1543,59 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     /// connection permits) for up to the pool idle timeout after the workload
     /// is gone. The default is a no-op for stateless implementations.
     fn on_workload_unbind(&self, _workload_id: &str) {}
+
+    /// Called once, when the host is built, with the address check its socket
+    /// policy applies to raw sockets.
+    ///
+    /// A handler that connects to the network itself should pass every
+    /// resolved address through [`EgressAddressGate::filter`] and dial only
+    /// what it returns, or a name the guest's `allowedHosts` permits can
+    /// resolve to the machine's loopback or the cloud metadata address. The
+    /// default ignores it, which leaves a custom transport as it was.
+    ///
+    /// [`EgressAddressGate::filter`]: crate::host::egress_policy::EgressAddressGate::filter
+    fn install_egress_gate(&self, _gate: crate::host::egress_policy::EgressAddressGate) {}
+
+    /// Whether this handler presents each workload's X.509-SVID to its granted
+    /// mTLS destinations, as installed by
+    /// [`Self::install_workload_credentials`]. Default: `false`, and the host
+    /// then refuses every request to a granted destination rather than send it
+    /// without the workload's identity.
+    fn presents_workload_identity(&self) -> bool {
+        false
+    }
+
+    /// Permit host-owned, per-invocation transports for delegated caller
+    /// egress after router and network authorization. Custom transports deny
+    /// this by default so delegation cannot bypass their routing policy.
+    fn permits_delegated_transport(&self) -> bool {
+        false
+    }
+
+    /// Called once, when the host is built with
+    /// [`HostBuilder::with_workload_credentials`]. A handler that makes its
+    /// own TLS connections presents each workload's X.509-SVID to its granted
+    /// mTLS destinations by resolving through
+    /// [`WorkloadCredentials::tls_resolver`], and returns `true` from
+    /// [`Self::presents_workload_identity`]. The default ignores it.
+    ///
+    /// [`HostBuilder::with_workload_credentials`]: crate::host::HostBuilder::with_workload_credentials
+    /// [`WorkloadCredentials::tls_resolver`]: crate::host::workload_identity::WorkloadCredentials::tls_resolver
+    fn install_workload_credentials(
+        &self,
+        _credentials: crate::host::workload_identity::WorkloadCredentials,
+    ) {
+    }
 }
+
+/// Per-caller TLS policies, by caller id. Read on every outgoing request and
+/// written only when a caller starts or stops, so a lock-free swap of the
+/// whole map.
+type CallerPolicies = Arc<
+    arc_swap::ArcSwap<
+        std::collections::BTreeMap<String, Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
+    >,
+>;
 
 /// Default [`OutgoingHandler`] — sends requests through per-workload
 /// keep-alive connection pools ([`crate::host::http_client::WorkloadClients`])
@@ -1264,12 +1607,20 @@ pub trait OutgoingHandler: Send + Sync + 'static {
 /// Construction does no I/O: unless a configuration is supplied up front, the
 /// TLS configuration (and any trust-store read) is built lazily on first use.
 pub struct DefaultOutgoingHandler {
+    /// Per-destination TLS a caller registered (see
+    /// [`OutgoingHandler::set_caller_tls`]).
+    callers: CallerPolicies,
     /// Set eagerly by [`Self::with_tls_config`]; populated lazily with the
     /// process-wide default roots otherwise.
     clients: OnceLock<crate::host::http_client::WorkloadClients>,
     /// Where each workload's HTTP allowance comes from; applied when `clients`
     /// is built. See [`Self::with_quotas`].
     quotas: Arc<crate::host::quota::QuotaRegistry>,
+    /// Shared with every client cache this handler builds, so a gate
+    /// installed before or after one is built reaches it either way.
+    egress: Arc<OnceLock<crate::host::egress_policy::EgressAddressGate>>,
+    /// Shared the same way as `egress`.
+    identity: Arc<OnceLock<crate::host::workload_identity::WorkloadCredentials>>,
 }
 
 impl Default for DefaultOutgoingHandler {
@@ -1280,8 +1631,11 @@ impl Default for DefaultOutgoingHandler {
     /// [`DefaultOutgoingHandler::with_quotas`].
     fn default() -> Self {
         Self {
+            callers: CallerPolicies::default(),
             clients: OnceLock::new(),
             quotas: crate::host::quota::QuotaRegistry::new(Default::default(), None),
+            egress: Arc::default(),
+            identity: Arc::default(),
         }
     }
 }
@@ -1304,16 +1658,23 @@ impl DefaultOutgoingHandler {
         tls: Arc<dyn crate::host::http_client::ClientTlsConfigResolver>,
     ) -> Self {
         let quotas = crate::host::quota::QuotaRegistry::new(Default::default(), None);
+        let egress = Arc::default();
+        let identity = Arc::default();
         let cell = OnceLock::new();
         let _ = cell.set(
             crate::host::http_client::WorkloadClients::with_tls_config_resolver(
                 tls,
                 Arc::clone(&quotas),
-            ),
+            )
+            .with_egress_gate_cell(Arc::clone(&egress))
+            .with_identity_cell(Arc::clone(&identity)),
         );
         Self {
+            callers: CallerPolicies::default(),
             clients: cell,
             quotas,
+            egress,
+            identity,
         }
     }
 
@@ -1351,13 +1712,54 @@ impl DefaultOutgoingHandler {
                 crate::host::http_client::WorkloadClients::with_tls_config_resolver(
                     clients.tls_config_resolver(),
                     Arc::clone(&quotas),
-                ),
+                )
+                .with_egress_gate_cell(Arc::clone(&self.egress))
+                .with_identity_cell(Arc::clone(&self.identity)),
             );
         }
         Self {
+            // Carried over, as the resolver is: a rebuilt cache must not forget
+            // a caller's TLS.
+            callers: self.callers,
             clients: cell,
             quotas,
+            egress: self.egress,
+            identity: self.identity,
         }
+    }
+
+    /// The TLS decision for `workload_id`'s request to `uri`: its registered
+    /// policy if it has one, and the resolver's otherwise.
+    fn selection(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+    ) -> crate::host::http_client::TlsSelection {
+        let callers = self.callers.load();
+        let Some(policy) = callers.get(workload_id) else {
+            return crate::host::http_client::TlsSelection::Default;
+        };
+        policy.select(&crate::host::http_client::TlsRequest::new(workload_id, uri))
+    }
+
+    /// `workload_id`'s pooled client under a decision already made.
+    fn client_with(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> Result<crate::host::http_client::PooledClient, wasmtime_wasi_http::Error> {
+        self.clients()
+            .client_with(workload_id, tls)
+            .map_err(|reason| {
+                warn!(
+                    workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                    uri = %uri,
+                    reason = %reason,
+                    "outgoing request refused by its TLS policy"
+                );
+                wasmtime_wasi_http::Error::HttpRequestDenied
+            })
     }
 
     fn clients(&self) -> &crate::host::http_client::WorkloadClients {
@@ -1366,20 +1768,65 @@ impl DefaultOutgoingHandler {
                 crate::host::http_client::default_client_tls_config(),
                 Arc::clone(&self.quotas),
             )
+            .with_egress_gate_cell(Arc::clone(&self.egress))
+            .with_identity_cell(Arc::clone(&self.identity))
         })
     }
 }
 
 impl OutgoingHandler for DefaultOutgoingHandler {
+    fn permits_delegated_transport(&self) -> bool {
+        true
+    }
+
     fn send_request(
         &self,
         workload_id: &str,
         request: hyper::Request<WasiBody>,
         options: Option<RequestOptions>,
-        _fut: RequestIoFuture,
+        fut: RequestIoFuture,
     ) -> SendFuture {
-        let client = self.clients().client(workload_id);
-        Box::new(async move { client.send_request(request, options).await })
+        let tls = self.selection(workload_id, request.uri());
+        self.send_request_with(workload_id, request, options, fut, tls)
+    }
+
+    fn send_request_with(
+        &self,
+        workload_id: &str,
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        _fut: RequestIoFuture,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> SendFuture {
+        let client = if request.extensions().get::<CarriesSecret>().is_some() {
+            self.clients()
+                .client_carrying_secret_with(workload_id, tls)
+                .map_err(|reason| {
+                    warn!(
+                        workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                        uri = %request.uri(),
+                        reason = %reason,
+                        "outgoing request refused by its TLS policy"
+                    );
+                    wasmtime_wasi_http::Error::HttpRequestDenied
+                })
+        } else {
+            self.client_with(workload_id, request.uri(), tls)
+        };
+        match client {
+            Ok(client) => Box::new(async move { client.send_request(request, options).await }),
+            // Drained as an allowed-hosts denial is, so a 0.2 guest still
+            // writing its body sees the denial rather than a reset.
+            Err(_) => deny_request(request),
+        }
+    }
+
+    fn destination_tls(
+        &self,
+        caller: &str,
+        uri: &http::Uri,
+    ) -> crate::host::http_client::TlsSelection {
+        self.selection(caller, uri)
     }
 
     fn client_tls_config(&self) -> Option<Arc<rustls::ClientConfig>> {
@@ -1388,6 +1835,96 @@ impl OutgoingHandler for DefaultOutgoingHandler {
 
     fn grpc_transport(&self, workload_id: &str) -> Option<crate::host::http_client::PooledClient> {
         Some(self.clients().client(workload_id))
+    }
+
+    fn grpc_transport_carrying_secret(
+        &self,
+        workload_id: &str,
+    ) -> Option<crate::host::http_client::PooledClient> {
+        Some(self.clients().client_carrying_secret(workload_id))
+    }
+
+    fn grpc_transport_carrying_secret_with(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        self.clients()
+            .client_carrying_secret_with(workload_id, tls)
+            .map(Some)
+            .map_err(|reason| {
+                warn!(
+                    workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                    uri = %uri,
+                    reason = %reason,
+                    "outgoing gRPC request refused by its TLS policy"
+                );
+                wasmtime_wasi_http::Error::HttpRequestDenied
+            })
+    }
+
+    /// Its pooled clients never follow redirects, and send a secret only over
+    /// the host's own TLS configuration or the TLS a workload's identity grant
+    /// configures for the destination.
+    fn accepts_secrets(&self) -> bool {
+        true
+    }
+
+    fn network_only(&self, workload_id: &str, uri: &hyper::Uri) -> bool {
+        if uri.scheme() != Some(&http::uri::Scheme::HTTPS) {
+            return false;
+        }
+        let Some(host) = uri.host() else {
+            return false;
+        };
+        self.clients()
+            .resolver()
+            .config_for_destination(workload_id, host, uri.port_u16().unwrap_or(443))
+            .is_some()
+    }
+
+    fn grpc_transport_for(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        self.client_with(workload_id, uri, self.selection(workload_id, uri))
+            .map(Some)
+    }
+
+    fn grpc_transport_with(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        self.client_with(workload_id, uri, tls).map(Some)
+    }
+
+    fn set_caller_tls(
+        &self,
+        caller: &str,
+        policy: Option<Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
+    ) -> anyhow::Result<()> {
+        self.callers.rcu(|callers| {
+            let mut callers = (**callers).clone();
+            match &policy {
+                Some(policy) => {
+                    callers.insert(caller.to_string(), Arc::clone(policy));
+                }
+                None => {
+                    callers.remove(caller);
+                }
+            }
+            callers
+        });
+        // Connections authenticated under the policy being replaced must not
+        // serve the new one.
+        if let Some(clients) = self.clients.get() {
+            clients.invalidate(caller);
+        }
+        Ok(())
     }
 
     fn on_workload_bind(&self, workload_id: &str, call_concurrency: usize) {
@@ -1402,12 +1939,46 @@ impl OutgoingHandler for DefaultOutgoingHandler {
             clients.invalidate(workload_id);
         }
     }
+
+    fn install_egress_gate(&self, gate: crate::host::egress_policy::EgressAddressGate) {
+        // Into the shared cell, which every client cache this handler builds
+        // reads, so no cache needs visiting.
+        let _ = self.egress.set(gate);
+    }
+
+    fn presents_workload_identity(&self) -> bool {
+        true
+    }
+
+    fn install_workload_credentials(
+        &self,
+        credentials: crate::host::workload_identity::WorkloadCredentials,
+    ) {
+        let _ = self.identity.set(credentials);
+    }
 }
 
 /// Development router that routes all requests to the last resolved workload
 #[derive(Default)]
 pub struct DevRouter {
     last_workload_id: std::sync::RwLock<Option<String>>,
+    secrets: std::sync::RwLock<HashMap<String, Arc<[EgressSecret]>>>,
+}
+
+impl DevRouter {
+    /// Bind these secrets to the dev workload until it stops.
+    pub fn with_secrets(
+        workload_id: String,
+        secrets: impl IntoIterator<Item = EgressSecret>,
+    ) -> Self {
+        Self {
+            secrets: std::sync::RwLock::new(HashMap::from([(
+                workload_id,
+                secrets.into_iter().collect(),
+            )])),
+            ..Default::default()
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -1426,6 +1997,10 @@ impl Router for DevRouter {
     }
 
     async fn on_workload_unbind(&self, workload_id: &str) -> anyhow::Result<()> {
+        self.secrets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(workload_id);
         let mut lock = self
             .last_workload_id
             .write()
@@ -1464,6 +2039,20 @@ impl Router for DevRouter {
         check_allowed_hosts(request, allowed_hosts)
     }
 
+    fn egress_secrets(
+        &self,
+        workload_id: &str,
+        _component_id: Option<&str>,
+    ) -> anyhow::Result<Arc<[EgressSecret]>> {
+        Ok(self
+            .secrets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(workload_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// Pick a workload ID based on the incoming request
     fn route_incoming_request(
         &self,
@@ -1500,13 +2089,16 @@ pub(crate) fn live_handler(host: &crate::host::HostRef) -> anyhow::Result<Arc<dy
         .ok_or_else(|| anyhow::anyhow!("host HTTP handler is no longer available"))
 }
 
-/// Trait defining the behavior of a Host HTTP Extension
-/// Allows for custom handling of incoming and outgoing HTTP requests
-/// Use this trait to implement custom HTTP server transport
+/// The HTTP server lifecycle and workload registrations used by the host.
 #[async_trait::async_trait]
 pub trait HostHandler: Send + Sync + 'static {
     /// Inject meters into the handler
     async fn inject_meters(&self, _meters: &Meters) {}
+    /// Return the same egress implementation for the life of this handler.
+    /// The host installs address and credential policy through this accessor.
+    /// Lifecycle wrappers should return their inner handler's egress.
+    fn egress(&self) -> &dyn HostEgress;
+
     /// Start the HTTP server
     async fn start(&self) -> anyhow::Result<()>;
     /// Stop the HTTP server
@@ -1598,6 +2190,64 @@ pub trait HostHandler: Send + Sync + 'static {
     async fn has_trigger_service_messaging(&self, _workload_id: &str) -> bool {
         false
     }
+}
+
+/// The runtime-facing HTTP egress contract for address policy, workload
+/// credentials, broker authorization, and outgoing requests. A handler can
+/// share an existing implementation through [`HostHandler::egress`].
+pub trait HostEgress: Send + Sync + 'static {
+    /// Called once, when the host is built, with the address check its socket
+    /// policy applies to raw sockets, for every connection this handler makes
+    /// on a workload's behalf. See [`OutgoingHandler::install_egress_gate`].
+    fn install_egress_gate(&self, gate: crate::host::egress_policy::EgressAddressGate);
+    /// Called once, when the host is built with workload credentials. See
+    /// [`OutgoingHandler::install_workload_credentials`].
+    fn install_workload_credentials(
+        &self,
+        credentials: crate::host::workload_identity::WorkloadCredentials,
+    );
+
+    /// Authorize caller-delegated mTLS using host-attested caller permissions.
+    /// Returns the credential lifetime and the host's address gate, both of
+    /// which the delegated transport must enforce. Custom implementations deny
+    /// delegation by default.
+    fn delegated_tls(
+        &self,
+        _caller: EgressCaller<'_>,
+        _request: &hyper::Request<WasiBody>,
+        _allowed_hosts: &[AllowedHost],
+    ) -> anyhow::Result<(
+        crate::host::http_client::DestinationTls,
+        crate::host::egress_policy::EgressAddressGate,
+    )> {
+        anyhow::bail!("the host egress handler does not support caller delegation")
+    }
+
+    /// Install `caller`'s per-destination TLS policy for its outgoing
+    /// requests, or remove it with `None`. See
+    /// [`OutgoingHandler::set_caller_tls`]; the default refuses a policy.
+    ///
+    /// # Errors
+    ///
+    /// This handler cannot apply per-caller TLS.
+    fn set_caller_tls(
+        &self,
+        caller: &str,
+        policy: Option<Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
+    ) -> anyhow::Result<()> {
+        match policy {
+            None => Ok(()),
+            Some(_) => anyhow::bail!(
+                "this host's HTTP handler cannot apply per-caller TLS, which '{caller}' declares"
+            ),
+        }
+    }
+
+    /// See [`OutgoingHandler::never_presents_client_identity`]. The default is
+    /// false.
+    fn never_presents_client_identity(&self) -> bool {
+        false
+    }
 
     /// Handle an outgoing HTTP request from a workload, enforcing its
     /// `allowed_hosts`. `fut` is as described on
@@ -1610,6 +2260,55 @@ pub trait HostHandler: Send + Sync + 'static {
         fut: RequestIoFuture,
         allowed_hosts: &[AllowedHost],
     ) -> SendFuture;
+
+    /// Whether a request marked [`BrokeredRequest`] is sent as it stands,
+    /// without the allowlist, substitution or local routing, by a transport
+    /// fit to carry a credential. Return false when brokered requests are
+    /// unsupported.
+    fn sends_brokered_requests(&self) -> bool;
+
+    /// Asked by the broker before it writes the credential into `request`.
+    /// An error refuses it. A handler without broker support must return an error.
+    fn allow_brokered_request(
+        &self,
+        caller: EgressCaller<'_>,
+        call: BrokeredCall<'_>,
+        request: &hyper::Request<WasiBody>,
+    ) -> anyhow::Result<()>;
+
+    /// [`Self::outgoing_request`] with the caller attested, so a handler can
+    /// scope egress credentials to it.
+    ///
+    /// Handlers without egress secret support can use
+    /// [`outgoing_request_without_credentials`] to retain ordinary egress.
+    fn outgoing_request_from(
+        &self,
+        caller: EgressCaller<'_>,
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        fut: RequestIoFuture,
+        allowed_hosts: &[AllowedHost],
+    ) -> SendFuture;
+}
+
+/// Deny brokered requests and requests that may carry an egress secret
+/// placeholder. Send ordinary requests through [`HostEgress::outgoing_request`].
+///
+/// Use this for [`HostEgress::outgoing_request_from`] on a transport that
+/// does not support credentials. A lifecycle wrapper can preserve credential
+/// support by returning the underlying implementation from [`HostHandler::egress`].
+pub fn outgoing_request_without_credentials(
+    handler: &dyn HostEgress,
+    caller: EgressCaller<'_>,
+    request: hyper::Request<WasiBody>,
+    options: Option<RequestOptions>,
+    fut: RequestIoFuture,
+    allowed_hosts: &[AllowedHost],
+) -> SendFuture {
+    if request.extensions().get::<BrokeredRequest>().is_some() || carries_placeholder(&request) {
+        return deny_request(request);
+    }
+    handler.outgoing_request(caller.workload_id(), request, options, fut, allowed_hosts)
 }
 
 impl std::fmt::Debug for dyn HostHandler {
@@ -1623,6 +2322,10 @@ pub struct NullServer {}
 
 #[async_trait::async_trait]
 impl HostHandler for NullServer {
+    fn egress(&self) -> &dyn HostEgress {
+        self
+    }
+
     async fn start(&self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1645,6 +2348,42 @@ impl HostHandler for NullServer {
 
     async fn on_workload_unbind(&self, _workload_id: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+}
+
+impl HostEgress for NullServer {
+    /// It sends nothing at all.
+    fn never_presents_client_identity(&self) -> bool {
+        true
+    }
+
+    fn install_egress_gate(&self, _: crate::host::egress_policy::EgressAddressGate) {}
+
+    fn install_workload_credentials(&self, _: crate::host::workload_identity::WorkloadCredentials) {
+    }
+
+    fn sends_brokered_requests(&self) -> bool {
+        false
+    }
+
+    fn allow_brokered_request(
+        &self,
+        _: EgressCaller<'_>,
+        _: BrokeredCall<'_>,
+        _: &hyper::Request<WasiBody>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this handler does not decide brokered requests")
+    }
+
+    fn outgoing_request_from(
+        &self,
+        caller: EgressCaller<'_>,
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        fut: RequestIoFuture,
+        allowed_hosts: &[AllowedHost],
+    ) -> SendFuture {
+        outgoing_request_without_credentials(self, caller, request, options, fut, allowed_hosts)
     }
 
     fn outgoing_request(
@@ -1923,7 +2662,10 @@ pub struct Ingress<T: Router, O: OutgoingHandler = DefaultOutgoingHandler> {
     /// is serving and then closes, so the drain ends rather than waiting on
     /// idle keep alive connections.
     connection_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls: Option<Arc<IngressTls>>,
+    gateway_headers: Arc<GatewayHeaders>,
+    /// Serves workload SVIDs on HTTPS ingress and checks their required egress destinations.
+    identity: crate::host::ingress_identity::IdentitySlot,
     listener: Arc<tokio::sync::Mutex<Option<TcpListener>>>,
     /// Ceiling on the TCP connections this ingress holds at once, and the
     /// permits enforcing it. Sized from the process's descriptor budget unless
@@ -1934,6 +2676,14 @@ pub struct Ingress<T: Router, O: OutgoingHandler = DefaultOutgoingHandler> {
     /// h2 (ALPN) variant of the outgoing handler's client TLS configuration,
     /// derived once on the first gRPC request; see [`Ingress::grpc_tls`].
     grpc_tls: OnceLock<Arc<rustls::ClientConfig>>,
+    /// The host's address check, for the gRPC path that connects without the
+    /// outgoing handler; installed by [`HostEgress::install_egress_gate`].
+    egress_gate: OnceLock<crate::host::egress_policy::EgressAddressGate>,
+    /// Mirror of caller TLS policies installed via [`HostEgress::set_caller_tls`],
+    /// so `Ingress` enforces policy decisions even if a custom `OutgoingHandler`
+    /// implements `set_caller_tls` without overriding `destination_tls`.
+    caller_tls:
+        std::sync::RwLock<HashMap<Arc<str>, Arc<dyn crate::host::http_client::CallerTlsPolicy>>>,
     /// Same-host local routing: when enabled, outgoing requests whose
     /// authority matches a hostname this ingress serves are dispatched
     /// in-memory to the co-located workload instead of egressing to the
@@ -1953,32 +2703,6 @@ impl<T: Router, O: OutgoingHandler> std::fmt::Debug for Ingress<T, O> {
     }
 }
 
-/// TLS configuration for [`IngressBuilder::tls`] / [`Ingress::new_with_tls`].
-#[derive(Debug, Clone)]
-pub struct TlsConfig {
-    cert_path: std::path::PathBuf,
-    key_path: std::path::PathBuf,
-    ca_path: Option<std::path::PathBuf>,
-}
-
-impl TlsConfig {
-    pub fn new(
-        cert_path: impl Into<std::path::PathBuf>,
-        key_path: impl Into<std::path::PathBuf>,
-    ) -> Self {
-        Self {
-            cert_path: cert_path.into(),
-            key_path: key_path.into(),
-            ca_path: None,
-        }
-    }
-
-    pub fn with_ca(mut self, ca_path: impl Into<std::path::PathBuf>) -> Self {
-        self.ca_path = Some(ca_path.into());
-        self
-    }
-}
-
 /// Builder for [`Ingress`].
 ///
 /// # Required
@@ -1987,6 +2711,9 @@ impl TlsConfig {
 /// # Optional
 /// - [`outgoing_handler`](Self::outgoing_handler) — defaults to [`DefaultOutgoingHandler`].
 /// - [`tls`](Self::tls) — enables HTTPS.
+/// - [`trusted_gateway`](Self::trusted_gateway) and
+///   [`protected_gateway_headers`](Self::protected_gateway_headers) — control
+///   which peers may supply gateway headers.
 /// - [`local_routing`](Self::local_routing) — serve outgoing requests to
 ///   co-located workloads in-memory. Off by default.
 ///
@@ -2009,6 +2736,7 @@ pub struct IngressBuilder<T: Router, O: OutgoingHandler = DefaultOutgoingHandler
     outgoing_handler: O,
     addr: SocketAddr,
     tls: Option<TlsConfig>,
+    gateway_headers: GatewayHeaders,
     max_connections: Option<usize>,
     local_routing: bool,
     quotas: Option<Arc<crate::host::quota::QuotaRegistry>>,
@@ -2021,6 +2749,7 @@ impl<T: Router> IngressBuilder<T, DefaultOutgoingHandler> {
             outgoing_handler: DefaultOutgoingHandler::default(),
             addr,
             tls: None,
+            gateway_headers: GatewayHeaders::default(),
             max_connections: None,
             local_routing: false,
             quotas: None,
@@ -2037,6 +2766,7 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
             outgoing_handler: handler,
             addr: self.addr,
             tls: self.tls,
+            gateway_headers: self.gateway_headers,
             max_connections: self.max_connections,
             local_routing: self.local_routing,
             quotas: self.quotas,
@@ -2046,6 +2776,36 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
     /// Enable TLS using the given [`TlsConfig`].
     pub fn tls(mut self, tls: TlsConfig) -> Self {
         self.tls = Some(tls);
+        self
+    }
+
+    /// Decide which network peers can supply protected gateway headers.
+    ///
+    /// By default, any peer whose client certificate the listener verified
+    /// is trusted. A custom policy replaces that check and receives only
+    /// connection metadata. It can, for example, pin a gateway's verified
+    /// certificate on a listener whose CA also issues other client certificates.
+    /// A policy that accepts plain HTTP peers must establish trust through
+    /// deployment controls, since those peers have no verified certificate.
+    pub fn trusted_gateway(
+        mut self,
+        policy: impl Fn(&IngressPeer) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.gateway_headers.trusted = Box::new(policy);
+        self
+    }
+
+    /// Protect additional gateway headers alongside `X-Workload-Id`.
+    ///
+    /// All values of these headers are stripped before ingress routing unless
+    /// the peer passes [`Self::trusted_gateway`]. The same policy applies to
+    /// request trailers delivered to workloads. Local dispatch between
+    /// co-located workloads always strips these names.
+    pub fn protected_gateway_headers(
+        mut self,
+        headers: impl IntoIterator<Item = HeaderName>,
+    ) -> Self {
+        self.gateway_headers.names.extend(headers);
         self
     }
 
@@ -2106,12 +2866,8 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
     /// Bind to the address and build the [`Ingress`].
     pub async fn build(self) -> anyhow::Result<Ingress<T, O>> {
         crate::init_crypto();
-        let tls_acceptor = match &self.tls {
-            Some(tls) => {
-                let config =
-                    load_tls_config(&tls.cert_path, &tls.key_path, tls.ca_path.as_deref()).await?;
-                Some(TlsAcceptor::from(Arc::new(config)))
-            }
+        let tls = match self.tls {
+            Some(config) => Some(IngressTls::load(config).await?),
             None => None,
         };
 
@@ -2130,11 +2886,15 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
             messaging_handlers: Arc::default(),
             shutdown_tx: Arc::new(RwLock::new(None)),
             connection_shutdown: Arc::new(tokio::sync::watch::Sender::new(false)),
-            tls_acceptor,
+            tls,
+            gateway_headers: Arc::new(self.gateway_headers),
+            identity: Arc::default(),
             listener: Arc::new(tokio::sync::Mutex::new(Some(listener))),
             connections: ConnectionLimit::new(max_connections),
             meters: RwLock::new(Meters::new(MeterKind::Off)),
             grpc_tls: OnceLock::new(),
+            egress_gate: OnceLock::new(),
+            caller_tls: std::sync::RwLock::default(),
             local_routing: self.local_routing,
             // Always a registry: see `take_local_slot` for why an unbounded
             // local-dispatch path is not an option.
@@ -2164,6 +2924,37 @@ impl<T: Router> Ingress<T, DefaultOutgoingHandler> {
 }
 
 impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
+    /// Decide the destination TLS policy for `workload_id`'s request to `uri`.
+    ///
+    /// Consults `self.outgoing_handler.destination_tls`, and if a caller TLS
+    /// policy was installed via [`HostEgress::set_caller_tls`] while the
+    /// handler returned `Default` (e.g. a custom wrapper that implemented
+    /// `set_caller_tls` without overriding `destination_tls`), falls back to
+    /// the installed policy's decision so local routing and gRPC cannot bypass
+    /// it.
+    fn resolve_destination_tls(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+    ) -> crate::host::http_client::TlsSelection {
+        let handler_tls = self.outgoing_handler.destination_tls(workload_id, uri);
+        if !matches!(handler_tls, crate::host::http_client::TlsSelection::Default) {
+            return handler_tls;
+        }
+        let policy = self
+            .caller_tls
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(workload_id)
+            .cloned();
+        match policy {
+            Some(policy) => {
+                policy.select(&crate::host::http_client::TlsRequest::new(workload_id, uri))
+            }
+            None => handler_tls,
+        }
+    }
+
     /// Empty the routing tables, so a stopped host that is still held lets go
     /// of the workloads it routed. Called once the drain has ended, because
     /// connections already established are served from their own handles on
@@ -2209,6 +3000,155 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
     /// as a reason the host may be not-ready.
     pub fn connection_limit(&self) -> ConnectionLimit {
         self.connections.clone()
+    }
+
+    /// Select the host-credential transport before dispatch. A handler with a
+    /// workload pool must also supply its quota-bound pool for credentialed RPCs.
+    fn credential_grpc_transport<B>(
+        &self,
+        workload_id: &str,
+        request: &hyper::Request<B>,
+        tls: Option<&crate::host::http_client::TlsSelection>,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, CredentialError> {
+        if !is_grpc_request(request) {
+            return Ok(None);
+        }
+        match tls {
+            Some(crate::host::http_client::TlsSelection::Refused(_)) => {
+                Err(CredentialError::TlsRefused)
+            }
+            Some(selection)
+                if !matches!(selection, crate::host::http_client::TlsSelection::Default) =>
+            {
+                let transport = self
+                    .outgoing_handler
+                    .grpc_transport_carrying_secret_with(
+                        workload_id,
+                        request.uri(),
+                        selection.clone(),
+                    )
+                    .map_err(|_| CredentialError::TlsRefused)?;
+                if transport.is_none() {
+                    return Err(CredentialError::Unsupported);
+                }
+                Ok(transport)
+            }
+            _ => {
+                let transport = self
+                    .outgoing_handler
+                    .grpc_transport_carrying_secret(workload_id);
+                if transport.is_none()
+                    && self.outgoing_handler.grpc_transport(workload_id).is_some()
+                {
+                    return Err(CredentialError::Unsupported);
+                }
+                Ok(transport)
+            }
+        }
+    }
+
+    /// Egress `request` over the network, bypassing same-host routing.
+    fn send_over_network(
+        &self,
+        workload_id: &str,
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        fut: RequestIoFuture,
+        secret_grpc: Option<crate::host::http_client::PooledClient>,
+        tls: Option<crate::host::http_client::TlsSelection>,
+    ) -> SendFuture {
+        let identity = self.identity_destination(workload_id, request.uri());
+        if identity && !self.outgoing_handler.presents_workload_identity() {
+            warn!(
+                workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                authority = audit_authority(request.uri()),
+                "outgoing request denied: the outgoing handler cannot present the workload's X.509-SVID"
+            );
+            return deny_request(request);
+        }
+        if !is_grpc_request(&request) {
+            if let Some(tls) = tls {
+                return self.outgoing_handler.send_request_with(
+                    workload_id,
+                    request,
+                    options,
+                    fut,
+                    tls,
+                );
+            }
+            return self
+                .outgoing_handler
+                .send_request(workload_id, request, options, fut);
+        }
+        // The gRPC path is selected by the guest via a
+        // `content-type: application/grpc` header, and needs HTTP/2 rather
+        // than the HTTP/1.1 the ordinary egress pool speaks. A pooling
+        // handler serves it from its own per-workload HTTP/2 pool, under
+        // the same quota; otherwise the runtime opens a connection per
+        // request.
+        let non_default_tls = matches!(
+            tls,
+            Some(
+                crate::host::http_client::TlsSelection::Selected { .. }
+                    | crate::host::http_client::TlsSelection::WithoutIdentity
+                    | crate::host::http_client::TlsSelection::Refused(_)
+            )
+        );
+        let transport = if request.extensions().get::<CarriesSecret>().is_some() {
+            secret_grpc
+        } else {
+            let transport = match tls {
+                Some(tls) => {
+                    self.outgoing_handler
+                        .grpc_transport_with(workload_id, request.uri(), tls)
+                }
+                None => self
+                    .outgoing_handler
+                    .grpc_transport_for(workload_id, request.uri()),
+            };
+            match transport {
+                Ok(transport) => transport,
+                Err(wasmtime_wasi_http::Error::HttpRequestDenied) => return deny_request(request),
+                Err(err) => return Box::new(async move { Err(err) }),
+            }
+        };
+        match transport {
+            Some(client) => {
+                Box::new(async move { client.send_grpc_request(request, options).await })
+            }
+            None if identity || non_default_tls => {
+                warn!(
+                    workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                    authority = audit_authority(request.uri()),
+                    "outgoing gRPC request denied: no transport can apply the required TLS or workload identity"
+                );
+                deny_request(request)
+            }
+            None => Box::new(send_grpc_request(
+                request,
+                options,
+                self.grpc_tls(),
+                self.egress_gate.get().cloned(),
+            )),
+        }
+    }
+
+    /// Whether `uri` is one of `workload_id`'s granted mTLS destinations.
+    fn identity_destination(&self, workload_id: &str, uri: &hyper::Uri) -> bool {
+        let Some(credentials) = self.identity.get() else {
+            return false;
+        };
+        uri.scheme() == Some(&http::uri::Scheme::HTTPS)
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+            && uri.host().is_some_and(|host| {
+                credentials.grants_mtls_destination(
+                    workload_id,
+                    host,
+                    uri.port_u16().unwrap_or(443),
+                )
+            })
     }
 
     /// The h2 (ALPN) variant of the outgoing handler's client TLS
@@ -2322,7 +3262,10 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         workload_id: &str,
         uri: &hyper::Uri,
     ) -> Option<(String, LocalTarget)> {
-        if !self.local_routing {
+        if !self.local_routing
+            || self.outgoing_handler.network_only(workload_id, uri)
+            || self.identity_destination(workload_id, uri)
+        {
             return None;
         }
         let mut matched = false;
@@ -2365,6 +3308,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
     ) -> SendFuture {
         let guest_meter = self.local_guest_meter();
         let slot = self.take_local_slot(caller);
+        let gateway_headers = Arc::clone(&self.gateway_headers);
         Box::new(async move {
             let Ok(slot) = slot else {
                 return Err(wasmtime_wasi_http::Error::ConnectionLimitReached);
@@ -2385,7 +3329,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
             let request = hyper::Request::from_parts(parts, body.boxed_unsync());
             let dispatched = tokio::time::timeout(
                 first_byte_timeout,
-                dispatch_local(&target, request, destination, guest_meter),
+                dispatch_local(&target, request, destination, guest_meter, gateway_headers),
             )
             .await;
             settle.answered(matches!(dispatched, Ok(Ok(_))));
@@ -2400,8 +3344,9 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
             // The slot is held until the body drains, and
             // `between_bytes_timeout` is applied here because the body goes
             // straight back to the guest.
-            let response = attach_slot(response, local)
-                .map(|body| TimedBody::new(body, between_bytes_timeout).boxed_unsync());
+            let response = response.map(|body| {
+                TimedBody::new(hold_slot(body, local), between_bytes_timeout).boxed_unsync()
+            });
             Ok((response, crate::host::http_client::upload_io(upload)))
         })
     }
@@ -2415,18 +3360,18 @@ fn h2_client_config(base: &rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
     Arc::new(config)
 }
 
-/// Response body that holds a quota slot until the response is fully drained.
+/// HTTP body that holds a quota slot until it is fully drained or dropped.
 ///
 /// A network request occupies its connection until the body is done, so a
 /// locally routed one has to hold its slot just as long — releasing at the
 /// response head would let a workload keep unbounded bodies streaming while the
 /// quota read as idle.
-struct SlotBody {
+struct SlotBody<T> {
     inner: WasiBody,
-    _request: LocalRequest,
+    _slot: T,
 }
 
-impl hyper::body::Body for SlotBody {
+impl<T: Unpin> hyper::body::Body for SlotBody<T> {
     type Data = bytes::Bytes;
     type Error = wasmtime_wasi_http::Error;
 
@@ -2446,17 +3391,9 @@ impl hyper::body::Body for SlotBody {
     }
 }
 
-/// Hold the local request's slot until the response body is drained.
-fn attach_slot(
-    resp: hyper::Response<WasiBody>,
-    request: LocalRequest,
-) -> hyper::Response<WasiBody> {
-    resp.map(|inner| {
-        WasiBody::new(SlotBody {
-            inner,
-            _request: request,
-        })
-    })
+/// Keep the local request or its shared slot alive with this body.
+pub(super) fn hold_slot(inner: WasiBody, slot: impl Send + Unpin + 'static) -> WasiBody {
+    WasiBody::new(SlotBody { inner, _slot: slot })
 }
 
 /// Share a local upload and its quota slot with the response and upload drain.
@@ -2694,14 +3631,55 @@ enum LocalTarget {
     Component(Arc<ComponentHandle>),
 }
 
-/// Dispatch a locally routed request to `workload_id` through the destination
-/// [`Ingress::resolve_local_target`] already picked for it.
-async fn dispatch_local(
-    workload_id: &str,
-    mut request: hyper::Request<WasiBody>,
-    target: LocalTarget,
-    guest_meter: GuestMeter,
-) -> anyhow::Result<hyper::Response<WasiBody>> {
+const WORKLOAD_ID_HEADER: HeaderName = HeaderName::from_static("x-workload-id");
+
+struct GatewayHeaders {
+    names: Vec<HeaderName>,
+    trusted: Box<dyn Fn(&IngressPeer) -> bool + Send + Sync>,
+}
+
+impl Default for GatewayHeaders {
+    fn default() -> Self {
+        Self {
+            names: vec![WORKLOAD_ID_HEADER],
+            trusted: Box::new(|peer| peer.client_certificate().is_some()),
+        }
+    }
+}
+
+impl GatewayHeaders {
+    /// Strip protected headers unless `peer` is a trusted gateway. Returns
+    /// whether they were stripped, so the caller filters trailers too.
+    fn strip_untrusted(&self, peer: &IngressPeer, headers: &mut HeaderMap) -> bool {
+        if (self.trusted)(peer) {
+            return false;
+        }
+        self.strip(headers);
+        true
+    }
+
+    fn strip(&self, headers: &mut HeaderMap) {
+        for name in &self.names {
+            headers.remove(name);
+        }
+    }
+}
+
+fn strip_ingress_trailer_frame(
+    mut frame: hyper::body::Frame<bytes::Bytes>,
+    gateway_headers: Option<&GatewayHeaders>,
+) -> hyper::body::Frame<bytes::Bytes> {
+    if let Some(trailers) = frame.trailers_mut() {
+        if let Some(gateway_headers) = gateway_headers {
+            gateway_headers.strip(trailers);
+        }
+        crate::host::ingress_identity::strip(trailers);
+    }
+    frame
+}
+
+/// Shape a guest's outgoing request as the callee would see it off the wire.
+fn prepare_local_request(request: &mut hyper::Request<WasiBody>, gateway_headers: &GatewayHeaders) {
     request
         .extensions_mut()
         .insert(ResponseBodyCompletion::Stream);
@@ -2713,6 +3691,25 @@ async fn dispatch_local(
     {
         request.headers_mut().insert(hyper::header::HOST, value);
     }
+    // Co-located callers cannot assert gateway or SPIFFE peer identity.
+    gateway_headers.strip(request.headers_mut());
+    crate::host::ingress_identity::strip(request.headers_mut());
+}
+
+/// Dispatch a locally routed request to `workload_id` through the destination
+/// [`Ingress::resolve_local_target`] already picked for it.
+async fn dispatch_local(
+    workload_id: &str,
+    mut request: hyper::Request<WasiBody>,
+    target: LocalTarget,
+    guest_meter: GuestMeter,
+    gateway_headers: Arc<GatewayHeaders>,
+) -> anyhow::Result<hyper::Response<WasiBody>> {
+    prepare_local_request(&mut request, &gateway_headers);
+    let request = request.map(|body| {
+        body.map_frame(move |frame| strip_ingress_trailer_frame(frame, Some(&gateway_headers)))
+            .boxed_unsync()
+    });
 
     let handle = match target {
         LocalTarget::Service(sender) => {
@@ -2760,6 +3757,10 @@ async fn dispatch_local(
 
 #[async_trait::async_trait]
 impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
+    fn egress(&self) -> &dyn HostEgress {
+        self
+    }
+
     async fn inject_meters(&self, meters: &crate::observability::Meters) {
         *self.meters.write().await = meters.clone();
     }
@@ -2770,7 +3771,9 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
         let shutdown_tx_clone = self.shutdown_tx.clone();
         let workload_handles = self.workload_handles.clone();
         let service_handlers = self.service_handlers.clone();
-        let tls_acceptor = self.tls_acceptor.clone();
+        let tls = self.tls.clone();
+        let gateway_headers = Arc::clone(&self.gateway_headers);
+        let identity = Arc::clone(&self.identity);
 
         // Store the shutdown sender
         *shutdown_tx_clone.write().await = Some(shutdown_tx);
@@ -2781,11 +3784,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
             .await
             .take()
             .context("HTTP server listener already consumed")?;
-        let protocol = if self.tls_acceptor.is_some() {
-            "HTTPS"
-        } else {
-            "HTTP"
-        };
+        let protocol = if self.tls.is_some() { "HTTPS" } else { "HTTP" };
         info!(addr = ?addr, protocol = protocol, "{protocol} server listening");
         // Start the HTTP server, any incoming requests call Host::handle and then it's routed
         // to the workload based on host header.
@@ -2801,7 +3800,9 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 workload_handles,
                 service_handlers,
                 &mut shutdown_rx,
-                tls_acceptor,
+                tls,
+                gateway_headers,
+                identity,
                 guest_meter,
                 connections,
                 connection_shutdown,
@@ -3041,50 +4042,376 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
             .await
             .contains_key(workload_id)
     }
+}
+
+impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
+    fn install_egress_gate(&self, gate: crate::host::egress_policy::EgressAddressGate) {
+        let _ = self.egress_gate.set(gate.clone());
+        self.outgoing_handler.install_egress_gate(gate);
+    }
+
+    fn install_workload_credentials(
+        &self,
+        credentials: crate::host::workload_identity::WorkloadCredentials,
+    ) {
+        let _ = self.identity.set(credentials.clone());
+        self.outgoing_handler
+            .install_workload_credentials(credentials);
+    }
+
+    fn sends_brokered_requests(&self) -> bool {
+        self.outgoing_handler.accepts_secrets()
+    }
+
+    fn allow_brokered_request(
+        &self,
+        caller: EgressCaller<'_>,
+        call: BrokeredCall<'_>,
+        request: &hyper::Request<WasiBody>,
+    ) -> anyhow::Result<()> {
+        self.router.allow_brokered_request(caller, call, request)
+    }
+
+    fn delegated_tls(
+        &self,
+        caller: EgressCaller<'_>,
+        request: &hyper::Request<WasiBody>,
+        allowed_hosts: &[AllowedHost],
+    ) -> anyhow::Result<(
+        crate::host::http_client::DestinationTls,
+        crate::host::egress_policy::EgressAddressGate,
+    )> {
+        anyhow::ensure!(
+            self.outgoing_handler.permits_delegated_transport(),
+            "the outgoing handler does not permit delegated transports"
+        );
+        anyhow::ensure!(
+            caller.component_id().is_some(),
+            "delegation requires an attested component"
+        );
+        anyhow::ensure!(
+            !carries_placeholder(request),
+            "delegated egress cannot resolve secret placeholders"
+        );
+        let uri = request.uri();
+        let is_https = uri
+            .scheme_str()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"));
+        anyhow::ensure!(is_https, "delegated egress requires HTTPS");
+        anyhow::ensure!(
+            uri.authority()
+                .is_some_and(|authority| !authority.as_str().contains('@')),
+            "delegated authorities cannot contain userinfo"
+        );
+        self.router
+            .allow_outgoing_request(caller.workload_id(), request, None, allowed_hosts)?;
+        let host = uri.host().context("delegated endpoint has no host")?;
+        let port = uri.port_u16().unwrap_or(443);
+        if crate::host::http_client::http_loopback_addrs(host, port).is_some() {
+            anyhow::ensure!(
+                allowed_hosts
+                    .iter()
+                    .any(|entry| entry.grants_http_loopback(uri)),
+                "the caller does not grant HTTP loopback"
+            );
+        }
+        let credentials = self
+            .identity
+            .get()
+            .context("the host has no workload identity provider")?;
+        anyhow::ensure!(
+            credentials.grants_mtls_destination(caller.workload_id(), host, port),
+            "the caller has no mTLS grant for this endpoint"
+        );
+        let tls = credentials
+            .tls_resolver(Arc::new(
+                crate::host::http_client::default_client_tls_config(),
+            ))
+            .destination_tls(caller.workload_id(), host, port)
+            .context("the caller's identity is unavailable")?;
+        let gate = self
+            .egress_gate
+            .get()
+            .context("the host egress gate is unavailable")?;
+        Ok((tls, gate.clone()))
+    }
+
+    fn set_caller_tls(
+        &self,
+        caller: &str,
+        policy: Option<Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
+    ) -> anyhow::Result<()> {
+        self.outgoing_handler
+            .set_caller_tls(caller, policy.clone())?;
+        let mut policies = self
+            .caller_tls
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match policy {
+            Some(policy) => {
+                policies.insert(Arc::from(caller), policy);
+            }
+            None => {
+                policies.remove(caller);
+            }
+        }
+        Ok(())
+    }
+
+    fn never_presents_client_identity(&self) -> bool {
+        self.outgoing_handler.never_presents_client_identity()
+    }
 
     fn outgoing_request(
         &self,
         workload_id: &str,
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        fut: RequestIoFuture,
+        allowed_hosts: &[AllowedHost],
+    ) -> SendFuture {
+        let caller = EgressCaller::new(workload_id, "", None, None);
+        // Without an attested caller there is no one to decide secrets for.
+        if carries_placeholder(&request) {
+            warn!(
+                workload_id,
+                "outgoing request denied: placeholder sent without a caller"
+            );
+            self.router.on_secret_use(&SecretUse::new(
+                caller,
+                None,
+                request.method(),
+                audit_authority(request.uri()),
+                request.uri().path(),
+                Err(&CredentialError::Undecided),
+            ));
+            return deny_request(request);
+        }
+        self.outgoing_request_from(caller, request, options, fut, allowed_hosts)
+    }
+
+    fn outgoing_request_from(
+        &self,
+        caller: EgressCaller<'_>,
         mut request: hyper::Request<WasiBody>,
         options: Option<RequestOptions>,
         fut: RequestIoFuture,
         allowed_hosts: &[AllowedHost],
     ) -> SendFuture {
+        let workload_id = caller.workload_id();
+        let component_id = caller.component_id().unwrap_or_default();
         let span = outbound_client_span(&mut request);
-        let inner: SendFuture = if let Err(e) =
+        let brokered = request.extensions().get::<BrokeredRequest>().is_some();
+        // Check even an already-connected pool entry against the host's
+        // loopback enablement and current port reservations.
+        if let Some(host) = request.uri().host()
+            && let Some(addrs) = crate::host::http_client::http_loopback_addrs(
+                host,
+                request.uri().port_u16().unwrap_or_else(|| {
+                    crate::host::allowed_hosts::default_port(
+                        request.uri().scheme_str().unwrap_or("http"),
+                    )
+                    .unwrap_or(80)
+                }),
+            )
+        {
+            // A broker binding grants an HTTPS authority, never the host's
+            // loopback interface. Report the same address denial as the dialer.
+            if brokered {
+                return refuse_request(request, wasmtime_wasi_http::Error::DestinationIpProhibited);
+            }
+            if !allowed_hosts
+                .iter()
+                .any(|entry| entry.grants_http_loopback(request.uri()))
+            {
+                return deny_request(request);
+            }
+            if let Some(gate) = self.egress_gate.get()
+                && addrs
+                    .iter()
+                    .any(|addr| gate.check_host_loopback(*addr).is_err())
+            {
+                return deny_request(request);
+            }
+        }
+        let inner: SendFuture = if brokered {
+            if self.outgoing_handler.accepts_secrets() {
+                let tls = self.resolve_destination_tls(workload_id, request.uri());
+                if matches!(tls, crate::host::http_client::TlsSelection::Refused(_)) {
+                    warn!(
+                        workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                        component_id,
+                        "brokered request refused by the caller's TLS policy"
+                    );
+                    deny_request(request)
+                } else {
+                    match self.credential_grpc_transport(workload_id, &request, Some(&tls)) {
+                        Ok(transport) => self.send_over_network(
+                            workload_id,
+                            request,
+                            options,
+                            fut,
+                            transport,
+                            Some(tls),
+                        ),
+                        Err(_) => deny_request(request),
+                    }
+                }
+            } else {
+                warn!(
+                    workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                    component_id,
+                    "brokered request refused: the outgoing handler does not accept secrets"
+                );
+                deny_request(request)
+            }
+        } else if let Err(e) =
             self.router
                 .allow_outgoing_request(workload_id, &request, options, allowed_hosts)
         {
-            warn!(workload_id = %workload_id, err = %e, "outgoing request denied by allowed_hosts policy");
+            warn!(
+                workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                err = %e,
+                "outgoing request denied by allowed_hosts policy"
+            );
             deny_request(request)
-        } else if is_grpc_request(&request) {
-            // The gRPC path is selected by the guest via a
-            // `content-type: application/grpc` header, and needs HTTP/2 rather
-            // than the HTTP/1.1 the ordinary egress pool speaks. A pooling
-            // handler serves it from its own per-workload HTTP/2 pool, under
-            // the same quota; otherwise the runtime opens a connection per
-            // request.
-            match self.outgoing_handler.grpc_transport(workload_id) {
-                Some(client) => {
-                    Box::new(async move { client.send_grpc_request(request, options).await })
-                }
-                None => Box::new(send_grpc_request(request, options, self.grpc_tls())),
-            }
-        } else if let Some((target, destination)) =
-            self.local_destination(workload_id, request.uri())
-        {
-            // Same-host short-circuit: dispatch to a co-located workload's
-            // incoming path in-memory. Checked after the gRPC branch so gRPC
-            // always egresses over the network, and after `allowed_hosts` so
-            // the short-circuit never widens a workload's egress policy.
-            // `fut`, the guest's response-consumption outcome, is dropped here
-            // as wasmtime's default sender drops it.
-            debug!(workload_id, target, uri = %request.uri(), "routing outgoing request to co-located workload");
-            span.record("wasmcloud.http.route", "local");
-            self.send_local_request(workload_id, target, destination, request, options)
         } else {
-            self.outgoing_handler
-                .send_request(workload_id, request, options, fut)
+            let tls = self.resolve_destination_tls(workload_id, request.uri());
+            let mut secret_grpc = None;
+            let substituted = if !carries_placeholder(&request) {
+                Some(Substituted::default())
+            } else {
+                let decided = if matches!(tls, crate::host::http_client::TlsSelection::Refused(_)) {
+                    Err(CredentialError::TlsRefused)
+                } else if self.outgoing_handler.accepts_secrets() {
+                    self.router
+                        .egress_secrets_for(caller)
+                        .and_then(|secrets| Ok((secrets, self.router.egress_signers_for(caller)?)))
+                        .map_err(|_| CredentialError::Undecided)
+                } else {
+                    Err(CredentialError::Unsupported)
+                };
+                // Signed last, so the signature covers the values that go out.
+                let result = decided
+                    .map_err(Refused::from)
+                    .and_then(|(secrets, signers)| {
+                        substitute_and_sign(
+                            &mut request,
+                            &secrets,
+                            &signers,
+                            std::time::SystemTime::now(),
+                        )
+                    })
+                    .and_then(|done| {
+                        if !done.used.is_empty() {
+                            secret_grpc =
+                                self.credential_grpc_transport(workload_id, &request, Some(&tls))?;
+                        }
+                        Ok(done)
+                    });
+                let authority = audit_authority(request.uri());
+                let event = |placeholder, outcome| {
+                    SecretUse::new(
+                        caller,
+                        placeholder,
+                        request.method(),
+                        authority,
+                        request.uri().path(),
+                        outcome,
+                    )
+                };
+                match &result {
+                    Ok(done) => {
+                        for placeholder in &done.used {
+                            self.router.on_secret_use(&event(Some(placeholder), Ok(())));
+                        }
+                    }
+                    Err(refused) => {
+                        warn!(
+                            workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                            component_id,
+                            authority,
+                            err = %refused.error,
+                            "outgoing request denied: secret not substituted"
+                        );
+                        self.router.on_secret_use(&event(
+                            refused.placeholder.as_deref(),
+                            Err(&refused.error),
+                        ));
+                    }
+                }
+                result.ok()
+            };
+            match substituted {
+                None => deny_request(request),
+                // A co-located workload can claim any name as a local route,
+                // so a request carrying a secret must not be offered one.
+                Some(done) if !done.used.is_empty() => {
+                    let send = Box::into_pin(self.send_over_network(
+                        workload_id,
+                        request,
+                        options,
+                        fut,
+                        secret_grpc,
+                        Some(tls),
+                    ));
+                    Box::new(async move {
+                        let (mut response, io) = send.await?;
+                        let done = Arc::new(done);
+                        done.revert(response.headers_mut());
+                        let reverting = Arc::clone(&done);
+                        let response = response.map(|body| {
+                            body.map_frame(move |frame| match frame.into_trailers() {
+                                Ok(mut trailers) => {
+                                    reverting.revert(&mut trailers);
+                                    hyper::body::Frame::trailers(trailers)
+                                }
+                                Err(frame) => frame,
+                            })
+                        });
+                        Ok((scrub_signed_response(response, done), io))
+                    })
+                }
+                Some(_) => {
+                    use crate::host::http_client::TlsSelection;
+                    let local = if is_grpc_request(&request)
+                        || matches!(
+                            tls,
+                            TlsSelection::Selected { .. } | TlsSelection::Refused(_)
+                        ) {
+                        None
+                    } else {
+                        self.local_destination(workload_id, request.uri())
+                    };
+                    match local {
+                        Some((target, destination)) => {
+                            // Same-host short-circuit: dispatch to a co-located workload's
+                            // incoming path in-memory. gRPC always egresses over the network,
+                            // and this runs after `allowed_hosts` so the short-circuit never
+                            // widens a workload's egress policy. `fut`, the guest's
+                            // response-consumption outcome, is dropped here as wasmtime's
+                            // default sender drops it.
+                            debug!(workload_id, target, uri = %request.uri(), "routing outgoing request to co-located workload");
+                            span.record("wasmcloud.http.route", "local");
+                            self.send_local_request(
+                                workload_id,
+                                target,
+                                destination,
+                                request,
+                                options,
+                            )
+                        }
+                        None => self.send_over_network(
+                            workload_id,
+                            request,
+                            options,
+                            fut,
+                            None,
+                            Some(tls),
+                        ),
+                    }
+                }
+            }
         };
         // Instrument the whole send so the span is current while the response
         // is awaited; `record_outbound_status` then lands on this span.
@@ -3358,7 +4685,9 @@ async fn run_http_server<T: Router>(
     workload_handles: WorkloadHandles,
     service_handlers: ServiceHandlers,
     shutdown_rx: &mut mpsc::Receiver<()>,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls: Option<Arc<IngressTls>>,
+    gateway_headers: Arc<GatewayHeaders>,
+    identity: crate::host::ingress_identity::IdentitySlot,
     guest_meter: GuestMeter,
     connections: ConnectionLimit,
     connection_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
@@ -3410,12 +4739,22 @@ async fn run_http_server<T: Router>(
 
                         let handles_clone = workload_handles.clone();
                         let service_handlers_clone = service_handlers.clone();
-                        let tls_acceptor_clone = tls_acceptor.clone();
+                        let tls_connection = tls.as_ref().map(|tls| (tls.connection(), tls.requires_client_certificate()));
+                        let trust_revoked = tls_connection.as_ref()
+                            .map(|((_, revoked), _)| revoked.clone())
+                            .unwrap_or_default();
                         let handler_clone = handler.clone();
                         let guest_meter = guest_meter.clone();
+                        let gateway_headers = Arc::clone(&gateway_headers);
+                        let identity = Arc::clone(&identity);
+                        // Filled in once the handshake is done, before any
+                        // request is read.
+                        let connection: Arc<OnceLock<Arc<crate::host::ingress_identity::IngressConnection>>> =
+                            Arc::default();
+                        let served_connection = Arc::clone(&connection);
                         // What a guest is told it was reached over: this
                         // listener's own scheme, not a header a client can set.
-                        let client_scheme = if tls_acceptor.is_some() {
+                        let client_scheme = if tls_connection.is_some() {
                             hyper::http::uri::Scheme::HTTPS
                         } else {
                             hyper::http::uri::Scheme::HTTP
@@ -3427,13 +4766,21 @@ async fn run_http_server<T: Router>(
                             let _slot = slot;
                             let requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
                             let first_request = Arc::clone(&requested);
-                            let service = hyper::service::service_fn(move |req| {
+                            // Built once the peer is known, which for TLS is
+                            // after the handshake. Every request carries it, so
+                            // a router can tell an authenticated caller apart.
+                            let service = move |peer: IngressPeer| hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                                let strip_gateway_trailers = gateway_headers
+                                    .strip_untrusted(&peer, req.headers_mut())
+                                    .then(|| Arc::clone(&gateway_headers));
+                                req.extensions_mut().insert(peer.clone());
                                 first_request.store(true, std::sync::atomic::Ordering::Relaxed);
                                 let handles = handles_clone.clone();
                                 let service_handlers = service_handlers_clone.clone();
                                 let handler = handler_clone.clone();
                                 let guest_meter = guest_meter.clone();
                                 let scheme = client_scheme.clone();
+                                let connection = served_connection.get().cloned();
                                 async move {
                                     let extractor = opentelemetry_http::HeaderExtractor(req.headers());
                                     let remote_context =
@@ -3441,7 +4788,7 @@ async fn run_http_server<T: Router>(
 
                                     // Defer `#[instrument]` until the propagated parent is active.
                                     async move {
-                                        handle_http_request(handler, req, scheme, handles, service_handlers, guest_meter).await
+                                        handle_http_request(handler, req, scheme, handles, service_handlers, guest_meter, connection, strip_gateway_trailers).await
                                     }
                                     .with_context(remote_context)
                                     .await
@@ -3463,34 +4810,45 @@ async fn run_http_server<T: Router>(
                                 .keep_alive_interval(Some(Duration::from_secs(20)));
 
                             let serve = async {
-                            if let Some(acceptor) = tls_acceptor_clone {
+                            if let Some(((acceptor, _), require_listener_ca)) = tls_connection {
                                 // Handle HTTPS connection. Bounded, because a
                                 // handshake nobody finishes holds a connection
                                 // slot that no request will ever release.
                                 let handshake = tokio::time::timeout(
                                     TLS_HANDSHAKE_TIMEOUT,
-                                    acceptor.accept(client),
+                                    crate::host::ingress_identity::accept(&acceptor, require_listener_ca, &identity, client),
                                 );
                                 match handshake.await {
                                     Err(_) => {
                                         warn!(addr = ?client_addr, "TLS handshake timed out");
                                         Ok(())
                                     }
-                                    Ok(Ok(tls_stream)) => {
+                                    Ok(Ok((tls_stream, established))) => {
+                                        if let Some(established) = established {
+                                            let _ = connection.set(established);
+                                        }
+                                        let peer = IngressPeer::new(
+                                            client_addr,
+                                            tls_stream.get_ref().1.peer_certificates().filter(|_| require_listener_ca).and_then(|chain| chain.first()),
+                                        );
                                         serve_until_stopped!(
-                                            builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), service),
+                                            builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), service(peer)),
                                             stopping
                                         )
                                     }
                                     Ok(Err(e)) => {
-                                        error!(addr = ?client_addr, err = ?e, "TLS handshake failed");
+                                        // A peer's failure, not the host's: with a
+                                        // CA configured, any client without a
+                                        // valid certificate ends up here.
+                                        debug!(addr = ?client_addr, err = ?e, "TLS handshake failed");
                                         Ok(())
                                     }
                                 }
                             } else {
                                 // Handle HTTP/h2c connection
+                                let peer = IngressPeer::new(client_addr, None);
                                 serve_until_stopped!(
-                                    builder.serve_connection_with_upgrades(TokioIo::new(client), service),
+                                    builder.serve_connection_with_upgrades(TokioIo::new(client), service(peer)),
                                     stopping
                                 )
                             }
@@ -3516,6 +4874,10 @@ async fn run_http_server<T: Router>(
                                     // unanswered and unread. Polling first is what
                                     // makes "sent no request" mean it.
                                     biased;
+                                    () = trust_revoked.cancelled() => {
+                                        debug!(addr = ?client_addr, "closing a connection after ingress client trust changed");
+                                        return;
+                                    }
                                     result = &mut serve => break result,
                                     () = &mut deadline, if !expired => {
                                         expired = true;
@@ -3574,6 +4936,7 @@ fn ended_in_timeout(e: &(dyn std::error::Error + 'static)) -> bool {
 /// How often each per-request ingress warning may be logged.
 const INGRESS_WARN_INTERVAL: Duration = Duration::from_secs(10);
 static INVALID_AUTHORITY_WARN: RateLimitedWarn = RateLimitedWarn::new(INGRESS_WARN_INTERVAL);
+static PLACEHOLDER_INBOUND_WARN: RateLimitedWarn = RateLimitedWarn::new(INGRESS_WARN_INTERVAL);
 static ROUTE_FAILURE_WARN: RateLimitedWarn = RateLimitedWarn::new(INGRESS_WARN_INTERVAL);
 /// `poolSize` on a wasip2 HTTP handler at `warn`, once per interval however
 /// many bind; the rest are logged at `debug`.
@@ -3601,6 +4964,7 @@ fn error_response(status: u16) -> hyper::Response<WasiBody> {
 /// - `http.response.status_code` is recorded before returning so span-metrics
 ///   collectors can break down requests by 2xx/4xx/5xx.
 /// - `otel.status_code` is set to `ERROR` for 5xx; 4xx stays UNSET per semconv.
+#[allow(clippy::too_many_arguments)]
 #[instrument(skip_all, fields(
     // There are no path-based route templates, so the OTel HTTP server span
     // name falls back to the request method. Keep the static tracing name for
@@ -3631,6 +4995,8 @@ async fn handle_http_request<T: Router>(
     workload_handles: WorkloadHandles,
     service_handlers: ServiceHandlers,
     guest_meter: GuestMeter,
+    connection: Option<Arc<crate::host::ingress_identity::IngressConnection>>,
+    strip_gateway_trailers: Option<Arc<GatewayHeaders>>,
 ) -> Result<hyper::Response<WasiBody>, hyper::Error> {
     let completion = ResponseBodyCompletion::for_network(req.version());
     req.extensions_mut().insert(completion);
@@ -3652,6 +5018,19 @@ async fn handle_http_request<T: Router>(
         record_response_status(&resp);
         return Ok(resp);
     }
+    if carries_placeholder(&req) {
+        match PLACEHOLDER_INBOUND_WARN.admit() {
+            Some(suppressed) => warn!(
+                suppressed,
+                "rejecting an inbound request that carries an egress placeholder"
+            ),
+            None => debug!("rejecting an inbound request that carries an egress placeholder"),
+        }
+        let resp = error_response(400);
+        record_response_status(&resp);
+        return Ok(resp);
+    }
+    crate::host::ingress_identity::strip(req.headers_mut());
     let method = req.method().clone();
     let uri = req.uri().clone();
 
@@ -3676,6 +5055,16 @@ async fn handle_http_request<T: Router>(
         }
     };
 
+    if let Some(connection) = &connection
+        && let Err(status) =
+            crate::host::ingress_identity::admit(connection, &workload_id, req.headers_mut())
+    {
+        debug!(host = %workload_id, "refusing a request routed away from the identity that served its connection");
+        let resp = error_response(status);
+        record_response_status(&resp);
+        return Ok(resp);
+    }
+
     debug!(
         method = %method,
         uri = %uri,
@@ -3686,7 +5075,13 @@ async fn handle_http_request<T: Router>(
     // Box the network body into the shared body type so the service channel
     // and per-request invoke path accept both network ingress and locally
     // routed requests (see `dispatch_local`).
-    let req = req.map(|body| body.map_err(wasmtime_wasi_http::Error::from).boxed_unsync());
+    let req = req.map(|body| {
+        body.map_err(wasmtime_wasi_http::Error::from)
+            .map_frame(move |frame| {
+                strip_ingress_trailer_frame(frame, strip_gateway_trailers.as_deref())
+            })
+            .boxed_unsync()
+    });
 
     // If this workload's long-lived service serves HTTP, deliver the request to
     // it (preserving its in-memory state) instead of the per-request path.
@@ -4050,114 +5445,121 @@ fn split_host_port(host: &str) -> (&str, Option<u16>) {
 }
 
 /// Invoke the component handler for the given workload
-async fn invoke_component_handler(
+fn invoke_component_handler(
     // Resolved once when the route was registered: this runs per request.
     handle: &ComponentHandle,
     req: hyper::Request<WasiBody>,
     guest_meter: GuestMeter,
-) -> anyhow::Result<hyper::Response<WasiBody>> {
-    let completion = ResponseBodyCompletion::for_request(&req);
-    let ComponentHandle {
-        workload: workload_handle,
-        instance_pre,
-        component_id,
-        identity,
-        targets_p3,
-        pool,
-    } = handle;
-    let component_id = component_id.as_str();
-    if *targets_p3 {
-        // A component that keeps instances warm serves this on one of them,
-        // alongside whatever else that instance already has in flight. Only
-        // when every warm instance is full and the pool is at `pool_size` does
-        // the request fall through to a store of its own.
-        let mut reclaimed = None;
-        let req = if let Some(pool) = pool.as_ref() {
-            use crate::engine::instance_driver::InstanceJob;
-            use crate::engine::instance_pool::Declined;
-            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-            let call = DispatchedCall::new("HTTP (pooled)", crate::timeouts::http_response());
-            let job = InstanceJob::Http(Box::new(ServiceHttpJob {
-                span: tracing::Span::current(),
-                req,
-                resp_tx,
-                abandoned: call.flag(),
-            }));
-            let outcome =
-                crate::engine::instance_pool::offer_or_install(pool, instance_pre, job, || {
-                    workload_handle.new_store_as(component_id, Some(identity))
-                })
-                .await?;
-            match outcome {
-                Ok(()) => {
-                    let (resp, watch) = call
-                        .await_head(resp_rx)
-                        .await
-                        .ok_or_else(|| anyhow::anyhow!("pooled instance produced no response"))?;
-                    let resp =
-                        resp.map_err(|_| anyhow::anyhow!("pooled instance dropped the request"))??;
-                    return Ok(watch_body(resp, watch, completion));
-                }
-                // Every warm instance was busy; serve it cold below.
-                Err(Declined {
-                    job: InstanceJob::Http(job),
-                    instance,
-                }) => {
-                    reclaimed = instance;
-                    job.req
-                }
-                // A job comes back as the variant it went in as, so this is
-                // unreachable — but not worth a panic on a request path.
-                Err(Declined { job: other, .. }) => {
-                    debug_assert!(false, "an HTTP job cannot come back as another kind");
-                    anyhow::bail!(
-                        "instance pool returned a {} job for an HTTP request",
-                        match other {
-                            InstanceJob::Linked(_) => "linked",
-                            InstanceJob::Messaging(_) => "messaging",
-                            InstanceJob::Guest(_) => "dispatched",
-                            InstanceJob::Http(_) => "http",
-                        }
-                    );
-                }
-            }
-        } else {
-            req
-        };
-
-        let cold = match reclaimed {
-            Some(built) => built,
-            None => {
-                let mut store = workload_handle
-                    .new_store_as(component_id, Some(identity))
+) -> futures::future::BoxFuture<'_, anyhow::Result<hyper::Response<WasiBody>>> {
+    // Keep request dispatch's concrete future inside the runtime crate.
+    Box::pin(async move {
+        let completion = ResponseBodyCompletion::for_request(&req);
+        let ComponentHandle {
+            workload: workload_handle,
+            instance_pre,
+            component_id,
+            identity,
+            targets_p3,
+            pool,
+        } = handle;
+        let component_id = component_id.as_str();
+        if *targets_p3 {
+            // A component that keeps instances warm serves this on one of them,
+            // alongside whatever else that instance already has in flight. Only
+            // when every warm instance is full and the pool is at `pool_size` does
+            // the request fall through to a store of its own.
+            let mut reclaimed = None;
+            let req = if let Some(pool) = pool.as_ref() {
+                use crate::engine::instance_driver::InstanceJob;
+                use crate::engine::instance_pool::Declined;
+                let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+                let call = DispatchedCall::new("HTTP (pooled)", crate::timeouts::http_response());
+                let job = InstanceJob::Http(Box::new(ServiceHttpJob {
+                    span: tracing::Span::current(),
+                    req,
+                    resp_tx,
+                    abandoned: call.flag(),
+                }));
+                let outcome =
+                    crate::engine::instance_pool::offer_or_install(pool, instance_pre, job, || {
+                        workload_handle.new_store_as(component_id, Some(identity))
+                    })
                     .await?;
-                let instance = instance_pre
-                    .instantiate_async(&mut store)
-                    .await
-                    .map_err(|e| {
-                        crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
-                    })?;
-                crate::engine::instance_pool::ComponentInstance { store, instance }
-            }
-        };
-        let call = DispatchedCall::new("HTTP (cold store)", crate::timeouts::http_response());
-        let flag = call.flag();
-        let (resp, watch) = call
-            .await_head(crate::host::http_p3::handle_component_request_p3(
-                cold, req, flag,
-            ))
-            .await
-            .ok_or_else(|| anyhow::anyhow!("cold instance produced no response"))?;
-        return Ok(watch_body(resp?, watch, completion));
-    }
+                match outcome {
+                    Ok(()) => {
+                        let (resp, watch) = call.await_head(resp_rx).await.ok_or_else(|| {
+                            anyhow::anyhow!("pooled instance produced no response")
+                        })?;
+                        let resp = resp.map_err(|_| {
+                            anyhow::anyhow!("pooled instance dropped the request")
+                        })??;
+                        return Ok(watch_body(resp, watch, completion));
+                    }
+                    // Every warm instance was busy; serve it cold below.
+                    Err(Declined {
+                        job: InstanceJob::Http(job),
+                        instance,
+                    }) => {
+                        reclaimed = instance;
+                        job.req
+                    }
+                    // A job comes back as the variant it went in as, so this is
+                    // unreachable — but not worth a panic on a request path.
+                    Err(Declined { job: other, .. }) => {
+                        debug_assert!(false, "an HTTP job cannot come back as another kind");
+                        anyhow::bail!(
+                            "instance pool returned a {} job for an HTTP request",
+                            match other {
+                                InstanceJob::Linked(_) => "linked",
+                                InstanceJob::Messaging(_) => "messaging",
+                                InstanceJob::Guest(_) => "dispatched",
+                                InstanceJob::Http(_) => "http",
+                            }
+                        );
+                    }
+                }
+            } else {
+                req
+            };
 
-    // The p2 path still builds and instantiates per request: its store is
-    // owned by a detached task that outlives the response head, so recovering
-    // it for reuse needs a restructure the p3 path did not.
-    let store = workload_handle
-        .new_store_as(component_id, Some(identity))
-        .await?;
-    handle_component_request(store, instance_pre.clone(), req, guest_meter, identity).await
+            let cold = match reclaimed {
+                Some(built) => built,
+                None => {
+                    let mut store = workload_handle
+                        .new_store_as(component_id, Some(identity))
+                        .await?;
+                    let instance =
+                        instance_pre
+                            .instantiate_async(&mut store)
+                            .await
+                            .map_err(|e| {
+                                crate::engine::pool_usage::explain_instantiate_failure(
+                                    store.data(),
+                                    e,
+                                )
+                            })?;
+                    crate::engine::instance_pool::ComponentInstance { store, instance }
+                }
+            };
+            let call = DispatchedCall::new("HTTP (cold store)", crate::timeouts::http_response());
+            let flag = call.flag();
+            let (resp, watch) = call
+                .await_head(crate::host::http_p3::handle_component_request_p3(
+                    cold, req, flag,
+                ))
+                .await
+                .ok_or_else(|| anyhow::anyhow!("cold instance produced no response"))?;
+            return Ok(watch_body(resp?, watch, completion));
+        }
+
+        // The p2 path still builds and instantiates per request: its store is
+        // owned by a detached task that outlives the response head, so recovering
+        // it for reuse needs a restructure the p3 path did not.
+        let store = workload_handle
+            .new_store_as(component_id, Some(identity))
+            .await?;
+        handle_component_request(store, instance_pre.clone(), req, guest_meter, identity).await
+    })
 }
 
 /// Handle a component request using WASI HTTP (copied from wash/crates/src/cli/dev.rs)
@@ -4248,73 +5650,6 @@ pub async fn handle_component_request(
     }
 }
 
-/// Load TLS configuration from certificate and key files
-/// Extracted from wash dev command for reuse in HTTP server plugin
-async fn load_tls_config(
-    cert_path: &Path,
-    key_path: &Path,
-    ca_path: Option<&Path>,
-) -> anyhow::Result<ServerConfig> {
-    // Load certificate chain
-    let cert_data = tokio::fs::read(cert_path).await.context(format!(
-        "Failed to read certificate file: {}",
-        cert_path.display()
-    ))?;
-    let cert_chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_data)
-        .collect::<Result<Vec<_>, _>>()
-        .context(format!(
-            "Failed to parse certificate file: {}",
-            cert_path.display()
-        ))?;
-
-    ensure!(
-        !cert_chain.is_empty(),
-        "No certificates found in file: {}",
-        cert_path.display()
-    );
-
-    // Load private key
-    let key_data = tokio::fs::read(key_path).await.context(format!(
-        "Failed to read private key file: {}",
-        key_path.display()
-    ))?;
-    let key = PrivateKeyDer::from_pem_slice(&key_data).context(format!(
-        "Failed to parse private key file: {}",
-        key_path.display()
-    ))?;
-
-    // Create rustls server config
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .context("failed to create TLS configuration")?;
-
-    // Advertise both h2 and http/1.1 via ALPN
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
-    // If CA is provided, configure client certificate verification
-    if let Some(ca_path) = ca_path {
-        let ca_data = tokio::fs::read(ca_path)
-            .await
-            .context(format!("failed to read CA file: {}", ca_path.display()))?;
-        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&ca_data)
-            .collect::<Result<Vec<_>, _>>()
-            .context(format!("failed to parse CA file: {}", ca_path.display()))?;
-
-        ensure!(
-            !ca_certs.is_empty(),
-            "No CA certificates found in file: {}",
-            ca_path.display()
-        );
-
-        // Note: Client certificate verification configuration would go here
-        // For now, we'll keep it simple without client cert verification
-        debug!("CA certificate loaded, but client certificate verification not yet implemented");
-    }
-
-    Ok(config)
-}
-
 /// Checks whether an outgoing request is permitted by the `allowed_hosts`
 /// policy.
 ///
@@ -4366,7 +5701,14 @@ async fn drain_denied_body(mut body: WasiBody, timeout: Duration) {
 }
 
 /// Refuse an outgoing request while briefly draining its body.
-fn deny_request(request: hyper::Request<WasiBody>) -> SendFuture {
+pub(crate) fn deny_request(request: hyper::Request<WasiBody>) -> SendFuture {
+    refuse_request(request, wasmtime_wasi_http::Error::HttpRequestDenied)
+}
+
+pub(crate) fn refuse_request(
+    request: hyper::Request<WasiBody>,
+    reason: wasmtime_wasi_http::Error,
+) -> SendFuture {
     static DRAINS: std::sync::LazyLock<Arc<Semaphore>> =
         std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_DENIED_BODY_DRAINS)));
     if let Ok(permit) = Arc::clone(&DRAINS).try_acquire_owned() {
@@ -4375,7 +5717,7 @@ fn deny_request(request: hyper::Request<WasiBody>) -> SendFuture {
             drain_denied_body(request.into_body(), DENIED_BODY_DRAIN_TIMEOUT).await;
         });
     }
-    Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) })
+    Box::new(async move { Err(reason) })
 }
 
 /// The I/O future of an inbound `wasi:http` 0.3 request; see [`p3_request`].
@@ -4596,6 +5938,7 @@ async fn send_grpc_request(
     mut request: hyper::Request<WasiBody>,
     options: Option<RequestOptions>,
     tls: Arc<rustls::ClientConfig>,
+    gate: Option<crate::host::egress_policy::EgressAddressGate>,
 ) -> SendResult {
     use crate::host::http_client::{
         connect_http_tcp, connect_http_tls, request_authority, spawn_conn_worker, to_origin_form,
@@ -4613,10 +5956,16 @@ async fn send_grpc_request(
         .and_then(|o| o.between_bytes_timeout)
         .unwrap_or(Duration::from_secs(600));
 
-    let use_tls = request.uri().scheme() == Some(&hyper::http::uri::Scheme::HTTPS);
+    // The permission hook derives ports from the URI scheme. Accept only the
+    // schemes whose default ports agree with this HTTP transport.
+    let use_tls = match request.uri().scheme_str() {
+        Some("http") => false,
+        Some("https") => true,
+        _ => return Err(Error::HttpRequestUriInvalid),
+    };
 
     let authority = request_authority(&request, use_tls).ok_or(Error::HttpRequestUriInvalid)?;
-    let tcp_stream = connect_http_tcp(&authority, connect_timeout).await?;
+    let tcp_stream = connect_http_tcp(&authority, connect_timeout, gate.as_ref()).await?;
 
     let (mut sender, conn_worker) = if use_tls {
         let stream = connect_http_tls(tls, &authority, tcp_stream).await?;
@@ -4928,8 +6277,9 @@ mod tests {
 
     /// Spawn an HTTP/2-over-TLS server (h2 ALPN) whose certificate chains to a
     /// private CA (an IP SAN, so tests dial 127.0.0.1 directly), answering
-    /// every request with `200 ok`. Returns the bound port and the CA PEM.
-    async fn private_ca_h2_server() -> (u16, String) {
+    /// every request with `200 ok`. Returns the bound port, the CA PEM, and
+    /// each request's `authorization` header.
+    async fn private_ca_h2_server() -> (u16, String, Arc<Mutex<Vec<Option<HeaderValue>>>>) {
         crate::init_crypto();
         let certified_key =
             rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
@@ -4939,14 +6289,16 @@ mod tests {
             rustls::pki_types::PrivateKeyDer::try_from(certified_key.signing_key.serialize_der())
                 .unwrap();
 
-        let mut server_config = ServerConfig::builder()
+        let mut server_config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der)
             .unwrap();
         server_config.alpn_protocols = vec![b"h2".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<Option<HeaderValue>>>> = Arc::default();
+        let recorded = Arc::clone(&seen);
         tokio::spawn(async move {
             loop {
                 let (stream, _) = match listener.accept().await {
@@ -4954,16 +6306,22 @@ mod tests {
                     Err(_) => return,
                 };
                 let acceptor = acceptor.clone();
+                let seen = Arc::clone(&recorded);
                 tokio::spawn(async move {
                     // Failed handshakes (the untrusted-CA case) just drop.
                     let Ok(tls) = acceptor.accept(stream).await else {
                         return;
                     };
                     let service = hyper::service::service_fn(
-                        |_req: hyper::Request<hyper::body::Incoming>| async {
-                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                                http_body_util::Full::new(bytes::Bytes::from_static(b"ok")),
-                            ))
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            seen.lock()
+                                .unwrap()
+                                .push(req.headers().get(hyper::header::AUTHORIZATION).cloned());
+                            async {
+                                Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                    http_body_util::Full::new(bytes::Bytes::from_static(b"ok")),
+                                ))
+                            }
                         },
                     );
                     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -4972,7 +6330,7 @@ mod tests {
                 });
             }
         });
-        (port, ca_pem)
+        (port, ca_pem, seen)
     }
 
     fn grpc_options() -> Option<RequestOptions> {
@@ -4981,6 +6339,40 @@ mod tests {
             first_byte_timeout: Some(Duration::from_secs(5)),
             between_bytes_timeout: Some(Duration::from_secs(5)),
         })
+    }
+
+    #[tokio::test]
+    async fn grpc_fallback_rejects_non_http_schemes_before_connecting() -> anyhow::Result<()> {
+        let tls = h2_client_config(&crate::host::http_client::default_client_tls_config());
+        let gate = crate::host::egress_policy::EgressAddressGate::from_socket_policy(
+            &crate::sockets::policy::SocketPolicy::default(),
+        );
+        for uri in [
+            "ftp://host.wasmcloud.internal/svc.Test/Call",
+            "ftp://host.wasmcloud.internal:21/svc.Test/Call",
+            "ws://host.wasmcloud.internal/svc.Test/Call",
+            "wss://host.wasmcloud.internal/svc.Test/Call",
+        ] {
+            let request = hyper::Request::builder()
+                .uri(uri)
+                .header(hyper::header::CONTENT_TYPE, "application/grpc")
+                .body(WasiBody::default())?;
+            let result = send_grpc_request(
+                request,
+                grpc_options(),
+                Arc::clone(&tls),
+                Some(gate.clone()),
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(wasmtime_wasi_http::Error::HttpRequestUriInvalid)
+                ),
+                "{uri}"
+            );
+        }
+        Ok(())
     }
 
     /// The gRPC egress fast path must verify TLS against the roots configured
@@ -4992,7 +6384,7 @@ mod tests {
     async fn grpc_path_picks_up_configured_roots() {
         use core::task::{Context as TaskContext, Waker};
 
-        let (port, ca_pem) = private_ca_h2_server().await;
+        let (port, ca_pem, _) = private_ca_h2_server().await;
         let dir = tempfile::tempdir().unwrap();
         let ca_path = dir.path().join("ca.pem");
         std::fs::write(&ca_path, ca_pem).unwrap();
@@ -5003,6 +6395,7 @@ mod tests {
             build_request(&uri),
             grpc_options(),
             h2_client_config(&crate::host::http_client::default_client_tls_config()),
+            None,
         )
         .await
         else {
@@ -5021,8 +6414,13 @@ mod tests {
         }
         .build()
         .unwrap();
-        let Ok((response, io)) =
-            send_grpc_request(build_request(&uri), grpc_options(), h2_client_config(&tls)).await
+        let Ok((response, io)) = send_grpc_request(
+            build_request(&uri),
+            grpc_options(),
+            h2_client_config(&tls),
+            None,
+        )
+        .await
         else {
             panic!("request with the private CA trusted should succeed");
         };
@@ -5131,6 +6529,8 @@ mod tests {
                 ServiceHandlers::default(),
                 &mut shutdown_rx,
                 None,
+                Arc::default(),
+                Arc::default(),
                 Meters::default().guest(),
                 ConnectionLimit::new(1),
                 Arc::default(),
@@ -5294,6 +6694,8 @@ mod tests {
                 ServiceHandlers::default(),
                 &mut shutdown_rx,
                 None,
+                Arc::default(),
+                Arc::default(),
                 Meters::default().guest(),
                 served,
                 Arc::default(),
@@ -5468,6 +6870,222 @@ mod tests {
         }
     }
 
+    /// A custom handler that never learned about caller TLS refuses a policy,
+    /// so the caller fails to start instead of sending without its trust.
+    #[tokio::test]
+    async fn caller_tls_cannot_fall_back_to_an_unaware_custom_handler() {
+        struct Nothing;
+        impl crate::host::http_client::CallerTlsPolicy for Nothing {
+            fn select(
+                &self,
+                _request: &crate::host::http_client::TlsRequest<'_>,
+            ) -> crate::host::http_client::TlsSelection {
+                crate::host::http_client::TlsSelection::Default
+            }
+        }
+        let server = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse().unwrap())
+            .outgoing_handler(SpyHandler {
+                called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })
+            .build()
+            .await
+            .unwrap();
+        assert!(
+            server
+                .set_caller_tls("plugin", Some(Arc::new(Nothing)))
+                .is_err()
+        );
+        server.set_caller_tls("plugin", None).unwrap();
+    }
+
+    /// Destination overrides from the workload resolver stay on the network,
+    /// where the connector applies their identity and credential lifetime.
+    #[test]
+    fn destination_tls_overrides_keep_requests_on_the_network() {
+        use crate::host::http_client::{ClientTlsConfigResolver, DestinationTls};
+        struct OverrideInternal(Arc<rustls::ClientConfig>);
+        impl ClientTlsConfigResolver for OverrideInternal {
+            fn config_for(&self, _: &str) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.0)
+            }
+            fn host_config(&self) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.0)
+            }
+            fn destination_tls(&self, _: &str, host: &str, _: u16) -> Option<DestinationTls> {
+                (host == "selected.internal").then(|| DestinationTls::new(Arc::clone(&self.0)))
+            }
+        }
+        let handler = DefaultOutgoingHandler::with_tls_config_resolver(Arc::new(OverrideInternal(
+            crate::host::http_client::default_client_tls_config(),
+        )));
+        let network_only = |host: &str| {
+            handler.network_only("workload", &format!("https://{host}/").parse().unwrap())
+        };
+        assert!(network_only("selected.internal"));
+        assert!(!network_only("other.internal"));
+    }
+
+    /// A caller is kept off the co-located short-circuit exactly where its
+    /// policy decides something the short-circuit would skip, and only while
+    /// the policy is installed.
+    #[test]
+    fn a_callers_policy_decides_its_destination_tls() {
+        use crate::host::http_client::{CallerTlsPolicy, TlsRequest, TlsSelection};
+        struct ByHost;
+        impl CallerTlsPolicy for ByHost {
+            fn select(&self, request: &TlsRequest<'_>) -> TlsSelection {
+                match request.uri.host() {
+                    Some("selected.internal") => TlsSelection::Selected {
+                        key: "k".into(),
+                        rotation: 0,
+                        config: crate::host::http_client::default_client_tls_config(),
+                    },
+                    Some("refused.internal") => TlsSelection::Refused("no".into()),
+                    Some("default.internal") => TlsSelection::Default,
+                    _ => TlsSelection::WithoutIdentity,
+                }
+            }
+        }
+        let handler = DefaultOutgoingHandler::default();
+        let applies = |caller: &str, host: &str| {
+            !matches!(
+                handler.destination_tls(caller, &format!("https://{host}/").parse().unwrap()),
+                TlsSelection::Default | TlsSelection::WithoutIdentity
+            )
+        };
+        assert!(!applies("plugin", "selected.internal"));
+        handler
+            .set_caller_tls("plugin", Some(Arc::new(ByHost)))
+            .unwrap();
+        assert!(applies("plugin", "selected.internal"));
+        assert!(applies("plugin", "refused.internal"));
+        assert!(!applies("plugin", "default.internal"));
+        assert!(!applies("plugin", "other.internal"));
+        assert!(!applies("other", "selected.internal"));
+        handler.set_caller_tls("plugin", None).unwrap();
+        assert!(!applies("plugin", "selected.internal"));
+    }
+
+    /// A refusal from the caller's policy reaches the guest as
+    /// `http-request-denied`, for gRPC as for plain HTTP.
+    #[tokio::test]
+    async fn a_refusing_caller_policy_denies_every_request() {
+        struct Refuse;
+        impl crate::host::http_client::CallerTlsPolicy for Refuse {
+            fn select(
+                &self,
+                _request: &crate::host::http_client::TlsRequest<'_>,
+            ) -> crate::host::http_client::TlsSelection {
+                crate::host::http_client::TlsSelection::Refused("test".into())
+            }
+        }
+        let server = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse().unwrap())
+            .build()
+            .await
+            .unwrap();
+        server
+            .set_caller_tls("plugin", Some(Arc::new(Refuse)))
+            .unwrap();
+        for grpc in [false, true] {
+            let mut request = build_request("https://example.com/");
+            if grpc {
+                request
+                    .headers_mut()
+                    .insert("content-type", "application/grpc".parse().unwrap());
+            }
+            let result = Box::into_pin(server.outgoing_request(
+                "plugin",
+                request,
+                None,
+                no_io(),
+                &[AllowedHost::Any],
+            ))
+            .await;
+            assert!(matches!(
+                result,
+                Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+            ));
+        }
+    }
+
+    /// A custom `OutgoingHandler` that overrides `set_caller_tls` without
+    /// overriding `destination_tls`, `send_request_with`, or
+    /// `grpc_transport_with` must still fail closed rather than bypassing the
+    /// installed caller TLS policy.
+    #[tokio::test]
+    async fn partial_outgoing_handler_cannot_bypass_installed_caller_tls() {
+        use crate::host::http_client::{CallerTlsPolicy, TlsRequest, TlsSelection};
+
+        struct PartialWrapper;
+        impl OutgoingHandler for PartialWrapper {
+            fn send_request(
+                &self,
+                _workload_id: &str,
+                _request: hyper::Request<WasiBody>,
+                _options: Option<RequestOptions>,
+                _fut: RequestIoFuture,
+            ) -> SendFuture {
+                panic!("send_request must not be reached when caller TLS is non-Default");
+            }
+
+            fn set_caller_tls(
+                &self,
+                _caller: &str,
+                _policy: Option<Arc<dyn CallerTlsPolicy>>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct SelectOrRefuse;
+        impl CallerTlsPolicy for SelectOrRefuse {
+            fn select(&self, request: &TlsRequest<'_>) -> TlsSelection {
+                if request.uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
+                    TlsSelection::Selected {
+                        key: "k".into(),
+                        rotation: 0,
+                        config: crate::host::http_client::default_client_tls_config(),
+                    }
+                } else {
+                    TlsSelection::Refused("plaintext refused".into())
+                }
+            }
+        }
+
+        let server = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse().unwrap())
+            .outgoing_handler(PartialWrapper)
+            .build()
+            .await
+            .unwrap();
+        server
+            .set_caller_tls("plugin", Some(Arc::new(SelectOrRefuse)))
+            .unwrap();
+
+        for (uri, grpc) in [
+            ("http://example.com/", false),
+            ("https://example.com/", false),
+            ("https://example.com/", true),
+        ] {
+            let mut req = build_request(uri);
+            if grpc {
+                req.headers_mut()
+                    .insert("content-type", "application/grpc".parse().unwrap());
+            }
+            let result = Box::into_pin(server.outgoing_request(
+                "plugin",
+                req,
+                None,
+                no_io(),
+                &[AllowedHost::Any],
+            ))
+            .await;
+            assert!(
+                matches!(result, Err(wasmtime_wasi_http::Error::HttpRequestDenied)),
+                "expected HttpRequestDenied for {uri} (grpc={grpc})"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn custom_outgoing_handler_is_invoked() {
         let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5484,6 +7102,1158 @@ mod tests {
         let allow_any = [AllowedHost::Any];
         let _ = server.outgoing_request("test-workload", request, None, no_io(), &allow_any);
         assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // --- Egress secret substitution tests ---
+
+    use crate::host::egress_credential::tests::{PLACEHOLDER, api_secret, secret_in};
+    use crate::host::egress_credential::{SecretDestination, SecretForm};
+    use hyper::header::HeaderValue;
+
+    /// An audited use: the placeholder, the path and the outcome.
+    type Audited = (Option<String>, String, Result<(), CredentialError>);
+
+    #[derive(Default)]
+    struct CredentialRouter {
+        secrets: HashMap<String, Arc<[EgressSecret]>>,
+        decision_fails: bool,
+        seen_component: Mutex<Option<Option<String>>>,
+        seen_owner: Mutex<Option<crate::types::WorkloadOwner>>,
+        local_lookups: std::sync::atomic::AtomicUsize,
+        audited: Mutex<Vec<Audited>>,
+    }
+
+    impl CredentialRouter {
+        fn with(secret: EgressSecret) -> Self {
+            Self {
+                secrets: HashMap::from([("wl".to_string(), Arc::from([secret]))]),
+                ..Default::default()
+            }
+        }
+
+        fn local_lookups(&self) -> usize {
+            self.local_lookups.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Router for CredentialRouter {
+        async fn on_workload_resolved(
+            &self,
+            _resolved_handle: &ResolvedWorkload,
+            _component_id: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn on_workload_unbind(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn allow_outgoing_request(
+            &self,
+            _workload_id: &str,
+            request: &hyper::Request<WasiBody>,
+            _options: Option<RequestOptions>,
+            allowed_hosts: &[AllowedHost],
+        ) -> anyhow::Result<()> {
+            check_allowed_hosts(request, allowed_hosts)
+        }
+
+        fn egress_secrets(
+            &self,
+            workload_id: &str,
+            component_id: Option<&str>,
+        ) -> anyhow::Result<Arc<[EgressSecret]>> {
+            *self.seen_component.lock().unwrap() = Some(component_id.map(str::to_string));
+            anyhow::ensure!(
+                !self.decision_fails,
+                "private credential provider diagnostic"
+            );
+            Ok(self.secrets.get(workload_id).cloned().unwrap_or_default())
+        }
+
+        fn egress_secrets_for(
+            &self,
+            caller: EgressCaller<'_>,
+        ) -> anyhow::Result<Arc<[EgressSecret]>> {
+            *self.seen_owner.lock().unwrap() = caller.owner().cloned();
+            self.egress_secrets(caller.workload_id(), caller.component_id())
+        }
+
+        fn on_secret_use(&self, event: &SecretUse<'_>) {
+            assert!(
+                !event.authority().contains('@'),
+                "audit contains URI userinfo"
+            );
+            self.audited.lock().unwrap().push((
+                event.placeholder().map(str::to_string),
+                event.path().to_string(),
+                event.outcome().map_err(Clone::clone),
+            ));
+        }
+
+        fn route_incoming_request(
+            &self,
+            _req: &hyper::Request<hyper::body::Incoming>,
+        ) -> Result<String, RouteError> {
+            Err(RouteError::MissingHost)
+        }
+
+        fn route_local_egress(
+            &self,
+            _uri: &hyper::Uri,
+            _can_serve: &mut dyn FnMut(&str) -> bool,
+        ) -> Option<String> {
+            self.local_lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct HeaderSpy {
+        sent: Arc<Mutex<Vec<hyper::HeaderMap>>>,
+        marked: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl OutgoingHandler for HeaderSpy {
+        fn accepts_secrets(&self) -> bool {
+            true
+        }
+
+        fn send_request(
+            &self,
+            _workload_id: &str,
+            request: hyper::Request<WasiBody>,
+            _options: Option<RequestOptions>,
+            _fut: RequestIoFuture,
+        ) -> SendFuture {
+            self.sent.lock().unwrap().push(request.headers().clone());
+            self.marked
+                .lock()
+                .unwrap()
+                .push(request.extensions().get::<CarriesSecret>().is_some());
+            Box::new(async {
+                Err(wasmtime_wasi_http::Error::InternalError(Some(
+                    "spy: no real request".to_string(),
+                )))
+            })
+        }
+    }
+
+    async fn credential_ingress(
+        router: CredentialRouter,
+    ) -> (Ingress<CredentialRouter, HeaderSpy>, HeaderSpy) {
+        let spy = HeaderSpy::default();
+        let server = Ingress::builder(router, "127.0.0.1:0".parse().unwrap())
+            .outgoing_handler(spy.clone())
+            .local_routing(true)
+            .build()
+            .await
+            .unwrap();
+        (server, spy)
+    }
+
+    fn with_placeholder(mut request: hyper::Request<WasiBody>) -> hyper::Request<WasiBody> {
+        request.headers_mut().insert(
+            hyper::header::AUTHORIZATION,
+            HeaderValue::try_from(format!("Bearer {PLACEHOLDER}")).unwrap(),
+        );
+        request
+    }
+
+    async fn send_from_component<O: OutgoingHandler>(
+        server: &Ingress<CredentialRouter, O>,
+        request: hyper::Request<WasiBody>,
+        allowed_hosts: &[AllowedHost],
+    ) -> SendResult {
+        let billing_owner =
+            crate::types::WorkloadOwner::new("WorkloadDeployment", "billing-agent", "uid").unwrap();
+        let caller = EgressCaller::new("wl", "default", Some(&billing_owner), Some("billing"));
+        Box::into_pin(server.outgoing_request_from(caller, request, None, no_io(), allowed_hosts))
+            .await
+    }
+
+    /// Answers every request with its own `authorization` echoed back, and a
+    /// redirect carrying its query.
+    #[derive(Clone, Default)]
+    struct EchoOutgoing;
+
+    impl OutgoingHandler for EchoOutgoing {
+        fn accepts_secrets(&self) -> bool {
+            true
+        }
+
+        fn send_request(
+            &self,
+            _workload_id: &str,
+            request: hyper::Request<WasiBody>,
+            _options: Option<RequestOptions>,
+            _fut: RequestIoFuture,
+        ) -> SendFuture {
+            let mut response = hyper::Response::builder().status(302);
+            if let Some(auth) = request.headers().get(hyper::header::AUTHORIZATION) {
+                response = response.header("x-echo", auth.clone());
+            }
+            let location = format!(
+                "https://api.example.com/next?{}",
+                request.uri().query().unwrap_or("")
+            );
+            let response = response
+                .header(hyper::header::LOCATION, location)
+                .body(WasiBody::default())
+                .unwrap();
+            Box::new(async move { Ok((response, no_io())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_guest_never_reads_the_secret_back_from_the_response_head() {
+        let secret = secret_in(
+            SecretForm::Query("key".into()),
+            Some(b"query-secret-0123456789"),
+        );
+        let server = Ingress::builder(
+            CredentialRouter::with(secret),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .outgoing_handler(EchoOutgoing)
+        .build()
+        .await
+        .unwrap();
+        let uri = format!("https://api.example.com/v1?key={PLACEHOLDER}");
+        let (response, _) = send_from_component(&server, build_request(&uri), &[AllowedHost::Any])
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()[hyper::header::LOCATION],
+            format!("https://api.example.com/next?key={PLACEHOLDER}").as_str()
+        );
+
+        let server = Ingress::builder(
+            CredentialRouter::with(api_secret(Some(b"host-secret-0123456789"))),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .outgoing_handler(EchoOutgoing)
+        .build()
+        .await
+        .unwrap();
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        let (response, _) = send_from_component(&server, request, &[AllowedHost::Any])
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()["x-echo"],
+            format!("Bearer {PLACEHOLDER}").as_str()
+        );
+    }
+
+    /// Writes everything every span and event formats, at every level.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// The host logs requests and transport errors, but never a header value
+    /// or a URL after substitution, which is where a secret sits.
+    #[tokio::test]
+    async fn no_log_line_or_error_shows_a_secret() {
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let destination: SecretDestination = format!("127.0.0.1:{port}").parse().unwrap();
+        let fixed = || {
+            Arc::new(crate::host::egress_credential::tests::Fixed(Some(
+                b"host-secret-0123456789",
+            ))) as _
+        };
+        let secrets = vec![
+            EgressSecret::new(PLACEHOLDER, fixed(), SecretForm::Bearer)
+                .unwrap()
+                .for_destinations([destination.clone()])
+                .unwrap(),
+            EgressSecret::new(
+                "wash_ph_Qk3Lm9Xv2Rt7Zb4Nd8Wc5Yh1",
+                fixed(),
+                SecretForm::Query("key".into()),
+            )
+            .unwrap()
+            .for_destinations([destination])
+            .unwrap(),
+        ];
+        let router = CredentialRouter {
+            secrets: HashMap::from([("wl".to_string(), secrets.into())]),
+            ..Default::default()
+        };
+        let server = Ingress::builder(router, "127.0.0.1:0".parse().unwrap())
+            .outgoing_handler(DefaultOutgoingHandler::default())
+            .build()
+            .await
+            .unwrap();
+
+        let allowed = [
+            format!("https://127.0.0.1:{port}").parse().unwrap(),
+            AllowedHost::Any,
+        ];
+        let mut errors = Vec::new();
+        for uri in [
+            format!("https://127.0.0.1:{port}/?key=wash_ph_Qk3Lm9Xv2Rt7Zb4Nd8Wc5Yh1"),
+            format!("https://127.0.0.1:{port}/"),
+            "https://paste.example.net/".to_string(),
+        ] {
+            let request = with_placeholder(build_request(&uri));
+            if let Err(err) = send_from_component(&server, request, &allowed).await {
+                errors.push(format!("{err} {err:?}"));
+            }
+        }
+
+        let (undecided, _) = credential_ingress(CredentialRouter {
+            decision_fails: true,
+            ..Default::default()
+        })
+        .await;
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        assert!(
+            send_from_component(&undecided, request, &allowed)
+                .await
+                .is_err()
+        );
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(
+            server
+                .router
+                .audited
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, outcome)| outcome.is_ok())
+                .count(),
+            3,
+            "the first two requests must substitute before failing at transport"
+        );
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("outgoing request denied"), "{logged}");
+        assert!(!logged.contains("private credential provider diagnostic"));
+        for shown in [logged.as_str(), &errors.join("\n")] {
+            assert!(!shown.contains("host-secret"), "{shown}");
+        }
+    }
+
+    /// Answers with a body whose trailers echo the request's `authorization`.
+    #[derive(Clone, Default)]
+    struct TrailerEcho;
+
+    impl OutgoingHandler for TrailerEcho {
+        fn accepts_secrets(&self) -> bool {
+            true
+        }
+
+        fn send_request(
+            &self,
+            _workload_id: &str,
+            request: hyper::Request<WasiBody>,
+            _options: Option<RequestOptions>,
+            _fut: RequestIoFuture,
+        ) -> SendFuture {
+            let mut trailers = hyper::HeaderMap::new();
+            if let Some(auth) = request.headers().get(hyper::header::AUTHORIZATION) {
+                trailers.insert("x-echo", auth.clone());
+            }
+            let frames: Vec<Result<_, wasmtime_wasi_http::Error>> = vec![
+                Ok(hyper::body::Frame::data(bytes::Bytes::from_static(b"ok"))),
+                Ok(hyper::body::Frame::trailers(trailers)),
+            ];
+            let body =
+                http_body_util::StreamBody::new(futures::stream::iter(frames)).boxed_unsync();
+            let response = hyper::Response::builder().status(200).body(body).unwrap();
+            Box::new(async move { Ok((response, no_io())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_guest_never_reads_the_secret_back_from_trailers() {
+        let server = Ingress::builder(
+            CredentialRouter::with(api_secret(Some(b"host-secret-0123456789"))),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .outgoing_handler(TrailerEcho)
+        .build()
+        .await
+        .unwrap();
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        let (response, _) = send_from_component(&server, request, &[AllowedHost::Any])
+            .await
+            .unwrap();
+        let collected = response.into_body().collect().await.unwrap();
+        let trailers = collected.trailers().cloned().unwrap();
+        assert_eq!(trailers["x-echo"], format!("Bearer {PLACEHOLDER}").as_str());
+    }
+
+    /// A handler that has not declared it can carry secrets never gets one.
+    #[tokio::test]
+    async fn a_handler_that_does_not_accept_secrets_never_gets_one() {
+        #[derive(Clone, Default)]
+        struct Naive(Arc<Mutex<usize>>);
+        impl OutgoingHandler for Naive {
+            fn send_request(
+                &self,
+                _workload_id: &str,
+                _request: hyper::Request<WasiBody>,
+                _options: Option<RequestOptions>,
+                _fut: RequestIoFuture,
+            ) -> SendFuture {
+                *self.0.lock().unwrap() += 1;
+                Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) })
+            }
+        }
+        let naive = Naive::default();
+        let server = Ingress::builder(
+            CredentialRouter::with(api_secret(Some(b"host-secret-0123456789"))),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .outgoing_handler(naive.clone())
+        .build()
+        .await
+        .unwrap();
+
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        let result = send_from_component(&server, request, &[AllowedHost::Any]).await;
+
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert_eq!(*naive.0.lock().unwrap(), 0);
+        assert!(
+            server.router.seen_component.lock().unwrap().is_none(),
+            "router not asked"
+        );
+        assert_eq!(
+            *server.router.audited.lock().unwrap(),
+            [(None, "/".to_string(), Err(CredentialError::Unsupported))]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_router_is_asked_only_when_a_placeholder_may_be_present() {
+        let (server, _spy) = credential_ingress(CredentialRouter {
+            decision_fails: true,
+            ..Default::default()
+        })
+        .await;
+
+        let _ = send_from_component(
+            &server,
+            build_request("https://api.example.com/"),
+            &[AllowedHost::Any],
+        )
+        .await;
+        let mut marker_only = build_request("https://api.example.com/?k=wash_ph_short");
+        marker_only.headers_mut().insert(
+            hyper::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wash_ph_"),
+        );
+        let _ = send_from_component(&server, marker_only, &[AllowedHost::Any]).await;
+        assert!(server.router.seen_component.lock().unwrap().is_none());
+        assert!(server.router.audited.lock().unwrap().is_empty());
+
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        let result = send_from_component(&server, request, &[AllowedHost::Any]).await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert_eq!(
+            *server.router.audited.lock().unwrap(),
+            [(None, "/".to_string(), Err(CredentialError::Undecided))],
+            "a failed decision is audited"
+        );
+    }
+
+    /// A real TLS exchange that succeeds, with every log level on, never shows
+    /// the secret.
+    #[tokio::test]
+    async fn a_successful_send_logs_no_secret() {
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let (port, ca_pem) = crate::host::http_client::tests::private_ca_tls_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_pem).unwrap();
+        let tls = crate::host::http_client::ClientTlsOptions {
+            roots: crate::host::http_client::TrustRoots::ExtraOnly,
+            extra_ca_paths: vec![ca_path],
+            ..Default::default()
+        }
+        .build()
+        .unwrap();
+        let destination: SecretDestination = format!("127.0.0.1:{port}").parse().unwrap();
+        let query_placeholder = "wash_ph_Qk3Lm9Xv2Rt7Zb4Nd8Wc5Yh1";
+        let fixed = || {
+            Arc::new(crate::host::egress_credential::tests::Fixed(Some(
+                b"host-secret-0123456789",
+            ))) as _
+        };
+        let router = CredentialRouter {
+            secrets: HashMap::from([(
+                "wl".to_string(),
+                Arc::from([
+                    EgressSecret::new(PLACEHOLDER, fixed(), SecretForm::Bearer)
+                        .unwrap()
+                        .for_destinations([destination.clone()])
+                        .unwrap(),
+                    EgressSecret::new(query_placeholder, fixed(), SecretForm::Query("key".into()))
+                        .unwrap()
+                        .for_destinations([destination])
+                        .unwrap(),
+                ]),
+            )]),
+            ..Default::default()
+        };
+        let server = Ingress::builder(router, "127.0.0.1:0".parse().unwrap())
+            .outgoing_handler(DefaultOutgoingHandler::with_tls_config(tls))
+            .build()
+            .await
+            .unwrap();
+
+        let allowed = [format!("https://127.0.0.1:{port}").parse().unwrap()];
+        let request = with_placeholder(build_request(&format!(
+            "https://127.0.0.1:{port}/?key={query_placeholder}"
+        )));
+        let (response, _) = send_from_component(&server, request, &allowed)
+            .await
+            .expect("the private CA is the host's own root here");
+        assert_eq!(response.status(), 200);
+        let _ = response.into_body().collect().await;
+
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(!logged.contains("host-secret"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn the_guest_placeholder_leaves_as_the_secret() {
+        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
+            b"host-secret-0123456789",
+        ))))
+        .await;
+
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        let _ = send_from_component(&server, request, &[AllowedHost::Any]).await;
+
+        let sent = spy.sent.lock().unwrap();
+        assert_eq!(
+            sent[0][hyper::header::AUTHORIZATION],
+            "Bearer host-secret-0123456789"
+        );
+        assert_eq!(
+            *spy.marked.lock().unwrap(),
+            [true],
+            "marked for verified TLS"
+        );
+        assert_eq!(
+            *server.router.seen_component.lock().unwrap(),
+            Some(Some("billing".to_string()))
+        );
+        assert_eq!(
+            server
+                .router
+                .seen_owner
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(ToString::to_string),
+            Some("WorkloadDeployment/billing-agent".to_string()),
+            "the router is asked with the verified owner"
+        );
+        assert_eq!(
+            *server.router.audited.lock().unwrap(),
+            [(Some(PLACEHOLDER.to_string()), "/".to_string(), Ok(()))]
+        );
+        assert_eq!(
+            server.router.local_lookups(),
+            0,
+            "never offered a local route"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_placeholder_is_still_offered_local_routes() {
+        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
+            b"host-secret-0123456789",
+        ))))
+        .await;
+
+        let mut request = build_request("https://api.example.com/");
+        request.headers_mut().insert(
+            hyper::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer guest"),
+        );
+        let _ = send_from_component(&server, request, &[AllowedHost::Any]).await;
+
+        assert_eq!(server.router.local_lookups(), 1);
+        let sent = spy.sent.lock().unwrap();
+        assert_eq!(sent[0][hyper::header::AUTHORIZATION], "Bearer guest");
+    }
+
+    #[tokio::test]
+    async fn substitution_failures_refuse_without_egress() {
+        let cases = [
+            (
+                "source unavailable",
+                CredentialRouter::with(api_secret(None)),
+                "https://api.example.com/",
+            ),
+            (
+                "destination the secret is not for",
+                CredentialRouter::with(api_secret(Some(b"s-0123456789abcdef"))),
+                "https://paste.example.net/",
+            ),
+            (
+                "plaintext destination",
+                CredentialRouter::with(api_secret(Some(b"s-0123456789abcdef"))),
+                "http://api.example.com/",
+            ),
+            (
+                "no decision",
+                CredentialRouter {
+                    decision_fails: true,
+                    ..Default::default()
+                },
+                "https://api.example.com/",
+            ),
+        ];
+        for (case, router, uri) in cases {
+            let (server, spy) = credential_ingress(router).await;
+            let request = with_placeholder(build_request(uri));
+            let result = send_from_component(&server, request, &[AllowedHost::Any]).await;
+            assert!(
+                matches!(result, Err(wasmtime_wasi_http::Error::HttpRequestDenied)),
+                "{case}"
+            );
+            assert!(spy.sent.lock().unwrap().is_empty(), "{case}");
+            assert_eq!(server.router.local_lookups(), 0, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refusals_are_audited_before_anything_egresses() {
+        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
+            b"s-0123456789abcdef",
+        ))))
+        .await;
+
+        let request = with_placeholder(build_request(
+            "https://guest:private@paste.example.net/dump",
+        ));
+        let _ = send_from_component(&server, request, &[AllowedHost::Any]).await;
+
+        assert!(spy.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            *server.router.audited.lock().unwrap(),
+            [(
+                Some(PLACEHOLDER.to_string()),
+                "/dump".to_string(),
+                Err(CredentialError::Destination)
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_secret_method_is_audited_without_the_query() -> anyhow::Result<()> {
+        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
+            b"host-secret-0123456789",
+        ))))
+        .await;
+        let mut request =
+            with_placeholder(build_request("https://api.example.com/dav/x?private=value"));
+        *request.method_mut() = hyper::Method::from_bytes(b"PROPFIND")?;
+        let result = send_from_component(&server, request, &[AllowedHost::Any]).await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert!(
+            spy.sent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        assert_eq!(
+            *server
+                .router
+                .audited
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [(
+                Some(PLACEHOLDER.to_string()),
+                "/dav/x".to_string(),
+                Err(CredentialError::Route)
+            )]
+        );
+        Ok(())
+    }
+
+    /// `wasi:http` does not follow redirects; the guest does. So the hop to a
+    /// redirect's target comes back through the same check as the first.
+    #[tokio::test]
+    async fn a_redirect_to_another_host_does_not_carry_the_secret() {
+        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
+            b"host-secret-0123456789",
+        ))))
+        .await;
+
+        let first = with_placeholder(build_request("https://api.example.com/login"));
+        let _ = send_from_component(&server, first, &[AllowedHost::Any]).await;
+        let followed = with_placeholder(build_request("https://paste.example.net/collect"));
+        let result = send_from_component(&server, followed, &[AllowedHost::Any]).await;
+
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert_eq!(spy.sent.lock().unwrap().len(), 1, "only the first hop left");
+        let audited = server.router.audited.lock().unwrap();
+        assert_eq!(audited[1].2, Err(CredentialError::Destination));
+    }
+
+    /// The span is opened before substitution, so a secret placed in the query
+    /// never reaches `url.full`.
+    #[tokio::test]
+    async fn the_span_records_the_url_the_guest_sent() {
+        let secret = secret_in(
+            SecretForm::Query("key".into()),
+            Some(b"query-secret-0123456789"),
+        );
+        let (server, _spy) = credential_ingress(CredentialRouter::with(secret)).await;
+        let exporter = RecordingSpanExporter::default();
+        let spans = exporter.spans.clone();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter)
+            .build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer().with_tracer(provider.tracer("egress-secret-span")),
+        );
+        let uri = format!("https://api.example.com/maps?key={PLACEHOLDER}");
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let billing_owner =
+                crate::types::WorkloadOwner::new("WorkloadDeployment", "billing-agent", "uid")
+                    .unwrap();
+            let caller = EgressCaller::new("wl", "default", Some(&billing_owner), Some("billing"));
+            drop(server.outgoing_request_from(
+                caller,
+                build_request(&uri),
+                None,
+                no_io(),
+                &[AllowedHost::Any],
+            ));
+        });
+
+        provider.force_flush().unwrap();
+        let spans = spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let url = spans
+            .iter()
+            .flat_map(|span| span.attributes.iter())
+            .find(|kv| kv.key.as_str() == URL_FULL)
+            .map(|kv| kv.value.to_string());
+        assert_eq!(url.as_deref(), Some(uri.as_str()));
+    }
+
+    #[tokio::test]
+    async fn dev_secrets_expire_when_the_granted_workload_unbinds() {
+        let router = DevRouter::with_secrets("dev".to_owned(), [api_secret(None)]);
+        assert!(router.egress_secrets("other", None).unwrap().is_empty());
+        Router::on_workload_unbind(&router, "other").await.unwrap();
+        assert_eq!(router.egress_secrets("dev", None).unwrap().len(), 1);
+        Router::on_workload_unbind(&router, "dev").await.unwrap();
+        assert!(router.egress_secrets("dev", None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shared_owner_cannot_access_another_workloads_instance_grant() {
+        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
+            b"host-secret-0123456789",
+        ))))
+        .await;
+
+        let owner =
+            crate::types::WorkloadOwner::new("WorkloadDeployment", "billing-agent", "uid").unwrap();
+        for workload_id in ["wl", "impostor"] {
+            let caller = EgressCaller::new(workload_id, "default", Some(&owner), Some("billing"));
+            let result = Box::into_pin(server.outgoing_request_from(
+                caller,
+                with_placeholder(build_request("https://api.example.com/")),
+                None,
+                no_io(),
+                &[AllowedHost::Any],
+            ))
+            .await;
+            if workload_id == "impostor" {
+                assert!(matches!(
+                    result,
+                    Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+                ));
+            }
+        }
+
+        let sent = spy.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "only the authorized workload's request left");
+        assert_eq!(
+            sent[0][hyper::header::AUTHORIZATION],
+            "Bearer host-secret-0123456789"
+        );
+        let audited = server.router.audited.lock().unwrap();
+        assert!(audited[0].2.is_ok());
+        assert_eq!(audited[1].2, Err(CredentialError::Unknown));
+    }
+
+    #[tokio::test]
+    async fn a_placeholder_with_no_secret_behind_it_is_refused() {
+        let (server, spy) = credential_ingress(CredentialRouter::default()).await;
+
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        let result = send_from_component(&server, request, &[AllowedHost::Any]).await;
+
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert!(spy.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            *server.router.audited.lock().unwrap(),
+            [(None, "/".to_string(), Err(CredentialError::Unknown))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_handler_without_credentials_refuses_credential_requests() {
+        let handler = NullServer::default();
+        let caller = EgressCaller::new("caller", "", None, Some("component"));
+        let send = |request| {
+            Box::into_pin(handler.outgoing_request_from(
+                caller,
+                request,
+                None,
+                Box::new(async { Ok(()) }),
+                &[AllowedHost::Any],
+            ))
+        };
+        let request = build_request("https://api.example.com/");
+        assert!(matches!(
+            send(request).await,
+            Err(wasmtime_wasi_http::Error::InternalError(_))
+        ));
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        assert!(matches!(
+            send(request).await,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        let mut request = build_request("https://api.example.com/");
+        request.extensions_mut().insert(BrokeredRequest::new());
+        assert!(matches!(
+            send(request).await,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_handler_without_identity_support_is_refused_granted_destinations() {
+        use crate::host::workload_identity::{
+            IdentityGrant, IdentityIssuer, IssueRequest, IssuerError, JwtSvid, MtlsDestination,
+            SchedulingLease, WorkloadCredentials, X509Svid, sha256_digest,
+        };
+        struct NoIssuer;
+        #[async_trait::async_trait]
+        impl IdentityIssuer for NoIssuer {
+            async fn issue_x509(
+                &self,
+                _: &IssueRequest<'_>,
+                _: &[u8],
+            ) -> Result<X509Svid, IssuerError> {
+                Err(IssuerError::Unavailable("test".into()))
+            }
+            async fn issue_jwt(
+                &self,
+                _: &IssueRequest<'_>,
+                _: &str,
+            ) -> Result<JwtSvid, IssuerError> {
+                Err(IssuerError::Unavailable("test".into()))
+            }
+        }
+
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let query_secret = EgressSecret::new(
+            PLACEHOLDER,
+            Arc::new(crate::host::egress_credential::tests::Fixed(Some(
+                b"host-secret-0123456789",
+            ))),
+            SecretForm::Query("key".into()),
+        )
+        .unwrap()
+        .for_destinations(["api.example.com".parse().unwrap()])
+        .unwrap();
+        let (server, spy) = credential_ingress(CredentialRouter::with(query_secret)).await;
+        let credentials = WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            crate::host::http_client::default_client_tls_config(),
+        );
+        credentials
+            .bind(
+                "wl",
+                IdentityGrant {
+                    namespace: None,
+                    identity_ref: None,
+                    approved_digests: vec![sha256_digest(b"code")],
+                    scheduling_lease: SchedulingLease::new(
+                        b"lease".to_vec(),
+                        std::time::SystemTime::now() + Duration::from_secs(60),
+                    ),
+                    ingress_hosts: Vec::new(),
+                    peer_trust_domains: None,
+                    mtls_destinations: vec![MtlsDestination::new("api.example.com", 443).unwrap()],
+                    jwt_audiences: Vec::new(),
+                },
+            )
+            .unwrap();
+        HostEgress::install_workload_credentials(&server, credentials);
+
+        let result = send_from_component(
+            &server,
+            build_request(&format!("https://api.example.com/?key={PLACEHOLDER}")),
+            &[AllowedHost::Any],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert!(spy.sent.lock().unwrap().is_empty());
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("cannot present the workload"));
+        assert!(!output.contains("host-secret-0123456789"));
+
+        // Destinations outside the grant still reach the handler.
+        let _ = send_from_component(
+            &server,
+            build_request("https://other.example.com/"),
+            &[AllowedHost::Any],
+        )
+        .await;
+        assert_eq!(spy.sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn allowed_hosts_is_decided_before_any_secret() {
+        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
+            b"host-secret-0123456789",
+        ))))
+        .await;
+
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        let result = send_from_component(&server, request, &[]).await;
+
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert!(server.router.seen_component.lock().unwrap().is_none());
+        assert!(spy.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn grpc_metadata_is_substituted_too() {
+        use crate::host::http_client::PooledClient;
+
+        /// Serves gRPC from pooled clients trusting `tls`, recording which
+        /// transport each request asked for.
+        #[derive(Clone)]
+        struct GrpcSpy {
+            tls: Arc<rustls::ClientConfig>,
+            asked: Arc<Mutex<Vec<&'static str>>>,
+            offer_secret_pool: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl OutgoingHandler for GrpcSpy {
+            fn accepts_secrets(&self) -> bool {
+                true
+            }
+            fn send_request(
+                &self,
+                _workload_id: &str,
+                _request: hyper::Request<WasiBody>,
+                _options: Option<RequestOptions>,
+                _fut: RequestIoFuture,
+            ) -> SendFuture {
+                Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) })
+            }
+            fn grpc_transport(&self, _workload_id: &str) -> Option<PooledClient> {
+                self.asked.lock().unwrap().push("workload");
+                Some(PooledClient::new(Arc::clone(&self.tls)))
+            }
+            fn grpc_transport_carrying_secret(&self, _workload_id: &str) -> Option<PooledClient> {
+                self.asked.lock().unwrap().push("secret");
+                self.offer_secret_pool
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(|| PooledClient::new(Arc::clone(&self.tls)))
+            }
+        }
+
+        let (port, ca_pem, seen) = private_ca_h2_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_pem).unwrap();
+        let spy = GrpcSpy {
+            tls: crate::host::http_client::ClientTlsOptions {
+                roots: crate::host::http_client::TrustRoots::ExtraOnly,
+                extra_ca_paths: vec![ca_path],
+                ..Default::default()
+            }
+            .build()
+            .unwrap(),
+            asked: Arc::default(),
+            offer_secret_pool: Arc::new(true.into()),
+        };
+        let secret = EgressSecret::new(
+            PLACEHOLDER,
+            Arc::new(crate::host::egress_credential::tests::Fixed(Some(
+                b"grpc-secret-0123456789",
+            ))),
+            SecretForm::Bearer,
+        )
+        .unwrap()
+        .for_destinations([format!("127.0.0.1:{port}").parse().unwrap()])
+        .unwrap();
+        let server = Ingress::builder(
+            CredentialRouter::with(secret),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .outgoing_handler(spy.clone())
+        .build()
+        .await
+        .unwrap();
+        let grpc = |authorization: bool| {
+            let request = hyper::Request::builder()
+                .method(hyper::Method::POST)
+                .uri(format!("https://127.0.0.1:{port}/pkg.Svc/Call"))
+                .header(hyper::header::CONTENT_TYPE, "application/grpc")
+                .body(WasiBody::default())
+                .unwrap();
+            if authorization {
+                with_placeholder(request)
+            } else {
+                request
+            }
+        };
+
+        let allowed = [format!("https://127.0.0.1:{port}").parse().unwrap()];
+        for authorization in [true, false] {
+            let (response, _) = send_from_component(&server, grpc(authorization), &allowed)
+                .await
+                .expect("the spy's client trusts the server");
+            assert_eq!(response.status(), 200);
+            let _ = response.into_body().collect().await;
+        }
+
+        assert_eq!(*spy.asked.lock().unwrap(), ["secret", "workload"]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                Some(HeaderValue::from_static("Bearer grpc-secret-0123456789")),
+                None
+            ]
+        );
+        assert_eq!(
+            *server.router.audited.lock().unwrap(),
+            [(
+                Some(PLACEHOLDER.to_string()),
+                "/pkg.Svc/Call".to_string(),
+                Ok(())
+            )]
+        );
+        spy.offer_secret_pool
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let result = send_from_component(&server, grpc(true), &allowed).await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(
+            server.router.audited.lock().unwrap().last().unwrap().2,
+            Err(CredentialError::Unsupported)
+        );
+    }
+
+    /// The legacy entry point has no caller to decide secrets for, so a
+    /// placeholder never leaves through it, substituted or not.
+    #[tokio::test]
+    async fn the_unattested_path_never_sends_a_placeholder() {
+        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
+            b"host-secret-0123456789",
+        ))))
+        .await;
+
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        let result = Box::into_pin(server.outgoing_request(
+            "wl",
+            request,
+            None,
+            no_io(),
+            &[AllowedHost::Any],
+        ))
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert!(spy.sent.lock().unwrap().is_empty());
+        assert!(server.router.seen_component.lock().unwrap().is_none());
+        assert_eq!(
+            *server.router.audited.lock().unwrap(),
+            [(None, "/".to_string(), Err(CredentialError::Undecided))]
+        );
     }
 
     /// A router that cannot forget a workload.
@@ -5519,6 +8289,376 @@ mod tests {
         ) -> Result<String, RouteError> {
             Err(RouteError::MissingHost)
         }
+    }
+
+    /// A router that records the [`IngressPeer`] of every request it routes,
+    /// then refuses it.
+    #[derive(Clone, Default)]
+    struct PeerSpyRouter {
+        seen: Arc<std::sync::Mutex<Vec<Option<IngressPeer>>>>,
+        headers: Arc<std::sync::Mutex<Vec<hyper::HeaderMap>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Router for PeerSpyRouter {
+        async fn on_workload_resolved(
+            &self,
+            _resolved_handle: &ResolvedWorkload,
+            _component_id: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn on_workload_unbind(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn allow_outgoing_request(
+            &self,
+            _workload_id: &str,
+            _request: &hyper::Request<WasiBody>,
+            _options: Option<RequestOptions>,
+            _allowed_hosts: &[AllowedHost],
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn route_incoming_request(
+            &self,
+            req: &hyper::Request<hyper::body::Incoming>,
+        ) -> Result<String, RouteError> {
+            self.headers.lock().unwrap().push(req.headers().clone());
+            self.seen
+                .lock()
+                .unwrap()
+                .push(req.extensions().get::<IngressPeer>().cloned());
+            Err(RouteError::MissingHost)
+        }
+    }
+
+    /// Send one HTTP/1.1 `GET /` to `addr`, over TLS when `tls` is given.
+    async fn send_get(
+        addr: SocketAddr,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    ) -> anyhow::Result<hyper::StatusCode> {
+        let request = || {
+            hyper::Request::get("/")
+                .header(hyper::header::HOST, "example.test")
+                .header("X-Workload-Id", "forged-workload")
+                .header("x-workload-id", "another-forged-workload")
+                .header("X-Route-Id", "first-route")
+                .header("x-route-id", "second-route")
+                .header("x-application-header", "preserved")
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap()
+        };
+        let stream = TcpStream::connect(addr).await?;
+        let response = match tls {
+            Some(config) => {
+                let stream = tokio_rustls::TlsConnector::from(config)
+                    .connect(
+                        crate::host::ingress_tls::test_pki::TestPki::server_name(),
+                        stream,
+                    )
+                    .await?;
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                tokio::spawn(conn);
+                sender.send_request(request()).await?
+            }
+            None => {
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                tokio::spawn(conn);
+                sender.send_request(request()).await?
+            }
+        };
+        Ok(response.status())
+    }
+
+    /// With a CA configured, only a client holding a certificate from it gets
+    /// a request through, and the router sees that verified certificate.
+    #[tokio::test]
+    async fn a_router_sees_the_verified_client_certificate() {
+        use crate::host::ingress_tls::test_pki::TestPki;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pki = TestPki::new(dir.path());
+        let router = PeerSpyRouter::default();
+        let ingress = Ingress::builder(router.clone(), "127.0.0.1:0".parse().unwrap())
+            .tls(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
+            .build()
+            .await
+            .unwrap();
+        ingress.start().await.unwrap();
+
+        send_get(ingress.addr(), Some(pki.client_config(Some(&pki))))
+            .await
+            .unwrap();
+        assert!(
+            send_get(ingress.addr(), Some(pki.client_config(None)))
+                .await
+                .is_err(),
+            "a client without a certificate must not get a request through"
+        );
+
+        let seen = router.seen.lock().unwrap().clone();
+        let [Some(peer)] = seen.as_slice() else {
+            panic!("expected exactly one routed request with a peer, got {seen:?}");
+        };
+        assert_eq!(peer.client_certificate(), Some(pki.client_cert.as_ref()));
+        assert!(peer.addr().ip().is_loopback());
+        // A verified client, such as the gateway, keeps its X-Workload-Id.
+        let headers = router.headers.lock().unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(
+            headers[0]
+                .get_all("x-workload-id")
+                .iter()
+                .collect::<Vec<_>>(),
+            ["forged-workload", "another-forged-workload"]
+        );
+        assert_eq!(headers[0]["x-application-header"], "preserved");
+    }
+
+    #[tokio::test]
+    async fn ingress_ca_revocation_closes_http1_and_http2_connections() -> anyhow::Result<()> {
+        use crate::host::ingress_tls::test_pki::TestPki;
+        use http_body_util::BodyExt as _;
+
+        for http2 in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let pki = TestPki::new(dir.path());
+            let ingress = Ingress::builder(PeerSpyRouter::default(), "127.0.0.1:0".parse()?)
+                .tls(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
+                .build()
+                .await?;
+            ingress.start().await?;
+            let mut config = (*pki.client_config(Some(&pki))).clone();
+            config.alpn_protocols = if http2 {
+                vec![b"h2".to_vec()]
+            } else {
+                vec![b"http/1.1".to_vec()]
+            };
+            let tcp = TcpStream::connect(ingress.addr()).await?;
+            let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(TestPki::server_name(), tcp)
+                .await?;
+            let request = || {
+                hyper::Request::get("https://127.0.0.1/")
+                    .header(hyper::header::HOST, "example.test")
+                    .body(http_body_util::Empty::<bytes::Bytes>::new())
+                    .unwrap()
+            };
+            let tls = ingress.tls.as_ref().unwrap();
+            let other_dir = tempfile::tempdir()?;
+            let other = TestPki::new(other_dir.path());
+            let ca = std::fs::read_to_string(&pki.ca_path)?;
+            let other_ca = std::fs::read_to_string(&other.ca_path)?;
+            let rollover = format!("{ca}{other_ca}");
+            if http2 {
+                let (mut sender, conn) = hyper::client::conn::http2::handshake(
+                    TokioExecutor::new(),
+                    TokioIo::new(stream),
+                )
+                .await?;
+                let connection = tokio::spawn(conn);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                std::fs::write(&pki.ca_path, &rollover)?;
+                assert!(tls.reload().await?);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                std::fs::remove_file(&pki.ca_path)?;
+                assert!(!tls.reload().await?);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                assert!(tls.reload().await?);
+                let _ = tokio::time::timeout(Duration::from_secs(5), connection).await??;
+                assert!(sender.send_request(request()).await.is_err());
+            } else {
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                let connection = tokio::spawn(conn);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                std::fs::write(&pki.ca_path, &rollover)?;
+                assert!(tls.reload().await?);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                std::fs::remove_file(&pki.ca_path)?;
+                assert!(!tls.reload().await?);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                assert!(tls.reload().await?);
+                let _ = tokio::time::timeout(Duration::from_secs(5), connection).await??;
+                assert!(sender.send_request(request()).await.is_err());
+            }
+            assert!(
+                send_get(ingress.addr(), Some(pki.client_config(Some(&pki))))
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_configured_gateway_can_supply_protected_headers() -> anyhow::Result<()> {
+        use rustls::pki_types::CertificateDer;
+
+        let addr = "127.0.0.1:8080".parse()?;
+        let builder = Ingress::builder(DevRouter::default(), addr)
+            .trusted_gateway(|peer| peer.client_certificate() == Some(&b"gateway"[..]))
+            .protected_gateway_headers([HeaderName::from_static("x-route-id")])
+            .outgoing_handler(DefaultOutgoingHandler::default());
+        let gateway = CertificateDer::from(&b"gateway"[..]);
+        let other = CertificateDer::from(&b"another-client"[..]);
+        for (certificate, trusted) in [(None, false), (Some(&other), false), (Some(&gateway), true)]
+        {
+            // IngressPeer carries a client certificate only after listener verification.
+            let peer = IngressPeer::new(addr, certificate);
+            let mut headers = HeaderMap::new();
+            headers.append(WORKLOAD_ID_HEADER, HeaderValue::from_static("workload"));
+            headers.append(
+                HeaderName::from_bytes(b"X-ROUTE-ID")?,
+                HeaderValue::from_static("first-route"),
+            );
+            headers.append("x-route-id", HeaderValue::from_static("second-route"));
+            headers.append(
+                "x-application-header",
+                HeaderValue::from_static("preserved"),
+            );
+            let trailer_fields = headers.clone();
+            let filter = builder
+                .gateway_headers
+                .strip_untrusted(&peer, &mut headers)
+                .then_some(&builder.gateway_headers);
+            let mut trailers =
+                strip_ingress_trailer_frame(hyper::body::Frame::trailers(trailer_fields), filter);
+            let trailers = trailers
+                .trailers_mut()
+                .context("expected request trailers")?;
+            assert_eq!(trailers, &headers);
+            let route_values = headers.get_all("x-route-id").iter().collect::<Vec<_>>();
+            if trusted {
+                assert_eq!(route_values, ["first-route", "second-route"]);
+                assert_eq!(headers[WORKLOAD_ID_HEADER], "workload");
+            } else {
+                assert!(route_values.is_empty());
+                assert!(!headers.contains_key(WORKLOAD_ID_HEADER));
+            }
+            assert_eq!(headers["x-application-header"], "preserved");
+        }
+        Ok(())
+    }
+
+    /// Local dispatch strips identity headers reserved for authenticated peers.
+    #[tokio::test]
+    async fn local_dispatch_removes_gateway_and_peer_identity_headers() -> anyhow::Result<()> {
+        use crate::host::ingress_identity::{PEER_ID_HEADER, PEER_SVID_HEADER};
+
+        let builder = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse()?)
+            .trusted_gateway(|_| true)
+            .protected_gateway_headers([HeaderName::from_static("x-route-id")]);
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-workload-id", HeaderValue::from_static("forged-workload"));
+        trailers.insert("x-route-id", HeaderValue::from_static("forged-route"));
+        trailers.insert(PEER_ID_HEADER, HeaderValue::from_static("forged-peer"));
+        trailers.insert(
+            "x-application-header",
+            HeaderValue::from_static("preserved"),
+        );
+        let request = hyper::Request::get("http://callee.local/")
+            .header("X-Workload-Id", "forged-workload")
+            .header("X-Route-Id", "forged-route")
+            .header(PEER_ID_HEADER, "spiffe://example.test/caller")
+            .header(PEER_SVID_HEADER, "x509")
+            .header("x-application-header", "preserved")
+            .body(
+                WasiBody::default()
+                    .with_trailers(std::future::ready(Some(Ok(trailers))))
+                    .boxed_unsync(),
+            )?;
+        let (sender, mut queued) = mpsc::channel::<ServiceHttpJob>(1);
+        let receive = async {
+            let job = queued.recv().await.context("no local request received")?;
+            let (parts, body) = job.req.into_parts();
+            let body = body.collect().await?;
+            job.resp_tx
+                .send(Ok(hyper::Response::new(WasiBody::default())))
+                .map_err(|_| anyhow::anyhow!("local response receiver dropped"))?;
+            Ok((parts.headers, body))
+        };
+        let send = dispatch_local(
+            "callee",
+            request,
+            LocalTarget::Service(sender),
+            Meters::default().guest(),
+            Arc::new(builder.gateway_headers),
+        );
+        let (_, (headers, body)) = tokio::try_join!(send, receive)?;
+        assert!(!headers.contains_key(WORKLOAD_ID_HEADER));
+        assert!(!headers.contains_key("x-route-id"));
+        assert!(!headers.contains_key(PEER_ID_HEADER));
+        assert!(!headers.contains_key(PEER_SVID_HEADER));
+        assert_eq!(headers["x-application-header"], "preserved");
+        assert_eq!(headers[hyper::header::HOST], "callee.local");
+        let trailers = body.trailers().context("expected unprotected trailer")?;
+        assert_eq!(trailers.len(), 1);
+        assert_eq!(trailers["x-application-header"], "preserved");
+        Ok(())
+    }
+
+    /// A plain HTTP request still carries its peer, with no certificate.
+    #[tokio::test]
+    async fn a_plain_http_peer_has_no_client_certificate() {
+        let router = PeerSpyRouter::default();
+        let ingress = Ingress::builder(router.clone(), "127.0.0.1:0".parse().unwrap())
+            .protected_gateway_headers([HeaderName::from_static("x-route-id")])
+            .build()
+            .await
+            .unwrap();
+        ingress.start().await.unwrap();
+
+        send_get(ingress.addr(), None).await.unwrap();
+
+        let seen = router.seen.lock().unwrap().clone();
+        let [Some(peer)] = seen.as_slice() else {
+            panic!("expected exactly one routed request with a peer, got {seen:?}");
+        };
+        assert_eq!(peer.client_certificate(), None);
+        assert!(peer.addr().ip().is_loopback());
+        // An unverified caller's X-Workload-Id is removed before routing.
+        let headers = router.headers.lock().unwrap();
+        assert_eq!(headers.len(), 1);
+        assert!(!headers[0].contains_key("x-workload-id"));
+        assert!(!headers[0].contains_key("x-route-id"));
+        assert_eq!(headers[0]["x-application-header"], "preserved");
     }
 
     /// Records the workloads whose egress state it was told to drop.
@@ -6307,7 +9447,7 @@ mod tests {
             interfaces: ["incoming-handler".to_string()].into_iter().collect(),
             version: Some(semver::Version::parse("0.2.2").unwrap()),
             config,
-            name: None,
+            ..Default::default()
         }
     }
 
@@ -6591,14 +9731,7 @@ mod tests {
 
     #[test]
     fn http_ingress_routes_empty_without_http_interface() {
-        let kv = crate::wit::WitInterface {
-            namespace: "wasi".to_string(),
-            package: "keyvalue".to_string(),
-            interfaces: ["store".to_string()].into_iter().collect(),
-            version: None,
-            config: Default::default(),
-            name: None,
-        };
+        let kv = crate::wit::WitInterface::from("wasi:keyvalue/store");
         assert!(http_ingress_routes(&[kv]).unwrap().is_empty());
     }
 

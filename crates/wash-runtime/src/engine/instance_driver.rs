@@ -53,9 +53,9 @@ use wasmtime_wasi_http::p3::bindings::Service;
 use crate::engine::ctx::SharedCtx;
 use crate::engine::dispatch::{GuestJob, GuestTask, Placement};
 use crate::engine::instance_pool::ComponentInstance;
-use crate::engine::lent_reply::{LentReplies, LentReply};
+use crate::engine::lent_reply::{LentReplies, LentReply, StoreEnd};
 use crate::host::http::ServiceHttpJob;
-use crate::host::trigger_service::HttpTask;
+use crate::host::trigger_service::{HttpTask, delivery_ended, request_ended};
 
 /// A plain-value call from another component in the workload, routed to this
 /// one's instance, and where its answer goes.
@@ -113,22 +113,21 @@ pub(crate) enum InstanceJob {
 }
 
 impl InstanceJob {
-    /// Answer this job, which never ran, with the fault that ended its
-    /// instance.
-    fn fail(self, err: &wasmtime::Error) {
+    /// Answer this job, which never ran, with what ended its instance.
+    fn fail(self, end: StoreEnd<'_>) {
         match self {
             InstanceJob::Http(job) => {
-                let _ = job.resp_tx.send(Err(anyhow::anyhow!("{FAULTED}: {err:#}")));
+                let _ = job.resp_tx.send(Err(request_ended(POOLED, end)));
             }
             InstanceJob::Linked(job) => {
                 let _ = job
                     .reply
-                    .send(Err(wasmtime::format_err!("{FAULTED}: {err:#}")));
+                    .send(Err(wasmtime::format_err!("{}", end.describe(POOLED))));
             }
             InstanceJob::Messaging(job) => {
-                let _ = job.result_tx.send(Err(format!("{FAULTED}: {err:#}")));
+                let _ = job.result_tx.send(Err(delivery_ended(POOLED, end)));
             }
-            InstanceJob::Guest(job) => job.refuse(anyhow::anyhow!("{FAULTED}: {err:#}")),
+            InstanceJob::Guest(job) => job.refuse(anyhow::anyhow!(end.describe(POOLED))),
         }
     }
 }
@@ -198,6 +197,10 @@ impl Drop for InvocationSample {
 /// that ends its run loop once a retired instance has drained.
 struct DriverState {
     in_flight: AtomicUsize,
+    /// Calls spawned onto the store and not yet finished. Unlike `in_flight`,
+    /// this leaves out calls admitted but still queued or reserved, which
+    /// never reach the store.
+    on_store: AtomicUsize,
     /// Set once this instance must take no more calls — its invocation budget
     /// is spent, or a call ended leaving guest state indeterminate.
     retired: AtomicBool,
@@ -206,6 +209,10 @@ struct DriverState {
     /// timed-out call left running, and waiting for the pool's next dispatch
     /// would leave that running for as long as traffic stayed away.
     drained: tokio::sync::Notify,
+    /// Set by a call whose own task returned the error that faults the store.
+    /// Its slot is gone by the time the driver sees the fault, so `on_store`
+    /// no longer counts it.
+    faulted_by_call: AtomicBool,
 }
 
 impl DriverState {
@@ -230,6 +237,14 @@ pub(crate) struct PoolSlot {
 }
 
 impl PoolSlot {
+    fn new(state: &Arc<DriverState>, guard: InFlightGuard) -> Self {
+        state.on_store.fetch_add(1, Ordering::SeqCst);
+        Self {
+            state: Arc::clone(state),
+            _in_flight: guard,
+        }
+    }
+
     /// Stops admissions and drops the store after active calls drain.
     ///
     /// Wasmtime cannot cancel one `call_concurrent` task, so a wedged task
@@ -237,10 +252,45 @@ impl PoolSlot {
     pub(crate) fn retire_instance(&self) {
         self.state.retire();
     }
+
+    /// Record that this call's task is about to return the error that faults
+    /// the store. Its slot drops before the driver sees the fault, so without
+    /// this the driver would count one call fewer on the store and could hand
+    /// the fault (an exit, say) to another call as its own.
+    pub(crate) fn note_store_fault(&self) {
+        self.state.faulted_by_call.store(true, Ordering::SeqCst);
+    }
 }
 
-/// What a call on a pooled instance hears when the instance traps.
-const FAULTED: &str = "pooled instance faulted";
+impl Drop for PoolSlot {
+    fn drop(&mut self) {
+        self.state.on_store.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What a linked call hears when its pooled instance ends under it.
+///
+/// A fault is the store's, shared by every call in flight, so the reply
+/// carries it as text. The exception is a guest leaving through
+/// `wasi:cli/exit`: its status is kept as a typed [`wasmtime_wasi::I32Exit`],
+/// so a linked `wasi:cli/run` caller can still read the exit as the run's
+/// answer rather than fault its own store on it (see
+/// `linked_call::contain_cli_run_exit`).
+fn linked_ended(end: StoreEnd<'_>) -> wasmtime::Result<Vec<Val>> {
+    let exit = match end {
+        StoreEnd::Faulted(err) => err
+            .chain()
+            .find_map(|e| e.downcast_ref::<wasmtime_wasi::I32Exit>()),
+        StoreEnd::Stopped => None,
+    };
+    match exit {
+        Some(exit) => Err(wasmtime_wasi::I32Exit(exit.0).into()),
+        None => Err(wasmtime::format_err!("{}", end.describe(POOLED))),
+    }
+}
+
+/// What a call on a pooled instance names when the instance ends under it.
+const POOLED: &str = "pooled instance";
 
 /// Serves one linked call on a shared instance. Uses `call_concurrent`, so
 /// calls interleave rather than taking the store in turn.
@@ -467,8 +517,10 @@ impl InstanceDriver {
             tokio::sync::mpsc::channel::<(InstanceJob, InFlightGuard)>(max_concurrency.max(1));
         let state = Arc::new(DriverState {
             in_flight: AtomicUsize::new(0),
+            on_store: AtomicUsize::new(0),
             retired: AtomicBool::new(false),
             drained: tokio::sync::Notify::new(),
+            faulted_by_call: AtomicBool::new(false),
         });
         let task_state = Arc::clone(&state);
         let replies = Arc::new(LentReplies::default());
@@ -489,16 +541,21 @@ impl InstanceDriver {
                             },
                             // Retired and drained: stopping here drops the
                             // store, which is what ends guest work a
-                            // timed-out call left running.
-                            _ = task_state.drained.notified() => break,
+                            // timed-out call left running. The signal can be
+                            // stale: `retire` from the idle sweep can store a
+                            // permit just before a racing dispatcher admits a
+                            // call, so stop only if nothing is in flight now.
+                            _ = task_state.drained.notified() => {
+                                if task_state.in_flight.load(Ordering::SeqCst) == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
                         };
                         // One slot for whichever arm runs: it holds this call's
                         // in-flight guard, so it is moved exactly once and the
                         // arm that declines a job drops it right here.
-                        let slot = PoolSlot {
-                            state: Arc::clone(&task_state),
-                            _in_flight: guard,
-                        };
+                        let slot = PoolSlot::new(&task_state, guard);
                         let spawned = match job {
                             InstanceJob::Http(job) => {
                                 let ServiceHttpJob {
@@ -521,7 +578,8 @@ impl InstanceDriver {
                                     span,
                                     service,
                                     req,
-                                    resp_tx,
+                                    resp_tx: replies
+                                        .lend(resp_tx, |end| Err(request_ended(POOLED, end))),
                                     abandoned,
                                     pool_slot: Some(slot),
                                 })
@@ -547,7 +605,8 @@ impl InstanceDriver {
                                 accessor.spawn(crate::host::trigger_service::MessagingTask {
                                     handler,
                                     msg,
-                                    result_tx,
+                                    result_tx: replies
+                                        .lend(result_tx, |end| Err(delivery_ended(POOLED, end))),
                                     abandoned,
                                     attributes,
                                     pool_slot: Some(slot),
@@ -558,9 +617,7 @@ impl InstanceDriver {
                                 accessor.spawn(LinkedTask {
                                     instance,
                                     call,
-                                    reply: replies.lend(reply, |err| {
-                                        Err(wasmtime::format_err!("{FAULTED}: {err:#}"))
-                                    }),
+                                    reply: replies.lend(reply, linked_ended),
                                     slot,
                                 })
                             }
@@ -569,7 +626,7 @@ impl InstanceDriver {
                                 *job,
                                 Placement::Pooled(slot),
                                 &replies,
-                                FAULTED,
+                                POOLED,
                             )),
                         };
                         if let Err(e) = spawned {
@@ -581,18 +638,62 @@ impl InstanceDriver {
             // Gone before any caller hears of a fault, so a call made on
             // hearing it is not admitted here.
             rx.close();
-            if let Err(e) = outcome {
-                // The store is poisoned: every call in flight on this instance
-                // died with it, and is answered with the fault. The pool reaps
-                // the handle and the next call starts a fresh instance.
-                tracing::error!(err = ?e, "pooled instance faulted; its in-flight calls failed");
-                crate::engine::trap_remediation::note_guest_fault(store.data(), &e);
-                task_state.retire();
-                replies.fault(&e);
-                drop(store);
-                // Sends reserved before close can still arrive.
-                while let Some((job, _guard)) = rx.recv().await {
-                    job.fail(&e);
+            match outcome {
+                // The pool dropped the handle, or a retired instance drained.
+                // Either can leave calls on the store, whose replies would
+                // drop with it, or admitted calls still in the channel.
+                Ok(()) => {
+                    replies.end(StoreEnd::Stopped);
+                    drop(store);
+                    // Sends reserved before close can still arrive.
+                    while let Some((job, _guard)) = rx.recv().await {
+                        job.fail(StoreEnd::Stopped);
+                    }
+                }
+                Err(e) => {
+                    task_state.retire();
+                    // Count only the calls running on this store. Sends
+                    // reserved before close never reach it, and waiting for
+                    // them first would hold every caller's answer hostage to
+                    // whoever holds a permit.
+                    // A call whose task returned the fault itself has already
+                    // answered its reply and released its slot, so the store
+                    // held it alone only if no other call is left on it, and
+                    // no reply still lent is the faulting call's own.
+                    let on_store = task_state.on_store.load(Ordering::SeqCst);
+                    let faulted_by_call = task_state.faulted_by_call.load(Ordering::SeqCst);
+                    let sole_call = if faulted_by_call {
+                        on_store == 0
+                    } else {
+                        on_store == 1
+                    };
+                    let sole_in_flight = sole_call && !faulted_by_call;
+                    let clean_sole_exit = sole_call
+                        && e.chain()
+                            .find_map(|cause| cause.downcast_ref::<wasmtime_wasi::I32Exit>())
+                            .is_some_and(|exit| exit.0 == 0);
+                    if clean_sole_exit {
+                        tracing::debug!(
+                            err = %format_args!("{e:#}"),
+                            "pooled instance exited cleanly"
+                        );
+                    } else {
+                        // The store is poisoned: every call in flight on this
+                        // instance died with it, and is answered with the
+                        // fault. The pool reaps the handle and the next call
+                        // starts a fresh instance.
+                        tracing::error!(
+                            err = %format_args!("{e:#}"),
+                            "pooled instance faulted; its in-flight calls failed"
+                        );
+                    }
+                    crate::engine::trap_remediation::note_guest_fault(store.data(), &e);
+                    replies.fault(&e, sole_in_flight);
+                    drop(store);
+                    // Sends reserved before close can still arrive.
+                    while let Some((job, _guard)) = rx.recv().await {
+                        job.fail(StoreEnd::Faulted(&e));
+                    }
                 }
             }
         });
@@ -699,8 +800,10 @@ impl InstanceDriver {
                 tx,
                 state: Arc::new(DriverState {
                     in_flight: AtomicUsize::new(0),
+                    on_store: AtomicUsize::new(0),
                     retired: AtomicBool::new(false),
                     drained: tokio::sync::Notify::new(),
+                    faulted_by_call: AtomicBool::new(false),
                 }),
                 admitted: AtomicUsize::new(0),
                 max_concurrency,

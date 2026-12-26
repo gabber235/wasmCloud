@@ -26,7 +26,7 @@ env:
   # The non-default features every `cargo test` and `cargo clippy` here runs
   # with. Spelled per-package: bare names apply to every selected package, so
   # the two would drift apart.
-  OPTIONAL_FEATURES: wash-runtime/wasi-tls,wash/host-component-plugins
+  OPTIONAL_FEATURES: wash-runtime/wasi-tls
   # Drop most DWARF; keep enough for usable backtraces. Shrinks target/ by
   # several GB on this workspace (wasmtime, OTel, oci-client).
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -88,9 +88,8 @@ jobs:
       - changes
     if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true')
     runs-on: ${{ matrix.os }}
-    # The macOS and Windows legs run close to 60 minutes. This limit is a
-    # stopgap while their build time is being reduced.
-    timeout-minutes: 75
+    # Cold macOS builds need time to finish the full integration suite.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 120 || 75 }}
     permissions:
       contents: read
     strategy:
@@ -109,7 +108,7 @@ jobs:
         if: ${{ matrix.os == 'ubuntu-latest' }}
         uses: $/.github/actions/free-disk-space
       - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "^1.27.0"
           cache: false
@@ -126,6 +125,12 @@ jobs:
           version: ${{ env.WASM_TOOLS_VERSION }}
       - name: Setup Rust
         uses: $/.github/actions/setup-rust
+      - name: Validate fixture WIT without registry access
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo xtask check-fixture-wit
+      - name: Check vendored runtime WIT deps
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo xtask check-wit-deps
       # Compile the wash-runtime wasm test fixtures. The test/bench targets
       # `include_bytes!` these, so they must exist before the `cargo test`
       # steps below. Targets wasm32-wasip2/wasip1 come from setup-rust.
@@ -133,9 +138,12 @@ jobs:
         run: cargo xtask build-fixtures
       - name: Build
         run: cargo build
-      - name: Check parser feature build
+      - name: Check reduced runtime feature builds
         if: matrix.os == 'ubuntu-latest'
-        run: cargo check --locked -p wash-runtime --no-default-features --features washlet
+        run: |
+          cargo check --locked -p wash-runtime --no-default-features
+          cargo check --locked -p wash-runtime --no-default-features --features washlet
+          cargo check --locked -p wash --no-default-features
       # The private release campaign stages these harnesses against the
       # release; catch API drift here instead. The libFuzzer archive is only
       # linked, so `cargo check` accepts a placeholder. `--cfg fuzzing` changes
@@ -153,6 +161,9 @@ jobs:
           LLVM_LIBFUZZER_PATH="${RUNNER_TEMP}/libclang_rt.fuzzer-x86_64.a" RUSTFLAGS="--cfg fuzzing" \
             CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target/fuzz-check" \
             cargo check --locked --manifest-path "${FUZZ_SOURCE}/fuzz/Cargo.toml" --bins
+      - name: Install Valgrind for profiling regression tests
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y valgrind libclang-dev
       # One pass with the optional features on. A default-feature pass would
       # recompile the tree to re-run the ~58 targets neither feature gates, so
       # nothing here runs in the configuration the released image ships.
@@ -216,7 +227,7 @@ jobs:
           rust-toolchain: nightly
           rust-components: rustfmt
       - name: Install cargo-machete
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         env:
           # Authenticate the action's GitHub API calls so they aren't throttled
           # by the 60/hr anonymous per-IP limit shared across hosted runners.
@@ -681,7 +692,7 @@ jobs:
         working-directory: runtime-gateway
         run: |
           for attempt in 1 2 3; do
-            if docker build --build-context runtime-operator=../runtime-operator -t localhost/runtime-gateway:e2e .; then
+            if docker build -t localhost/runtime-gateway:e2e .; then
               exit 0
             fi
             if [ "${attempt}" -eq 3 ]; then
@@ -737,7 +748,7 @@ jobs:
           kubectl get workloaddeployments.runtime.wasmcloud.dev -A -o yaml || true
           kubectl get workloads.runtime.wasmcloud.dev -A -o yaml || true
 
-  # The opt-in `mimalloc` and `jemalloc` features, which no other job builds.
+  # The opt-in allocator features and their benchmark variants.
   # Native legs check both on Linux and MSVC (where `jemalloc` is a no-op).
   # Cross legs link a zigbuild binary for a release target and fail if the
   # allocator's symbols are missing: a wrong `ar` links jemalloc silently empty.
@@ -787,6 +798,7 @@ jobs:
           cargo check --locked -p wash --features mimalloc
           cargo check --locked -p wash --features jemalloc
           cargo check --locked -p wash --features mimalloc,jemalloc
+          cargo check --locked -p wash-runtime --all-features
       - name: Cross-build and check the allocator is linked
         if: ${{ matrix.target }}
         env:
@@ -933,7 +945,7 @@ jobs:
           for d in "${digests[@]}"; do
             args+=("ghcr.io/wasmcloud/wash@sha256:$d")
           done
-          docker buildx imagetools create "${args[@]}"
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/wash-image.json" "${args[@]}"
       - name: Inspect image
         run: |
           docker buildx imagetools inspect "ghcr.io/wasmcloud/wash:${STEPS_META_OUTPUTS_VERSION}"
@@ -966,8 +978,38 @@ jobs:
           for d in "${digests[@]}"; do
             args+=("ghcr.io/wasmcloud/wash@sha256:$d")
           done
-          docker buildx imagetools create "${args[@]}"
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/wash-all-features-image.json" "${args[@]}"
           docker buildx imagetools inspect "ghcr.io/wasmcloud/wash:sha-${GITHUB_SHA}-all-features"
+
+      - name: Record wash canary digest
+        env:
+          IMAGE_NAME: wash
+          IMAGE_METADATA: ${{ runner.temp }}/wash-image.json
+          IMAGE_RECORD: ${{ runner.temp }}/image.json
+        run: node .github/scripts/release-images.mjs record
+
+      - name: Upload wash canary digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-image-wash
+          path: ${{ runner.temp }}/image.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Record wash-all-features canary digest
+        env:
+          IMAGE_NAME: wash-all-features
+          IMAGE_METADATA: ${{ runner.temp }}/wash-all-features-image.json
+          IMAGE_RECORD: ${{ runner.temp }}/image.json
+        run: node .github/scripts/release-images.mjs record
+
+      - name: Upload wash-all-features canary digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-image-wash-all-features
+          path: ${{ runner.temp }}/image.json
+          if-no-files-found: error
+          retention-days: 90
 
   # Canary matrix binary build. Runs on every push to main so each commit
   # exercises the full per-target matrix (including the s390x/musl cross
@@ -1065,7 +1107,7 @@ jobs:
           rust-targets: "${{ matrix.target }}"
 
       - name: Install cargo-auditable
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -1083,11 +1125,14 @@ jobs:
         run: |
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "${GITHUB_ENV}"
 
+      - name: Preserve Windows audit metadata
+        if: runner.os == 'Windows'
+        # cargo-auditable 0.7.7 cannot inspect rustc response files. Cargo's
+        # new build layout exceeds Windows' command-line limit, so use its
+        # temporary compatibility switch until cargo-auditable supports them.
+        run: echo "__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT=1" >> "$GITHUB_ENV"
+
       - name: Build binary (${{ matrix.target }})
-        env:
-          # Retry transient crates.io download failures (e.g. SSL eof) more
-          # aggressively than cargo's default of 3.
-          CARGO_NET_RETRY: "10"
         run: |
           # Release binaries ship with default features only — no
           # `(implements ..)` multiplexing (it is exercised in the e2e host

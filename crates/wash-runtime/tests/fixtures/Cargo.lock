@@ -124,6 +124,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "broker-client-p3"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "broker-managed-p2"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "broker-slow-p3"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
 name = "bytemuck"
 version = "1.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -140,6 +162,27 @@ name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+
+[[package]]
+name = "cli-run-caller"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "cli-run-plugin"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "cli-run-plugin-caller"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
 
 [[package]]
 name = "cli-service-p3"
@@ -190,6 +233,13 @@ name = "cron-service"
 version = "0.1.0"
 dependencies = [
  "tokio",
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "delegated-plugin-caller-p3"
+version = "0.0.0"
+dependencies = [
  "wit-bindgen 0.60.0",
 ]
 
@@ -491,6 +541,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-internal-fetch"
+version = "0.1.0"
+dependencies = [
+ "wstd",
+]
+
+[[package]]
 name = "http-ip-name-lookup"
 version = "0.1.0"
 dependencies = [
@@ -773,6 +830,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nats-kv-admin-labeled-p3"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "nats-legacy-v013-p3"
+version = "0.1.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
 name = "ntapi"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -968,9 +1039,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -990,6 +1061,14 @@ name = "smallvec"
 version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+
+[[package]]
+name = "socket-echo-plugin"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "wit-bindgen 0.60.0",
+]
 
 [[package]]
 name = "socket-test-p3"
@@ -1073,6 +1152,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "svc-tcp-echo-p2"
+version = "0.1.0"
+dependencies = [
+ "wasi 0.14.7+wasi-0.2.4",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.117"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1101,6 +1187,28 @@ dependencies = [
 name = "tls-echo-client-p3"
 version = "0.0.0"
 dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "tls-echo-plugin-p3"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "tls-plugin-caller-p3"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "tls-plugin-p3"
+version = "0.0.0"
+dependencies = [
+ "futures",
  "wit-bindgen 0.60.0",
 ]
 

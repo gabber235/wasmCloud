@@ -4,8 +4,9 @@ use opentelemetry::logs::{AnyValue, LogRecord as OtelLogRecord};
 use opentelemetry::trace::{
     Event, Link, SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState,
 };
-use opentelemetry::{Array, InstrumentationScope, Key, KeyValue, Value};
+use opentelemetry::{InstrumentationScope, Key, KeyValue};
 use opentelemetry_sdk::trace::{SpanData, SpanEvents, SpanLinks};
+use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::bindings::wasi::otel::logs::LogRecord as WasiLogRecord;
@@ -14,24 +15,19 @@ use super::bindings::wasi::otel::tracing as wasi_tracing;
 use super::bindings::wasi::otel::tracing::{
     SpanContext as WitSpanContext, TraceFlags as WitTraceFlags,
 };
+use super::value::{AttributeDecoder, LogDecoder};
 
-/// Why a guest span cannot be exported as it was reported.
-#[derive(Debug, PartialEq)]
-pub enum SpanConversionError {
-    InvalidField(&'static str),
-    UnsupportedAttribute(String),
-}
+/// The severity texts the host forwards. The SDK takes only `&'static str`, so
+/// a guest's text is matched against these rather than leaked to make one.
+const SEVERITY_TEXTS: &[&str] = &[
+    "TRACE", "TRACE2", "TRACE3", "TRACE4", "DEBUG", "DEBUG2", "DEBUG3", "DEBUG4", "INFO", "INFO2",
+    "INFO3", "INFO4", "WARN", "WARN2", "WARN3", "WARN4", "ERROR", "ERROR2", "ERROR3", "ERROR4",
+    "FATAL", "FATAL2", "FATAL3", "FATAL4", "WARNING", "CRITICAL", "Trace", "Debug", "Info", "Warn",
+    "Error", "Fatal", "Warning", "Critical", "trace", "debug", "info", "warn", "error", "fatal",
+    "warning", "critical",
+];
 
-impl std::fmt::Display for SpanConversionError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidField(field) => write!(formatter, "invalid {field}"),
-            Self::UnsupportedAttribute(key) => {
-                write!(formatter, "unsupported attribute value for {key}")
-            }
-        }
-    }
-}
+const RESOURCE_SERVICE_NAME: &str = "resource.service.name";
 
 /// Convert OTel span context to WIT
 pub fn otel_span_context_to_wit(ctx: &SpanContext) -> WitSpanContext {
@@ -74,8 +70,10 @@ pub fn convert_wasi_log_record<R: OtelLogRecord>(
 ) {
     use opentelemetry::logs::Severity;
 
+    // Names the exported resource's service. Nothing the guest sends is added
+    // under this key, so the record cannot contradict its resource.
     otel_record.add_attribute(
-        Key::new("resource.service.name"),
+        Key::new(RESOURCE_SERVICE_NAME),
         AnyValue::String(service_name.into().into()),
     );
 
@@ -107,19 +105,24 @@ pub fn convert_wasi_log_record<R: OtelLogRecord>(
         otel_record.set_severity_number(severity);
     }
 
-    // Set body (value is a JSON-encoded string in WASI OTEL)
+    if let Some(ref text) = wasi_record.severity_text
+        && let Some(known) = SEVERITY_TEXTS.iter().find(|known| **known == text.as_str())
+    {
+        otel_record.set_severity_text(known);
+    }
+
+    let mut decoder = LogDecoder::default();
     if let Some(ref body) = wasi_record.body {
-        otel_record.set_body(AnyValue::String(body.clone().into()));
+        otel_record.set_body(decoder.decode(body));
     }
 
     // Set attributes
     if let Some(ref attributes) = wasi_record.attributes {
-        for kv in attributes {
-            // The value in WASI OTEL is a JSON-encoded string
-            otel_record.add_attribute(
-                Key::new(kv.key.clone()),
-                AnyValue::String(kv.value.clone().into()),
-            );
+        for kv in attributes
+            .iter()
+            .filter(|kv| kv.key != RESOURCE_SERVICE_NAME)
+        {
+            otel_record.add_attribute(Key::new(kv.key.clone()), decoder.decode(&kv.value));
         }
     }
 
@@ -155,10 +158,14 @@ pub fn convert_wasi_log_record<R: OtelLogRecord>(
     // handled at the Logger/LoggerProvider level in OpenTelemetry, not on individual records.
     // If needed, they can be added as attributes:
     if let Some(ref resource) = wasi_record.resource {
-        for kv in &resource.attributes {
+        for kv in resource
+            .attributes
+            .iter()
+            .filter(|kv| kv.key != SERVICE_NAME)
+        {
             otel_record.add_attribute(
                 Key::new(format!("resource.{}", kv.key)),
-                AnyValue::String(kv.value.clone().into()),
+                decoder.decode(&kv.value),
             );
         }
     }
@@ -253,7 +260,7 @@ pub fn summarize_resource_metrics(metrics: &wasi_metrics::ResourceMetrics) -> Me
 }
 
 /// Gauge value: (metric_name, value, attributes)
-type GaugeValue = (String, f64, Vec<(String, String)>);
+type GaugeValue = (String, f64, Vec<KeyValue>);
 
 /// Extract gauge values from ResourceMetrics for recording via SDK instruments
 pub fn extract_gauge_values(metrics: &wasi_metrics::ResourceMetrics) -> Vec<GaugeValue> {
@@ -266,15 +273,10 @@ pub fn extract_gauge_values(metrics: &wasi_metrics::ResourceMetrics) -> Vec<Gaug
                 | wasi_metrics::MetricData::U64Gauge(g)
                 | wasi_metrics::MetricData::S64Gauge(g) => {
                     for point in &g.data_points {
-                        let attrs: Vec<(String, String)> = point
-                            .attributes
-                            .iter()
-                            .map(|kv| (kv.key.clone(), kv.value.clone()))
-                            .collect();
                         values.push((
                             metric.name.clone(),
                             metric_number_to_f64(&point.value),
-                            attrs,
+                            convert_key_values(&mut AttributeDecoder::default(), &point.attributes),
                         ));
                     }
                 }
@@ -293,7 +295,7 @@ pub struct CounterValue {
     pub name: String,
     pub value: f64,
     pub is_monotonic: bool,
-    pub attributes: Vec<(String, String)>,
+    pub attributes: Vec<KeyValue>,
     /// When the guest started this running total, in seconds and nanoseconds.
     /// `None` when the value is an increment rather than a total.
     pub series_start: Option<(u64, u32)>,
@@ -320,17 +322,15 @@ pub fn extract_counter_values(metrics: &wasi_metrics::ResourceMetrics) -> Vec<Co
                         | (wasi_metrics::Temporality::LowMemory, true) => None,
                     };
                     for point in &s.data_points {
-                        let attributes: Vec<(String, String)> = point
-                            .attributes
-                            .iter()
-                            .map(|kv| (kv.key.clone(), kv.value.clone()))
-                            .collect();
                         values.push(CounterValue {
                             scope: scope.scope.name.clone(),
                             name: metric.name.clone(),
                             value: metric_number_to_f64(&point.value),
                             is_monotonic: s.is_monotonic,
-                            attributes,
+                            attributes: convert_key_values(
+                                &mut AttributeDecoder::default(),
+                                &point.attributes,
+                            ),
                             series_start,
                         });
                     }
@@ -347,6 +347,13 @@ pub fn extract_counter_values(metrics: &wasi_metrics::ResourceMetrics) -> Vec<Co
 // Tracing Conversion
 // ============================================================================
 
+/// Convert a WASI datetime to SystemTime
+pub(super) fn convert_datetime(
+    dt: &super::bindings::wasi::clocks::wall_clock::Datetime,
+) -> SystemTime {
+    time_since_epoch(dt.seconds, dt.nanoseconds).unwrap_or(UNIX_EPOCH)
+}
+
 /// The time a guest's datetime names, or `None` if it is past what
 /// [`SystemTime`] holds. `Duration::new` would panic when the nanoseconds carry
 /// past `u64::MAX` seconds.
@@ -356,191 +363,105 @@ fn time_since_epoch(seconds: u64, nanoseconds: u32) -> Option<SystemTime> {
         .and_then(|duration| UNIX_EPOCH.checked_add(duration))
 }
 
-fn datetime(
-    value: &super::bindings::wasi::clocks::wall_clock::Datetime,
-    field: &'static str,
-) -> Result<SystemTime, SpanConversionError> {
-    if value.nanoseconds >= 1_000_000_000 {
-        return Err(SpanConversionError::InvalidField(field));
-    }
-    UNIX_EPOCH
-        .checked_add(Duration::new(value.seconds, value.nanoseconds))
-        .ok_or(SpanConversionError::InvalidField(field))
+/// Convert WASI key-value pairs to OpenTelemetry KeyValue attributes.
+///
+/// Attributes are decoded in key order, so which arrays fit the budget does not
+/// depend on the order the guest wrote them in. Otherwise one metric series
+/// could decode differently between exports and split its total.
+fn convert_key_values(
+    decoder: &mut AttributeDecoder,
+    attrs: &[super::bindings::wasi::otel::types::KeyValue],
+) -> Vec<KeyValue> {
+    let mut by_key: Vec<_> = attrs.iter().enumerate().collect();
+    by_key.sort_by(|(_, a), (_, b)| a.key.cmp(&b.key));
+
+    let mut decoded: Vec<_> = by_key
+        .into_iter()
+        .map(|(index, kv)| (index, decoder.attribute(kv.key.clone(), &kv.value)))
+        .collect();
+    decoded.sort_by_key(|(index, _)| *index);
+    decoded.into_iter().map(|(_, kv)| kv).collect()
 }
-fn span_context(value: &WitSpanContext) -> Result<SpanContext, SpanConversionError> {
-    if value.trace_id.len() != 32 {
-        return Err(SpanConversionError::InvalidField("trace_id"));
+
+/// Convert WASI trace flags to OTel `TraceFlags`, preserving the sampled bit.
+fn wit_trace_flags_to_otel(flags: WitTraceFlags) -> TraceFlags {
+    if flags.contains(WitTraceFlags::SAMPLED) {
+        TraceFlags::SAMPLED
+    } else {
+        TraceFlags::default()
     }
-    if value.span_id.len() != 16 {
-        return Err(SpanConversionError::InvalidField("span_id"));
-    }
-    let trace_id = TraceId::from_hex(&value.trace_id)
-        .map_err(|_| SpanConversionError::InvalidField("trace_id"))?;
-    let span_id = SpanId::from_hex(&value.span_id)
-        .map_err(|_| SpanConversionError::InvalidField("span_id"))?;
-    if trace_id == TraceId::INVALID {
-        return Err(SpanConversionError::InvalidField("trace_id"));
-    }
-    if span_id == SpanId::INVALID {
-        return Err(SpanConversionError::InvalidField("span_id"));
-    }
-    let state = TraceState::from_key_value(
-        value
-            .trace_state
+}
+
+/// Convert WASI span context to OTel SpanContext
+pub fn wit_span_context_to_otel(ctx: &WitSpanContext) -> SpanContext {
+    let trace_id = TraceId::from_hex(&ctx.trace_id).unwrap_or(TraceId::INVALID);
+    let span_id = SpanId::from_hex(&ctx.span_id).unwrap_or(SpanId::INVALID);
+    let trace_flags = wit_trace_flags_to_otel(ctx.trace_flags);
+
+    // Convert trace state from list of tuples
+    let trace_state = TraceState::from_key_value(
+        ctx.trace_state
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str())),
     )
-    .map_err(|_| SpanConversionError::InvalidField("trace_state"))?;
-    Ok(SpanContext::new(
-        trace_id,
-        span_id,
-        if value.trace_flags.contains(WitTraceFlags::SAMPLED) {
-            TraceFlags::SAMPLED
-        } else {
-            TraceFlags::default()
-        },
-        value.is_remote,
-        state,
-    ))
-}
-fn json_value(key: &str, raw: &str) -> Result<Value, SpanConversionError> {
-    let value: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|_| SpanConversionError::UnsupportedAttribute(key.to_string()))?;
-    let unsupported = || SpanConversionError::UnsupportedAttribute(key.to_string());
-    match value {
-        serde_json::Value::String(v) => Ok(v.into()),
-        serde_json::Value::Bool(v) => Ok(v.into()),
-        serde_json::Value::Number(v) if v.is_i64() => {
-            v.as_i64().map(Value::from).ok_or_else(unsupported)
-        }
-        serde_json::Value::Number(v) if v.is_f64() => {
-            v.as_f64().map(Value::from).ok_or_else(unsupported)
-        }
-        serde_json::Value::Array(v) if v.iter().all(serde_json::Value::is_string) => {
-            Ok(Value::Array(Array::String(
-                v.into_iter()
-                    .map(|v| v.as_str().map(|value| value.to_string().into()))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(unsupported)?,
-            )))
-        }
-        serde_json::Value::Array(v) if v.iter().all(serde_json::Value::is_boolean) => {
-            Ok(Value::Array(Array::Bool(
-                v.iter()
-                    .map(serde_json::Value::as_bool)
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(unsupported)?,
-            )))
-        }
-        serde_json::Value::Array(v) if v.iter().all(serde_json::Value::is_i64) => {
-            Ok(Value::Array(Array::I64(
-                v.iter()
-                    .map(serde_json::Value::as_i64)
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(unsupported)?,
-            )))
-        }
-        serde_json::Value::Array(v) if v.iter().all(serde_json::Value::is_f64) => {
-            Ok(Value::Array(Array::F64(
-                v.iter()
-                    .map(serde_json::Value::as_f64)
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(unsupported)?,
-            )))
-        }
-        _ => Err(SpanConversionError::UnsupportedAttribute(key.to_string())),
-    }
-}
-fn key_values(
-    values: Vec<super::bindings::wasi::otel::types::KeyValue>,
-) -> Result<Vec<KeyValue>, SpanConversionError> {
-    values
-        .into_iter()
-        .map(|kv| {
-            Ok(KeyValue::new(
-                kv.key.clone(),
-                json_value(&kv.key, &kv.value)?,
-            ))
-        })
-        .collect()
+    .unwrap_or_default();
+
+    SpanContext::new(trace_id, span_id, trace_flags, ctx.is_remote, trace_state)
 }
 
-pub fn try_into_sdk_span_data(
-    span: wasi_tracing::SpanData,
-    outer_context: Option<&SpanContext>,
-) -> Result<SpanData, SpanConversionError> {
-    let context = span_context(&span.span_context)?;
-    let parent_span_id = if span.parent_span_id.is_empty() {
-        SpanId::INVALID
-    } else {
-        if span.parent_span_id.len() != 16 {
-            return Err(SpanConversionError::InvalidField("parent_span_id"));
-        }
-        // The all zero id is how an OpenTelemetry SDK writes "no parent".
-        SpanId::from_hex(&span.parent_span_id)
-            .map_err(|_| SpanConversionError::InvalidField("parent_span_id"))?
-    };
-    let start_time = datetime(&span.start_time, "start_time")?;
-    let end_time = datetime(&span.end_time, "end_time")?;
-    if end_time < start_time {
-        return Err(SpanConversionError::InvalidField("end_time"));
+/// The span a guest ended, as the guest reported it: its own identity, parent,
+/// trace state, timestamps, dropped counts and instrumentation scope.
+///
+/// The parent counts as remote only when it is `caller`, the host span the guest
+/// ran under; any other parent is a span of the guest's own. `None` when the
+/// trace or span id is not valid, because no backend could place the span.
+pub fn convert_span_data(span: wasi_tracing::SpanData, caller: &SpanContext) -> Option<SpanData> {
+    let span_context = wit_span_context_to_otel(&span.span_context);
+    if !span_context.is_valid() {
+        return None;
     }
+    let parent_span_id = SpanId::from_hex(&span.parent_span_id).unwrap_or(SpanId::INVALID);
+    let parent_span_is_remote = caller.is_valid()
+        && caller.trace_id() == span_context.trace_id()
+        && caller.span_id() == parent_span_id;
+
+    let parts = extract_span_parts(&span);
     let mut events = SpanEvents::default();
-    events.events = span
+    events.events = parts
         .events
         .into_iter()
-        .map(|event| {
-            Ok(Event::new(
-                event.name,
-                datetime(&event.time, "event_time")?,
-                key_values(event.attributes)?,
-                0,
-            ))
-        })
-        .collect::<Result<_, SpanConversionError>>()?;
+        .map(|(name, time, attributes)| Event::new(name, time, attributes, 0))
+        .collect();
     events.dropped_count = span.dropped_events;
     let mut links = SpanLinks::default();
-    links.links = span
-        .links
-        .into_iter()
-        .map(|link| {
-            Ok(Link::new(
-                span_context(&link.span_context)?,
-                key_values(link.attributes)?,
-                0,
-            ))
-        })
-        .collect::<Result<_, SpanConversionError>>()?;
+    links.links = parts.links;
     links.dropped_count = span.dropped_links;
-    let mut scope = InstrumentationScope::builder(span.instrumentation_scope.name);
-    if let Some(version) = span.instrumentation_scope.version {
-        scope = scope.with_version(version);
+
+    let scope = span.instrumentation_scope;
+    let mut instrumentation_scope = InstrumentationScope::builder(scope.name).with_attributes(
+        convert_key_values(&mut AttributeDecoder::default(), &scope.attributes),
+    );
+    if let Some(version) = scope.version {
+        instrumentation_scope = instrumentation_scope.with_version(version);
     }
-    if let Some(schema_url) = span.instrumentation_scope.schema_url {
-        scope = scope.with_schema_url(schema_url);
+    if let Some(schema_url) = scope.schema_url {
+        instrumentation_scope = instrumentation_scope.with_schema_url(schema_url);
     }
-    scope = scope.with_attributes(key_values(span.instrumentation_scope.attributes)?);
-    let parent_span_is_remote = outer_context
-        .filter(|outer| {
-            outer.is_valid()
-                && outer.trace_id() == context.trace_id()
-                && outer.span_id() == parent_span_id
-        })
-        .is_some();
-    Ok(SpanData {
-        span_context: context,
+
+    Some(SpanData {
+        span_context,
         parent_span_id,
         parent_span_is_remote,
         span_kind: convert_span_kind(span.span_kind),
         name: span.name.into(),
-        start_time,
-        end_time,
-        attributes: key_values(span.attributes)?,
+        start_time: convert_datetime(&span.start_time),
+        end_time: convert_datetime(&span.end_time),
+        attributes: parts.attributes,
         dropped_attributes_count: span.dropped_attributes,
         events,
         links,
         status: convert_status(&span.status),
-        instrumentation_scope: scope.build(),
+        instrumentation_scope: instrumentation_scope.build(),
     })
 }
 
@@ -606,6 +527,48 @@ pub fn summarize_span_data(span: &wasi_tracing::SpanData) -> SpanSummary {
     }
 }
 
+/// A span's attributes, events and links, decoded with one shared budget.
+pub struct SpanParts {
+    pub attributes: Vec<KeyValue>,
+    pub events: Vec<(String, SystemTime, Vec<KeyValue>)>,
+    pub links: Vec<Link>,
+}
+
+/// Extract a span's attributes, events and links for recording. Links keep
+/// their span context.
+pub fn extract_span_parts(span: &wasi_tracing::SpanData) -> SpanParts {
+    let mut decoder = AttributeDecoder::default();
+    let attributes = convert_key_values(&mut decoder, &span.attributes);
+    let events = span
+        .events
+        .iter()
+        .map(|e| {
+            (
+                e.name.clone(),
+                convert_datetime(&e.time),
+                convert_key_values(&mut decoder, &e.attributes),
+            )
+        })
+        .collect();
+    let links = span
+        .links
+        .iter()
+        .map(|link| {
+            Link::new(
+                wit_span_context_to_otel(&link.span_context),
+                convert_key_values(&mut decoder, &link.attributes),
+                0,
+            )
+        })
+        .collect();
+
+    SpanParts {
+        attributes,
+        events,
+        links,
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -646,7 +609,98 @@ mod tests {
     }
 
     #[test]
-    fn span_kinds_and_statuses_keep_their_labels() {
+    fn span_context_round_trip_preserves_identity_flags_and_state() {
+        let input = context();
+        let converted = wit_span_context_to_otel(&input);
+        let output = otel_span_context_to_wit(&converted);
+        assert_eq!(output.trace_id, input.trace_id);
+        assert_eq!(output.span_id, input.span_id);
+        assert_eq!(output.trace_state, input.trace_state);
+        assert!(output.is_remote);
+        assert!(output.trace_flags.contains(WitTraceFlags::SAMPLED));
+        let invalid = WitSpanContext {
+            trace_id: "invalid".into(),
+            span_id: "invalid".into(),
+            trace_flags: WitTraceFlags::empty(),
+            is_remote: false,
+            trace_state: vec![("invalid key".into(), "state".into())],
+        };
+        let converted = wit_span_context_to_otel(&invalid);
+        assert!(!converted.is_valid());
+        assert!(!converted.is_sampled());
+        assert!(otel_span_context_to_wit(&converted).trace_state.is_empty());
+    }
+
+    /// An array attribute that takes about a third of the decoding budget.
+    fn big_array(key: &str) -> types::KeyValue {
+        types::KeyValue {
+            key: key.into(),
+            value: format!("[{}0]", "0,".repeat(10 * 1024)),
+        }
+    }
+
+    fn is_array(kv: &KeyValue) -> bool {
+        matches!(kv.value, opentelemetry::Value::Array(_))
+    }
+
+    #[test]
+    fn a_span_shares_its_array_budget_with_its_events_and_links() {
+        let span = t::SpanData {
+            span_context: context(),
+            parent_span_id: String::new(),
+            span_kind: t::SpanKind::Internal,
+            name: "request".into(),
+            start_time: time(),
+            end_time: time(),
+            attributes: vec![big_array("a"), big_array("b")],
+            events: vec![t::Event {
+                name: "ready".into(),
+                time: time(),
+                attributes: vec![big_array("c")],
+            }],
+            links: vec![t::Link {
+                span_context: context(),
+                attributes: vec![big_array("d")],
+            }],
+            status: t::Status::Unset,
+            instrumentation_scope: scope(),
+            dropped_attributes: 0,
+            dropped_events: 0,
+            dropped_links: 0,
+        };
+        let SpanParts {
+            attributes,
+            events,
+            links,
+        } = extract_span_parts(&span);
+        assert!(attributes.iter().all(is_array));
+        assert!(events.iter().flat_map(|(_, _, kvs)| kvs).all(is_array));
+        assert!(!links.iter().flat_map(|l| &l.attributes).any(is_array));
+    }
+
+    #[test]
+    fn attribute_order_does_not_change_which_arrays_decode() {
+        let forward = [
+            big_array("a"),
+            big_array("b"),
+            big_array("c"),
+            big_array("d"),
+        ];
+        let mut backward = forward.clone();
+        backward.reverse();
+
+        let decoded = |attrs: &[types::KeyValue]| {
+            let mut kvs = convert_key_values(&mut AttributeDecoder::default(), attrs);
+            kvs.sort_by(|x, y| x.key.cmp(&y.key));
+            kvs
+        };
+        let forward = decoded(&forward);
+        assert_eq!(forward, decoded(&backward));
+        assert_eq!(forward.iter().filter(|kv| is_array(kv)).count(), 3);
+    }
+
+    #[test]
+    fn span_conversion_preserves_parent_events_links_and_status() {
         let mut span = t::SpanData {
             span_context: context(),
             parent_span_id: "fedcba9876543210".into(),
@@ -670,6 +724,35 @@ mod tests {
             dropped_events: 0,
             dropped_links: 0,
         };
+        let parent_of = |span: &t::SpanData| {
+            convert_span_data(span.clone(), &SpanContext::NONE)
+                .unwrap()
+                .parent_span_id
+        };
+        assert_eq!(parent_of(&span).to_string(), "fedcba9876543210");
+        let SpanParts {
+            attributes,
+            events,
+            links,
+        } = extract_span_parts(&span);
+        assert_eq!(attributes, vec![KeyValue::new("route", "/hello")]);
+        assert_eq!(
+            events,
+            vec![(
+                "ready".into(),
+                UNIX_EPOCH + Duration::new(10, 20),
+                vec![KeyValue::new("route", "/hello")]
+            )]
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links.first().map(|l| l.span_context.clone()),
+            Some(wit_span_context_to_otel(&context()))
+        );
+        assert_eq!(
+            links.first().map(|l| l.attributes.clone()),
+            Some(vec![KeyValue::new("route", "/hello")])
+        );
         for (kind, expected, label) in [
             (t::SpanKind::Client, SpanKind::Client, "client"),
             (t::SpanKind::Server, SpanKind::Server, "server"),
@@ -706,6 +789,122 @@ mod tests {
             assert_eq!(convert_status(&status), expected);
             span.status = status;
             assert_eq!(summarize_span_data(&span).status, label);
+        }
+        for parent in ["", "invalid", "0000000000000000"] {
+            span.parent_span_id = parent.into();
+            assert_eq!(parent_of(&span), SpanId::INVALID);
+        }
+    }
+
+    #[test]
+    fn a_span_keeps_what_the_guest_reported() {
+        let mut guest = t::SpanData {
+            span_context: context(),
+            parent_span_id: "fedcba9876543210".into(),
+            span_kind: t::SpanKind::Internal,
+            name: "request".into(),
+            start_time: time(),
+            end_time: Datetime {
+                seconds: 11,
+                nanoseconds: 0,
+            },
+            attributes: attrs(),
+            events: vec![t::Event {
+                name: "ready".into(),
+                time: time(),
+                attributes: attrs(),
+            }],
+            links: vec![],
+            status: t::Status::Unset,
+            instrumentation_scope: types::InstrumentationScope {
+                name: "guest".into(),
+                version: Some("1.2.3".into()),
+                schema_url: Some("https://example.com/schema".into()),
+                attributes: attrs(),
+            },
+            dropped_attributes: 3,
+            dropped_events: 4,
+            dropped_links: 5,
+        };
+        guest.span_context.trace_flags = WitTraceFlags::empty();
+
+        let span = convert_span_data(guest, &SpanContext::NONE).unwrap();
+        assert_eq!(span.span_context.trace_id().to_string(), context().trace_id);
+        assert_eq!(span.span_context.span_id().to_string(), context().span_id);
+        assert_eq!(span.span_context.trace_state().header(), "vendor=state");
+        assert!(!span.span_context.is_sampled());
+        assert_eq!(span.start_time, UNIX_EPOCH + Duration::new(10, 20));
+        assert_eq!(span.end_time, UNIX_EPOCH + Duration::new(11, 0));
+        assert_eq!(
+            span.events.events[0].timestamp,
+            UNIX_EPOCH + Duration::new(10, 20)
+        );
+        assert_eq!(
+            (
+                span.dropped_attributes_count,
+                span.events.dropped_count,
+                span.links.dropped_count
+            ),
+            (3, 4, 5)
+        );
+        let scope = span.instrumentation_scope;
+        assert_eq!(scope.name(), "guest");
+        assert_eq!(scope.version(), Some("1.2.3"));
+        assert_eq!(scope.schema_url(), Some("https://example.com/schema"));
+        assert_eq!(
+            scope.attributes().cloned().collect::<Vec<_>>(),
+            [KeyValue::new("route", "/hello")]
+        );
+    }
+
+    fn child_of(parent: &str) -> t::SpanData {
+        t::SpanData {
+            span_context: context(),
+            parent_span_id: parent.into(),
+            span_kind: t::SpanKind::Internal,
+            name: "child".into(),
+            start_time: time(),
+            end_time: time(),
+            attributes: vec![],
+            events: vec![],
+            links: vec![],
+            status: t::Status::Unset,
+            instrumentation_scope: scope(),
+            dropped_attributes: 0,
+            dropped_events: 0,
+            dropped_links: 0,
+        }
+    }
+
+    #[test]
+    fn a_parent_is_remote_only_when_it_is_the_calling_host_span() {
+        let mut host = context();
+        host.span_id = "fedcba9876543210".into();
+        let caller = wit_span_context_to_otel(&host);
+        host.trace_id = "1123456789abcdef0123456789abcdef".into();
+        let other_trace = wit_span_context_to_otel(&host);
+
+        for (parent, caller, expected) in [
+            ("fedcba9876543210", &caller, true),
+            ("aaaaaaaaaaaaaaaa", &caller, false),
+            ("fedcba9876543210", &other_trace, false),
+            ("fedcba9876543210", &SpanContext::NONE, false),
+            ("", &SpanContext::NONE, false),
+        ] {
+            let span = convert_span_data(child_of(parent), caller).unwrap();
+            assert_eq!(span.parent_span_is_remote, expected, "{parent}");
+        }
+    }
+
+    #[test]
+    fn a_span_without_a_valid_identity_is_dropped() {
+        for id in ["", "invalid", "0"] {
+            let mut no_trace = child_of("");
+            no_trace.span_context.trace_id = id.into();
+            assert!(convert_span_data(no_trace, &SpanContext::NONE).is_none());
+            let mut no_span = child_of("");
+            no_span.span_context.span_id = id.into();
+            assert!(convert_span_data(no_span, &SpanContext::NONE).is_none());
         }
     }
 
@@ -793,7 +992,7 @@ mod tests {
                 .metric_names
                 .contains(&"metric-9[exp_histogram(0 points)]".to_string())
         );
-        let attributes = vec![("route".into(), "\"/hello\"".into())];
+        let attributes = vec![KeyValue::new("route", "/hello")];
         assert_eq!(
             extract_gauge_values(&metrics),
             vec![
@@ -839,9 +1038,9 @@ mod tests {
             let record = WasiLogRecord {
                 timestamp: Some(time()),
                 observed_timestamp: Some(time()),
-                severity_text: None,
+                severity_text: Some("WARN".into()),
                 severity_number: Some(number),
-                body: Some("message".into()),
+                body: Some("\"message\"".into()),
                 attributes: Some(attrs()),
                 event_name: None,
                 resource: Some(types::Resource {
@@ -855,6 +1054,7 @@ mod tests {
             };
             convert_wasi_log_record(record, &mut output, "service");
             assert_eq!(output.severity_number(), Some(expected));
+            assert_eq!(output.severity_text(), Some("WARN"));
             assert_eq!(output.timestamp(), Some(UNIX_EPOCH + Duration::new(10, 20)));
             assert_eq!(output.observed_timestamp(), output.timestamp());
             assert_eq!(output.body(), Some(&AnyValue::String("message".into())));
@@ -869,7 +1069,7 @@ mod tests {
             WasiLogRecord {
                 timestamp: None,
                 observed_timestamp: None,
-                severity_text: None,
+                severity_text: Some("a text the host does not know".into()),
                 severity_number: None,
                 body: None,
                 attributes: None,
@@ -883,6 +1083,7 @@ mod tests {
             &mut output,
             "service",
         );
+        assert_eq!(output.severity_text(), None);
         assert_eq!(output.body(), None);
         assert_eq!(output.timestamp(), None);
         assert_eq!(
@@ -893,203 +1094,15 @@ mod tests {
 
     #[test]
     fn a_datetime_past_system_time_is_dropped_not_a_panic() {
+        let last = Datetime {
+            seconds: u64::MAX,
+            nanoseconds: 999_999_999,
+        };
+        assert_eq!(convert_datetime(&last), UNIX_EPOCH);
         assert_eq!(time_since_epoch(u64::MAX, 1_000_000_000), None);
         assert_eq!(
             time_since_epoch(10, 1_000_000_020),
             Some(UNIX_EPOCH + Duration::new(11, 20))
         );
-    }
-
-    /// The exact span conversion the fork keeps: guest identity, timing and
-    /// counts reach the exporter as the guest reported them.
-    mod span_data {
-        use super::*;
-        use crate::plugin::wasi_otel::bindings::wasi::clocks::wall_clock::Datetime;
-        use crate::plugin::wasi_otel::bindings::wasi::otel::types::{
-            InstrumentationScope, KeyValue,
-        };
-
-        fn fixture() -> wasi_tracing::SpanData {
-            wasi_tracing::SpanData {
-                span_context: WitSpanContext {
-                    trace_id: "00112233445566778899aabbccddeeff".into(),
-                    span_id: "0102030405060708".into(),
-                    trace_flags: WitTraceFlags::SAMPLED,
-                    is_remote: false,
-                    trace_state: vec![("vendor".into(), "value".into())],
-                },
-                parent_span_id: "1112131415161718".into(),
-                span_kind: wasi_tracing::SpanKind::Internal,
-                name: "guest-child".into(),
-                start_time: Datetime {
-                    seconds: 10,
-                    nanoseconds: 20,
-                },
-                end_time: Datetime {
-                    seconds: 11,
-                    nanoseconds: 30,
-                },
-                attributes: vec![KeyValue {
-                    key: "count".into(),
-                    value: "42".into(),
-                }],
-                events: vec![wasi_tracing::Event {
-                    name: "event".into(),
-                    time: Datetime {
-                        seconds: 10,
-                        nanoseconds: 25,
-                    },
-                    attributes: vec![],
-                }],
-                links: vec![wasi_tracing::Link {
-                    span_context: WitSpanContext {
-                        trace_id: "ffeeddccbbaa99887766554433221100".into(),
-                        span_id: "1817161514131211".into(),
-                        trace_flags: WitTraceFlags::empty(),
-                        is_remote: true,
-                        trace_state: vec![],
-                    },
-                    attributes: vec![],
-                }],
-                status: wasi_tracing::Status::Error("failed".into()),
-                instrumentation_scope: InstrumentationScope {
-                    name: "guest-sdk".into(),
-                    version: Some("1.2.3".into()),
-                    schema_url: Some("https://example.test/schema".into()),
-                    attributes: vec![],
-                },
-                dropped_attributes: 2,
-                dropped_events: 3,
-                dropped_links: 4,
-            }
-        }
-
-        #[test]
-        fn existing_wit_payload_converts_without_replacing_graph_data() {
-            let converted = try_into_sdk_span_data(fixture(), None).unwrap();
-            assert_eq!(
-                converted.span_context.trace_id().to_string(),
-                "00112233445566778899aabbccddeeff"
-            );
-            assert_eq!(
-                converted.span_context.span_id().to_string(),
-                "0102030405060708"
-            );
-            assert_eq!(converted.parent_span_id.to_string(), "1112131415161718");
-            assert!(converted.span_context.is_sampled());
-            assert_eq!(
-                converted.span_context.trace_state().header(),
-                "vendor=value"
-            );
-            assert_eq!(
-                converted.events[0].timestamp,
-                UNIX_EPOCH + Duration::new(10, 25)
-            );
-            assert_eq!(
-                converted.links[0].span_context.span_id().to_string(),
-                "1817161514131211"
-            );
-            assert_eq!(converted.dropped_attributes_count, 2);
-            assert_eq!(converted.events.dropped_count, 3);
-            assert_eq!(converted.links.dropped_count, 4);
-            assert_eq!(converted.instrumentation_scope.name(), "guest-sdk");
-        }
-
-        #[test]
-        fn invalid_ids_are_rejected() {
-            for (field, value, expected) in [
-                ("trace", "0011", "trace_id"),
-                ("trace", "00112233445566778899aabbccddeeff00", "trace_id"),
-                ("trace", "00112233445566778899aabbccddeefg", "trace_id"),
-                ("trace", "00000000000000000000000000000000", "trace_id"),
-                ("span", "0102", "span_id"),
-                ("span", "010203040506070800", "span_id"),
-                ("span", "010203040506070g", "span_id"),
-                ("span", "0000000000000000", "span_id"),
-                ("parent", "1112", "parent_span_id"),
-                ("parent", "111213141516171800", "parent_span_id"),
-                ("parent", "111213141516171g", "parent_span_id"),
-            ] {
-                let mut span = fixture();
-                match field {
-                    "trace" => span.span_context.trace_id = value.into(),
-                    "span" => span.span_context.span_id = value.into(),
-                    "parent" => span.parent_span_id = value.into(),
-                    _ => unreachable!(),
-                }
-                assert_eq!(
-                    try_into_sdk_span_data(span, None).unwrap_err(),
-                    SpanConversionError::InvalidField(expected),
-                    "{field} value {value}"
-                );
-            }
-        }
-
-        #[test]
-        fn invalid_timestamps_are_rejected() {
-            let mut span = fixture();
-            span.start_time.nanoseconds = 1_000_000_000;
-            assert_eq!(
-                try_into_sdk_span_data(span, None).unwrap_err(),
-                SpanConversionError::InvalidField("start_time")
-            );
-        }
-
-        #[test]
-        fn parent_is_remote_only_when_it_matches_the_outer_host_span() {
-            let matching = SpanContext::new(
-                TraceId::from_hex("00112233445566778899aabbccddeeff").unwrap(),
-                SpanId::from_hex("1112131415161718").unwrap(),
-                TraceFlags::SAMPLED,
-                false,
-                TraceState::default(),
-            );
-            assert!(
-                try_into_sdk_span_data(fixture(), Some(&matching))
-                    .unwrap()
-                    .parent_span_is_remote
-            );
-
-            let different_span = SpanContext::new(
-                matching.trace_id(),
-                SpanId::from_hex("9999999999999999").unwrap(),
-                TraceFlags::SAMPLED,
-                true,
-                TraceState::default(),
-            );
-            assert!(
-                !try_into_sdk_span_data(fixture(), Some(&different_span))
-                    .unwrap()
-                    .parent_span_is_remote
-            );
-            let different_trace = SpanContext::new(
-                TraceId::from_hex("ffeeddccbbaa99887766554433221100").unwrap(),
-                matching.span_id(),
-                TraceFlags::SAMPLED,
-                true,
-                TraceState::default(),
-            );
-            assert!(
-                !try_into_sdk_span_data(fixture(), Some(&different_trace))
-                    .unwrap()
-                    .parent_span_is_remote
-            );
-            assert!(
-                !try_into_sdk_span_data(fixture(), None)
-                    .unwrap()
-                    .parent_span_is_remote
-            );
-        }
-
-        #[test]
-        fn an_empty_or_all_zero_parent_makes_a_root_span() {
-            for parent in ["", "0000000000000000"] {
-                let mut span = fixture();
-                span.parent_span_id = parent.into();
-                let converted = try_into_sdk_span_data(span, None).unwrap();
-                assert_eq!(converted.parent_span_id, SpanId::INVALID);
-                assert!(!converted.parent_span_is_remote);
-            }
-        }
     }
 }

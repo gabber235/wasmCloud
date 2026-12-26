@@ -43,14 +43,7 @@ const KEYVALUE_DEFAULT_P3_WASM: &[u8] = include_bytes!("wasm/keyvalue_default_p3
 /// no backend override, so it is the workload's default route and falls back to
 /// the in-memory backend.
 fn default_kv_iface() -> WitInterface {
-    WitInterface {
-        namespace: "wasmcloud".to_string(),
-        package: "keyvalue".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.2.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasmcloud:keyvalue/store@0.2.0")
 }
 
 #[tokio::test]
@@ -78,6 +71,8 @@ async fn p3_guest_plain_keyvalue_uses_default_backend() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "keyvalue-default-p3".to_string(),
             annotations: HashMap::new(),

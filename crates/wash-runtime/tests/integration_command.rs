@@ -118,6 +118,8 @@ async fn resolve_components(
         .initialize_workload(
             "command-test",
             Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
                 name: "command-test".into(),
                 namespace: "test".into(),
                 annotations: HashMap::new(),
@@ -126,7 +128,8 @@ async fn resolve_components(
                 host_interfaces,
                 components,
             },
-        )?
+        )
+        .await?
         .resolve(
             plugins,
             &Default::default(),

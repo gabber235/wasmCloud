@@ -84,6 +84,8 @@ async fn run_with(
         .workload_start(WorkloadStartRequest {
             workload_id: uuid::Uuid::new_v4().to_string(),
             workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "test".to_string(),
                 name: "multi-config".to_string(),
                 annotations: HashMap::new(),
@@ -136,9 +138,8 @@ fn http_interface() -> WitInterface {
         namespace: "wasi".to_string(),
         package: "http".to_string(),
         interfaces: ["incoming-handler".to_string()].into_iter().collect(),
-        version: None,
         config: config(&[("host", "test")]),
-        name: None,
+        ..Default::default()
     }
 }
 

@@ -1,11 +1,14 @@
 package v1alpha1
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +35,14 @@ func (w *WorkloadReplicaTemplate) Hash() string {
 	return rand.SafeEncodeString(fmt.Sprint(h.Sum32()))
 }
 
+// Digest is a SHA-256 of the whole template. Hash is a short FNV for names
+// and change detection, too weak to tell a tampered template from its own.
+func (w *WorkloadReplicaTemplate) Digest() string {
+	raw, _ := json.Marshal(w)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 // WorkloadReplicaSetSpec defines the desired state of WorkloadReplicaSet.
 type WorkloadReplicaSetSpec struct {
 	// +kubebuilder:validation:Optional
@@ -54,6 +65,12 @@ type ReplicaSetStatus struct {
 
 // WorkloadReplicaSetStatus defines the observed state of WorkloadReplicaSet.
 type WorkloadReplicaSetStatus struct {
+	// ReplacesReplicaSetUID is recorded by the deployment controller on the
+	// object returned by Create. The status subresource is cleared on create,
+	// so a same-name replacement cannot inherit this receipt.
+	// +kubebuilder:validation:Optional
+	ReplacesReplicaSetUID types.UID `json:"replacesReplicaSetUID,omitempty"`
+
 	condition.ConditionedStatus `json:",inline"`
 	// +kubebuilder:validation:Optional
 	Replicas *ReplicaSetStatus `json:"replicas,omitempty"`

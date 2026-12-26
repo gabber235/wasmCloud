@@ -1,0 +1,129 @@
+name: crates.io
+
+# Publishes the wash-runtime library crate and the wash CLI crate (so
+# `cargo install wash` works) to crates.io. Both are co-versioned with the
+# workspace (version.workspace = true), so the same vX.Y.Z tag that releases
+# the wash binaries, runtime-gateway, runtime-operator, and the Helm chart
+# also publishes the crates. The file name stays wash-runtime.yml because the
+# crates.io trusted publishers are bound to it. release-tag.yml pushes the tag
+# with an octo-sts app token, so this workflow fires on it.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    name: Verify crates.io packages
+    if: github.repository == 'wasmCloud/wasmCloud'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        uses: $/.github/actions/free-disk-space
+
+      - name: Setup Rust
+        run: rustup toolchain install
+
+      # Package together so wash resolves the unpublished wash-runtime.
+      # Dependency build scripts and proc macros run only on this runner,
+      # without OIDC, registry credentials, or a restored build cache.
+      - name: Package and verify crates
+        run: cargo package --locked -p wash-runtime -p wash
+
+  publish:
+    name: Publish to crates.io
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Required reviewers approve this job before it can exchange an OIDC token.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Repackage from a fresh checkout of the same tag; do not consume files
+      # or build artifacts from the runner that executed dependency code.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: rustup toolchain install
+
+      - name: Check versions against the tag and crates.io
+        id: check
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          UNPUBLISHED=()
+          # Dependency order: wash depends on the same-release wash-runtime.
+          for CRATE in wash-runtime wash; do
+            VERSION=$(cargo metadata --no-deps --format-version 1 \
+              | jq -r --arg c "${CRATE}" '.packages[] | select(.name == $c) | .version')
+            if [[ "${TAG_VERSION}" != "${VERSION}" ]]; then
+              echo "tag version (${TAG_VERSION}) does not match ${CRATE} version (${VERSION})" >&2
+              exit 1
+            fi
+            # Idempotent: a re-run or a re-pushed tag finds the version
+            # already in the index and skips that crate. Index paths for
+            # names of 4+ chars are <first two>/<next two>/<name>.
+            INDEX_FILE="${RUNNER_TEMP}/${CRATE}.index"
+            STATUS=$(curl -sS --retry 5 --retry-all-errors -o "${INDEX_FILE}" -w '%{http_code}' \
+              "https://index.crates.io/${CRATE:0:2}/${CRATE:2:2}/${CRATE}")
+            if [[ "${STATUS}" == "404" ]]; then
+              : > "${INDEX_FILE}"
+            elif [[ "${STATUS}" != "200" ]]; then
+              echo "crates.io index returned HTTP ${STATUS} for ${CRATE}" >&2
+              exit 1
+            fi
+            if jq -e --arg v "${VERSION}" 'select(.vers == $v)' "${INDEX_FILE}" >/dev/null; then
+              echo "${CRATE} ${VERSION} is already published"
+            else
+              echo "${CRATE} ${VERSION} is not on crates.io yet"
+              UNPUBLISHED+=("${CRATE}")
+            fi
+          done
+          echo "crates=${UNPUBLISHED[*]}" >> "${GITHUB_OUTPUT}"
+
+      - name: Authenticate with crates.io (OIDC)
+        if: steps.check.outputs.crates != ''
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish to crates.io
+        if: steps.check.outputs.crates != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CRATES: ${{ steps.check.outputs.crates }}
+          # .cargo/config.toml sets global-min-publish-age = "24 hours", which
+          # rejects the wash-runtime this job published seconds earlier when
+          # packaging wash (`wash-runtime = "=X.Y.Z"`). Allow it here only:
+          # --locked still pins every other dependency to Cargo.lock, so the
+          # age policy can't be bypassed for third-party crates.
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
+        run: |
+          set -euo pipefail
+          # cargo publish waits for each crate to appear in the index before
+          # returning, so wash resolves the wash-runtime published just before.
+          for CRATE in ${CRATES}; do
+            cargo publish --no-verify --locked -p "${CRATE}"
+          done

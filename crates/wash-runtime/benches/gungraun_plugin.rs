@@ -6,8 +6,8 @@
 //! land inside each other's confidence intervals, so the cross-store hop is
 //! smaller than that harness's noise floor — and its between-run variance was
 //! wide enough to produce a confident-looking result that did not reproduce.
-//! Cachegrind counts are deterministic, so the deltas below are exactly the
-//! costs timing could not see.
+//! Instruction profiles expose these costs, but async scheduling still varies.
+//! Use repeated process samples to assess a delta.
 //!
 //! Three measurements, covering the plugin's whole surface:
 //!
@@ -41,12 +41,16 @@
 //! on the Linux bench host, not on a Mac laptop:
 //!
 //! ```text
-//! cargo install gungraun-runner --version 0.19.1
+//! cargo install gungraun-runner --version 0.20.0
 //! cargo bench -p wash-runtime --features host-component-plugins \
 //!   --bench gungraun_plugin
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[cfg(feature = "host-component-plugins")]
+#[path = "common/instructions.rs"]
+mod instructions;
 
 #[cfg(not(feature = "host-component-plugins"))]
 fn main() {
@@ -122,14 +126,7 @@ const LIFECYCLE_WORKLOAD_ID: &str = "bench-lifecycle-workload";
 /// The bespoke capability the plugin exports and a workload matches on.
 #[cfg(feature = "host-component-plugins")]
 fn acme_kv_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "kv".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:kv/store@0.1.0")
 }
 
 /// One shape of capability call, exercised over the same HTTP harness so the
@@ -215,7 +212,7 @@ impl Call {
             interfaces: ["incoming-handler".to_string()].into_iter().collect(),
             version: Some(semver::Version::parse("0.2.2").unwrap()),
             config,
-            name: None,
+            ..Default::default()
         };
         if self.is_plugin() {
             vec![http, acme_kv_interface()]
@@ -228,6 +225,8 @@ impl Call {
         WorkloadStartRequest {
             workload_id: uuid::Uuid::new_v4().to_string(),
             workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "bench".to_string(),
                 name: self.host_header().to_string(),
                 annotations: HashMap::new(),
@@ -394,17 +393,19 @@ fn drop_warm(warm: Warm) {
 #[bench::future(args = (Call::Future), setup = setup_host, teardown = drop_warm)]
 #[bench::reentrant(args = (Call::Reentrant), setup = setup_host, teardown = drop_warm)]
 fn capability_call(warm: Warm) -> Warm {
-    let url = format!("http://{}{}", warm.addr, warm.call.path());
-    warm.rt.block_on(async {
-        let resp = warm
-            .client
-            .get(&url)
-            .header("HOST", warm.call.host_header())
-            .send()
-            .await
-            .unwrap();
-        assert!(resp.status().is_success(), "non-2xx: {}", resp.status());
-        let _ = black_box(resp.bytes().await.unwrap());
+    instructions::measure(|| {
+        let url = format!("http://{}{}", warm.addr, warm.call.path());
+        warm.rt.block_on(async {
+            let resp = warm
+                .client
+                .get(&url)
+                .header("HOST", warm.call.host_header())
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success(), "non-2xx: {}", resp.status());
+            let _ = black_box(resp.bytes().await.unwrap());
+        })
     });
     warm
 }
@@ -495,13 +496,15 @@ fn lifecycle_bind(lc: Lifecycle) -> Lifecycle {
             workload,
             interfaces,
         } = &lc;
-        rt.block_on(async {
-            black_box(
-                plugin
-                    .on_workload_bind(workload, WitInterfaces::new(interfaces))
-                    .await,
-            )
-            .expect("bind failed");
+        instructions::measure(|| {
+            rt.block_on(async {
+                black_box(
+                    plugin
+                        .on_workload_bind(workload, WitInterfaces::new(interfaces))
+                        .await,
+                )
+                .expect("bind failed");
+            })
         });
     }
     lc
@@ -519,13 +522,15 @@ fn lifecycle_unbind(lc: Lifecycle) -> Lifecycle {
             interfaces,
             ..
         } = &lc;
-        rt.block_on(async {
-            black_box(
-                plugin
-                    .on_workload_unbind(LIFECYCLE_WORKLOAD_ID, WitInterfaces::new(interfaces))
-                    .await,
-            )
-            .expect("unbind failed");
+        instructions::measure(|| {
+            rt.block_on(async {
+                black_box(
+                    plugin
+                        .on_workload_unbind(LIFECYCLE_WORKLOAD_ID, WitInterfaces::new(interfaces))
+                        .await,
+                )
+                .expect("unbind failed");
+            })
         });
     }
     lc
@@ -577,8 +582,10 @@ fn drop_stopped(stopped: Stopped) {
 fn plugin_start(stopped: Stopped) -> Stopped {
     {
         let Stopped { rt, plugin } = &stopped;
-        rt.block_on(async {
-            black_box(plugin.start().await).expect("plugin start failed");
+        instructions::measure(|| {
+            rt.block_on(async {
+                black_box(plugin.start().await).expect("plugin start failed");
+            })
         });
     }
     stopped
@@ -591,4 +598,4 @@ library_benchmark_group!(
 );
 
 #[cfg(feature = "host-component-plugins")]
-main!(library_benchmark_groups = plugin);
+main!(config = instructions::config(); library_benchmark_groups = plugin);

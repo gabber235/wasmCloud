@@ -111,6 +111,8 @@ async fn a_wedged_pooled_instance_is_retired_and_replaced() -> Result<()> {
     host.workload_start(WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "wedge-pooled".to_string(),
             annotations: HashMap::new(),
@@ -159,6 +161,8 @@ async fn a_wedged_service_keeps_serving_with_a_bounded_wait() -> Result<()> {
     host.workload_start(WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "wedge-svc".to_string(),
             annotations: HashMap::new(),
@@ -167,6 +171,7 @@ async fn a_wedged_service_keeps_serving_with_a_bounded_wait() -> Result<()> {
                 bytes: bytes::Bytes::from_static(HTTP_SLEEPER_WASM),
                 local_resources: LocalResources::default(),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: http_only_host_interfaces("wedge-svc"),

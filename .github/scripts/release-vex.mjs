@@ -5,14 +5,18 @@
 // still has every cargo subcomponent it names. A `not_affected` statement
 // whose ignore was removed after a dependency update becomes `fixed` for
 // `--to`. The release PR's approval reviews what was carried.
+//
+// With `--publish FILE`, release-tag.yml writes the copy a release attaches,
+// which also names each released image by its digests.
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-import { VEX_PATH, cargoPurl, describeDrift, lockDrift, readArtifacts, readCargo, readVex, releaseProducts } from './lib/vex.mjs';
+import { VEX_PATH, cargoPurl, describeDrift, lockDrift, ociPurl, readArtifacts, readCargo, readVex, releaseProducts } from './lib/vex.mjs';
 
 // The cargo package names a statement's products name as subcomponents.
 function cargoNames(statement) {
@@ -116,12 +120,79 @@ export function carriedSummary(carried, from, to) {
   ].join('\n');
 }
 
+// Returns the copy of `doc` that release `version` publishes. Scanners such
+// as Trivy identify a scanned image by its manifest digest, not its tag, so a
+// product for an image tag matches no scan. Each one is followed by a product
+// per digest of that image, with the same subcomponents. `images` lists
+// `{ image, tag, digests }` for every image the release promotes.
+export function publishedVex(doc, version, artifacts, images, { repo, created }) {
+  const aliases = new Map(images.map(({ image, tag, digests }) =>
+    [ociPurl(image, tag), digests.map((digest) => ociPurl(image, digest))]));
+  for (const id of releaseProducts(version, artifacts)) {
+    assert.ok(!id.startsWith('pkg:oci/') || aliases.has(id), `release product ${id} is not an image this release promotes`);
+  }
+
+  // The release asset is a separate document, with reproducible issuance metadata.
+  const next = structuredClone(doc);
+  next['@id'] = `https://github.com/${repo}/releases/download/v${version}/wasmcloud.openvex.json`;
+  next.version = 1;
+  next.timestamp = created;
+  next.last_updated = created;
+
+  for (const statement of next.statements) {
+    // Keep the assessment time when replacing its inherited document timestamp.
+    statement.timestamp ??= doc.timestamp;
+    const ids = new Set(statement.products.map((product) => product['@id']));
+    statement.products = statement.products.flatMap((product) => {
+      const added = (aliases.get(product['@id']) ?? []).filter((id) => !ids.has(id));
+      for (const id of added) ids.add(id);
+      return [product, ...added.map((id) => ({ ...structuredClone(product), '@id': id }))];
+    });
+  }
+  return next;
+}
+
+// Writes the published copy to `out`. PLAN is the release-tag `images` step
+// output, with each image's index digest; PLATFORMS is the `sboms` step
+// output, with the platform manifest digests release-sboms.mjs scanned.
+// GITHUB_REPOSITORY and MERGE_SHA identify the release asset and commit time.
+function publish(out) {
+  assert.ok(process.env.PLAN && process.env.PLATFORMS, 'PLAN and PLATFORMS are required to publish');
+  const repo = process.env.GITHUB_REPOSITORY;
+  const mergeSha = process.env.MERGE_SHA;
+  assert.ok(repo && mergeSha, 'GITHUB_REPOSITORY and MERGE_SHA are required to publish');
+  const platforms = JSON.parse(process.env.PLATFORMS);
+  const images = JSON.parse(process.env.PLAN).map(({ image, tag, digest, name }) => {
+    const scanned = platforms[name];
+    assert.ok(scanned, `${name}: no platform digests were scanned`);
+    const byArch = Object.keys(scanned).sort().map((arch) => scanned[arch]);
+    return { image, tag, digests: [digest, ...byArch] };
+  });
+  const { version } = readCargo('.');
+  const epoch = execFileSync('git', ['show', '-s', '--format=%ct', mergeSha], { encoding: 'utf8' }).trim();
+  const created = new Date(Number(epoch) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const doc = publishedVex(readVex('.'), version, readArtifacts('.'), images, { repo, created });
+  writeFileSync(out, `${JSON.stringify(doc, null, 2)}\n`);
+  console.log(`published the ${version} VEX, naming each release image by its digests`);
+}
+
 function main(argv) {
+  const usage = 'usage: release-vex.mjs --from X.Y.Z --to X.Y.Z [--summary FILE], or release-vex.mjs --publish FILE';
   const { values } = parseArgs({
     args: argv,
-    options: { from: { type: 'string' }, to: { type: 'string' }, summary: { type: 'string' } },
+    options: {
+      from: { type: 'string' },
+      to: { type: 'string' },
+      summary: { type: 'string' },
+      publish: { type: 'string' },
+    },
   });
-  assert.ok(values.from && values.to, 'usage: release-vex.mjs --from X.Y.Z --to X.Y.Z [--summary FILE]');
+  if (values.publish !== undefined) {
+    assert.ok(values.publish && !values.from && !values.to && !values.summary, usage);
+    publish(values.publish);
+    return;
+  }
+  assert.ok(values.from && values.to, usage);
   const { ignored, version, lock } = readCargo('.');
   assert.equal(version, values.to, `Cargo.toml is at ${version}; bump it to ${values.to} first`);
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');

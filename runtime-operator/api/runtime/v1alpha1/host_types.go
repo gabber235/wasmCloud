@@ -22,6 +22,10 @@ type HostStatus struct {
 	SystemMemoryFree  int64  `json:"systemMemoryFree,omitempty"`
 	ComponentCount    int    `json:"componentCount,omitempty"`
 	WorkloadCount     int    `json:"workloadCount,omitempty"`
+	// WorkloadIdentity is whether the host reports that it enforces a
+	// workload's identityRef. A workload that names one is placed only on
+	// such a host.
+	WorkloadIdentity bool `json:"workloadIdentity,omitempty"`
 
 	LastSeen metav1.Time `json:"lastSeen,omitempty"`
 }
@@ -51,8 +55,38 @@ type Host struct {
 	// any operator-defined identifier (e.g. a region or data center).
 	// +kubebuilder:validation:Optional
 	Environment string `json:"environment,omitempty"`
+	// ReservedPorts are the real TCP ports the host holds for something other
+	// than a Workload: host component plugins and its own listeners. A
+	// Workload publishing one of them is not placed on this host.
+	// +kubebuilder:validation:Optional
+	// +listType=set
+	ReservedPorts []uint32 `json:"reservedPorts,omitempty"`
 
 	Status HostStatus `json:"status,omitempty"`
+}
+
+// HostFeaturePluginSecretRefs is the feature of a host that resolves a
+// Workload's PluginSecretFrom at bind. An older host rejects the start request
+// for an unknown field.
+const HostFeaturePluginSecretRefs = "plugin-secret-refs"
+
+// HostFeatureIdentityPeerTrustDomains is the feature of a host that limits an
+// identity's ingress callers to listed peer trust domains. An older host
+// rejects the start request for an unknown field.
+const HostFeatureIdentityPeerTrustDomains = "identity-peer-trust-domains"
+
+// HostFeatureServicePorts is the feature of a host that acts on a Workload's
+// service.ports, binding the ports it publishes. An older host rejects the
+// start request for an unknown field.
+const HostFeatureServicePorts = "service-ports"
+
+// HostFeatureLabelPrefix prefixes the heartbeat label, copied onto the
+// Host, that marks each start-request feature the host acts on.
+const HostFeatureLabelPrefix = "runtime.wasmcloud.dev/feature."
+
+// HasFeature reports whether the host's labels mark feature on.
+func (a *Host) HasFeature(feature string) bool {
+	return a.Labels[HostFeatureLabelPrefix+feature] == "true"
 }
 
 // fulfill the ConditionedStatus interface

@@ -52,7 +52,7 @@ async fn test_http_webgpu_integration() -> Result<()> {
     let host = HostBuilder::new()
         .with_engine(engine.clone())
         .with_http_handler(Arc::new(ingress))
-        .with_plugin(Arc::new(WebGpu::new(WebGpuBackend::Noop)))?
+        .with_plugin(Arc::new(WebGpu::new(WebGpuBackend::Noop)?))?
         .build()?;
 
     println!("Created host with HTTP and webgpu plugins");
@@ -66,6 +66,8 @@ async fn test_http_webgpu_integration() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "test-workload".to_string(),
             annotations: HashMap::new(),
@@ -100,16 +102,9 @@ async fn test_http_webgpu_integration() -> Result<()> {
                         config.insert("host".to_string(), "foo".to_string());
                         config
                     },
-                    name: None,
+                    ..Default::default()
                 },
-                WitInterface {
-                    namespace: "wasi".to_string(),
-                    package: "webgpu".to_string(),
-                    interfaces: ["webgpu".to_string()].into_iter().collect(),
-                    version: Some(semver::Version::parse("0.3.0-rc.2").unwrap()),
-                    config: Default::default(),
-                    name: None,
-                },
+                WitInterface::from("wasi:webgpu/webgpu@0.3.0-rc.2"),
             ],
             volumes: vec![],
         },

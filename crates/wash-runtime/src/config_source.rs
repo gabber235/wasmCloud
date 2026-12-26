@@ -176,8 +176,10 @@ impl From<PluginSecretSource> for SecretEntry {
 }
 
 /// A `secrets:` entry a host plugin serves through
-/// `wasmcloud:host/secret-source`. It is resolved each time a workload binds,
-/// and only a `host.plugins` entry or binding can name it.
+/// `wasmcloud:host/secret-source`. It is resolved each time a workload binds:
+/// entries named by a `host.plugins` entry or binding belong to that plugin,
+/// while other entries may be referenced by a workload's `pluginSecretFrom`
+/// and delivered through `wasmcloud-secrets`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -553,17 +555,8 @@ impl SecretSource {
         out.extend(self.inline.clone());
 
         if let Some(file) = self.file.as_ref() {
-            let resolved_path = resolve_contained_path(file, project_dir)
-                .with_context(|| format!("secret source '{name}' has an unsafe `file:` path"))?;
-            // TOCTOU-safe sequence: open once (`O_NOFOLLOW`), `fstat` the
-            // open fd for perms, then read from that same fd. Closes both
-            // the canonicalize↔open race (symlink swap) and the
-            // perm-check↔read race (mode swap).
-            let handle = open_file_secure(&resolved_path)
+            let (handle, resolved_path) = open_secret_file_or_pipe(file, project_dir)
                 .with_context(|| format!("could not open `file:` for secret source '{name}'"))?;
-            check_secret_file_perms(&handle, &resolved_path).with_context(|| {
-                format!("secret source '{name}' file permissions are too permissive")
-            })?;
             warn_if_in_repo(&resolved_path, repo_root, name);
             let parsed = parse_env_file(handle, &resolved_path)
                 .with_context(|| format!("failed to parse `file:` for secret source '{name}'"))?;
@@ -664,6 +657,90 @@ fn extend_from_env(
     Ok(())
 }
 
+/// The configured location before following symlinks. Reserve this path so a
+/// rotating source is checked against its current target at volume admission.
+pub fn source_file_path(path: &Path, project_dir: &Path) -> PathBuf {
+    project_dir.join(expand_tilde(path))
+}
+
+/// Open a regular secret file for reading, without blocking. Relative paths
+/// must stay within the project. Unix permissions are checked on the open
+/// descriptor. The canonical path is returned for diagnostics and repository
+/// warnings.
+pub fn open_secret_file(path: &Path, project_dir: &Path) -> Result<(File, PathBuf)> {
+    open_contained(path, project_dir, false)
+}
+
+/// Like [`open_secret_file`], but also accepts a named pipe, such as a password
+/// manager's mounted `.env`, and waits for its writer.
+fn open_secret_file_or_pipe(path: &Path, project_dir: &Path) -> Result<(File, PathBuf)> {
+    open_contained(path, project_dir, true)
+}
+
+fn open_contained(path: &Path, project_dir: &Path, pipe: bool) -> Result<(File, PathBuf)> {
+    let canonical = resolve_contained_path(path, project_dir)?;
+    #[cfg(unix)]
+    if pipe
+        && std::fs::metadata(&canonical)
+            .is_ok_and(|meta| std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type()))
+    {
+        tracing::info!(path = %canonical.display(), "waiting for a writer on secret file pipe");
+    }
+    let file = open_nofollow(&canonical, !pipe)
+        .with_context(|| format!("could not open `{}`", canonical.display()))?;
+    let kind = file.metadata()?.file_type();
+    #[cfg(unix)]
+    let is_pipe = pipe && std::os::unix::fs::FileTypeExt::is_fifo(&kind);
+    #[cfg(not(unix))]
+    let is_pipe = false;
+    anyhow::ensure!(
+        kind.is_file() || is_pipe,
+        "`{}` is not a regular file",
+        canonical.display()
+    );
+    check_secret_file_perms(&file, &canonical)?;
+    Ok((file, canonical))
+}
+
+/// Open `canonical` without following links, walking its ancestors by handle.
+#[cfg(unix)]
+fn open_nofollow(canonical: &Path, nonblocking: bool) -> std::io::Result<File> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptions, OpenOptionsExt as _, OpenOptionsFollowExt as _};
+    use rustix::fs::OFlags;
+
+    let (Some(parent), Some(name)) = (canonical.parent(), canonical.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let mut flags = OFlags::NOCTTY;
+    if nonblocking {
+        flags |= OFlags::NONBLOCK;
+    }
+    match crate::engine::volumes::open_canonical_dir(parent) {
+        Ok(dir) => {
+            let mut options = OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            options.custom_flags(flags.bits() as i32);
+            cap_primitives::fs::open(&dir, Path::new(name), &options)
+        }
+        // macOS can search a directory without opening it for reading.
+        // Ask the kernel to reject links throughout the path during this open.
+        #[cfg(target_os = "macos")]
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags.bits() as i32 | libc::O_NOFOLLOW_ANY)
+                .open(canonical)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_nofollow(canonical: &Path, _nonblocking: bool) -> std::io::Result<File> {
+    File::open(canonical)
+}
+
 /// Canonicalizes `path` (resolving symlinks) and rejects anything that
 /// escapes `project_dir`.
 ///
@@ -671,15 +748,7 @@ fn extend_from_env(
 /// base dir without checking the result is still under it".
 /// Canonicalizing both sides and comparing prefixes is the standard fix.
 fn resolve_contained_path(path: &Path, project_dir: &Path) -> Result<PathBuf> {
-    // Allow `~` expansion for ergonomics.
-    let expanded = expand_tilde(path);
-
-    let candidate = if expanded.is_absolute() {
-        expanded
-    } else {
-        project_dir.join(expanded)
-    };
-
+    let candidate = source_file_path(path, project_dir);
     let canonical = candidate
         .canonicalize()
         .with_context(|| format!("could not resolve `file:` path: {}", candidate.display()))?;
@@ -814,8 +883,8 @@ fn check_secret_file_perms(_file: &File, path: &Path) -> Result<()> {
 /// This catches the common `.env`-in-repo footgun before a developer
 /// accidentally commits secrets. Gitignored files are skipped (that's the
 /// well-known `.env.local` dev pattern). If `repo_root` is unknown or git
-/// is unavailable, errs on the side of warning.
-fn warn_if_in_repo(path: &Path, repo_root: Option<&Path>, name: &str) {
+/// is unavailable, errs on the side of warning. `path` must be canonical.
+pub fn warn_if_in_repo(path: &Path, repo_root: Option<&Path>, name: &str) {
     let Some(root) = repo_root else {
         // Caller didn't supply a repo root, so we can't decide. Trace-only so
         // it doesn't drown the dev terminal but is still findable.
@@ -838,7 +907,8 @@ fn warn_if_in_repo(path: &Path, repo_root: Option<&Path>, name: &str) {
     }
     warn!(
         secret = name,
-        "secret source `file:` resolves inside the repo working tree and is not gitignored; add it to .gitignore"
+        path = %path.display(),
+        "secret file resolves inside the repo working tree and is not gitignored; add it to .gitignore"
     );
 }
 
@@ -1071,6 +1141,13 @@ mod tests {
             })
         ));
         assert!(matches!(
+            parse(r#"{"plugin": "vault", "keys": {"url": "k"}, "workloads": [{"namespace": "billing", "kind": "WorkloadDeployment", "name": "api", "uid": "u"}]}"#).unwrap(),
+            SecretEntry::Plugin(PluginSecretSource {
+                workloads: crate::plugin::WorkloadGrant::Only(selectors),
+                ..
+            }) if selectors.iter().all(|s| !s.is_by_name())
+        ));
+        assert!(matches!(
             parse(r#"{"inline": {"x": "y"}}"#).unwrap(),
             SecretEntry::Static(_)
         ));
@@ -1094,6 +1171,10 @@ mod tests {
             (
                 r#"{"plugin": "vault", "keys": {"url": "k"}, "workloads": [{"namespace": "a", "nmae": "b"}]}"#,
                 "unknown field `nmae`",
+            ),
+            (
+                r#"{"plugin": "vault", "keys": {"url": "k"}, "workloads": [{"namespace": "a", "kind": "WorkloadDeployment"}]}"#,
+                "needs the owner's `name`",
             ),
             (
                 r#"{"plugin": "vault", "keys": {"url": "k"}, "workloads": "all", "rotate": "1h"}"#,
@@ -1137,6 +1218,77 @@ mod tests {
 
         let resolved = resolve_contained_path(Path::new("a.env"), project.path()).unwrap();
         assert!(resolved.ends_with("a.env"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secret_file_refuses_a_fifo_without_waiting_for_a_writer() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = TempDir::new().unwrap();
+        mkfifoat(CWD, dir.path().join("token"), Mode::RUSR | Mode::WUSR).unwrap();
+        let root = dir.path().to_owned();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = open_secret_file(Path::new("token"), &root);
+            let _ = send.send(result);
+        });
+        let err = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workload_secret_file_may_be_a_named_pipe() {
+        let dir = TempDir::new().unwrap();
+        let pipe = dir.path().join("secrets.env");
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let writer = std::thread::spawn(move || std::fs::write(pipe, "TOKEN=synthetic\n"));
+        let source = SecretSource {
+            file: Some("secrets.env".into()),
+            ..Default::default()
+        };
+        let resolved = source.resolve("piped", dir.path(), None).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(resolved["TOKEN"], "synthetic");
+    }
+
+    // macOS supports O_NOFOLLOW_ANY. On the other targets cap-primitives
+    // uses O_PATH to walk directories without requesting read access.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "redox",
+    ))]
+    #[test]
+    fn secret_file_opens_under_a_search_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let token = locked.join("token");
+        std::fs::write(&token, "TOKEN=synthetic\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o100)).unwrap();
+        // Root reads the directory anyway, so the case under test never arises.
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let result = open_secret_file(Path::new("locked/token"), dir.path());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
     }
 
     #[cfg(unix)]

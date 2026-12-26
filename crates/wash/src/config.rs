@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,13 +20,15 @@ use wash_runtime::component_source::ComponentSource;
 use wash_runtime::host::allowed_hosts::AllowedHost;
 use wash_runtime::host::allowed_ip_name::AllowedIpName;
 use wash_runtime::host::allowed_loopback::AllowedLoopbackPort;
+use wash_runtime::host::http::TlsConfig;
 use wash_runtime::oci::OciPullPolicy;
 use wash_runtime::wit::WitInterface;
 
-use crate::{
-    cli::{CONFIG_DIR_NAME, CONFIG_FILE_NAME, VALID_CONFIG_FILES},
-    wit::WitConfig,
-};
+pub(crate) mod dev_secrets;
+pub use dev_secrets::DevSecret;
+
+pub use crate::project_paths::{locate_config as locate_user_config, locate_project_config};
+use crate::wit::WitConfig;
 
 /// Main wash configuration structure with hierarchical merging support and explicit defaults
 ///
@@ -82,6 +85,20 @@ pub struct Config {
     )]
     pub secret_sources: BTreeMap<String, SecretEntry>,
 
+    /// Named CA bundles an `allowedHosts` entry's `tls.trust` selects.
+    #[serde(
+        default,
+        rename = "trustBundles",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub trust_bundles: BTreeMap<String, wash_runtime::plugin::TrustBundle>,
+
+    /// Named client identities an `allowedHosts` entry's `tls.identity`
+    /// selects. The key material stays here, read by the host; a grant only
+    /// names it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub identities: BTreeMap<String, wash_runtime::plugin::IdentitySource>,
+
     /// WIT dependency management configuration (default: empty/optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wit: Option<WitConfig>,
@@ -100,15 +117,18 @@ impl Default for Config {
             workload: None,
             config_sources: BTreeMap::new(),
             secret_sources: BTreeMap::new(),
+            trust_bundles: BTreeMap::new(),
+            identities: BTreeMap::new(),
             wit: None,
         }
     }
 }
 
 impl Config {
-    /// The files and directories the `configs:`/`secrets:` catalogs read, with
-    /// relative paths resolved against `project_dir` — paths a host reserves
-    /// so no workload volume can expose them.
+    /// The files and directories the `configs:`/`secrets:`/`trustBundles:`/
+    /// `identities:` catalogs read, with relative paths resolved against
+    /// `project_dir` — paths a host reserves so no workload volume can expose
+    /// them.
     pub fn reserved_host_paths(&self, project_dir: &Path) -> Vec<PathBuf> {
         let resolve = |path: &PathBuf| {
             if path.is_relative() {
@@ -127,6 +147,12 @@ impl Config {
                     .flat_map(|source| [&source.file, &source.dir]),
             )
             .flatten()
+            .chain(self.trust_bundles.values().map(|bundle| &bundle.ca))
+            .chain(
+                self.identities
+                    .values()
+                    .flat_map(|identity| [&identity.cert, &identity.key]),
+            )
             .map(resolve)
             .collect()
     }
@@ -500,8 +526,13 @@ pub struct HostPluginConfig {
     ///
     /// `deny` makes this entry the whole allowlist: a workload that sets a
     /// host-owned key, that widens a grant the operator declared, or that names
-    /// a binding absent from `bindings` once any binding is declared, fails to
-    /// deploy. `allow` layers a workload's config over the operator's instead,
+    /// a label absent from `bindings` once a named binding or a restricting
+    /// unnamed binding is declared, fails to deploy. An unnamed layer restricts
+    /// when it sets a host-owned key, a ceiling, or a value different from the
+    /// base, including a value absent from the base. An empty layer or repeated
+    /// workload-owned defaults leave labels open. Declare served labels
+    /// explicitly, or move restrictions for every binding to the base `config`.
+    /// `allow` layers a workload's config over the operator's instead,
     /// and `warn` is `allow` with everything `deny` would refuse logged.
     ///
     /// Omitted takes the front end's default: `deny` under `wash host`, `allow`
@@ -549,8 +580,24 @@ pub struct HostPluginConfig {
     /// Hosts this plugin may reach. Component plugins are gated at their WASI
     /// sockets and HTTP interfaces. Native plugins must enforce this against
     /// their client endpoints or fail host startup. Empty denies all.
+    ///
+    /// The guarantee differs. A component plugin's connection is checked at
+    /// the address a name resolved to, against the host's address-range
+    /// policy. A native plugin checks the declared endpoint and its resolved
+    /// addresses before connecting, but its networking client can resolve the
+    /// name again. Use literal IP addresses where the checked address must be
+    /// the one the client connects to.
+    ///
+    /// An entry is either a host string or a `{ host, tls }` record whose `tls`
+    /// block selects, by name, the `trustBundles` entry a TLS connection to that
+    /// host verifies the server with and the `identities` entry it presents.
+    /// `tls: {}` is the platform's default roots and no identity. A plugin that
+    /// cannot apply a `tls` block fails to load rather than connecting without
+    /// it: a native plugin must support it, and a component plugin must import
+    /// `wasi:http` or `wasi:tls/client`. Declaring `tls` on an entry implicitly
+    /// requires TLS for that endpoint (plaintext HTTP to it is refused).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_hosts: Vec<AllowedHost>,
+    pub allowed_hosts: Vec<wash_runtime::plugin::PluginAllowedHost>,
     /// Names this plugin may resolve. Empty denies every lookup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_ip_name_lookups: Vec<AllowedIpName>,
@@ -700,6 +747,44 @@ impl HostPluginConfig {
         self.source.file.is_some() || self.source.image.is_some()
     }
 
+    /// What this entry gives its plugin beyond running code, for a person
+    /// deciding whether to load it: host directories, secrets, values from the
+    /// `configs:` catalog (which can read environment variables), inline
+    /// config (which reaches the native plugins it imports), listeners, and
+    /// network reach. Empty for an entry that sets none of them.
+    ///
+    /// Descriptive only. Whether to ask is not decided from this list:
+    /// `wash host` asks about every component plugin a project declares.
+    pub fn requested_grants(&self) -> Vec<&'static str> {
+        let layers = || {
+            std::iter::once(&self.environment)
+                .chain(self.bindings.values().map(|binding| &binding.environment))
+        };
+        let mut grants = Vec::new();
+        if !self.volumes.is_empty() || !self.volume_mounts.is_empty() {
+            grants.push("hostPath volumes");
+        }
+        if layers().any(|layer| !layer.secret_from.is_empty()) {
+            grants.push("secrets");
+        }
+        if layers().any(|layer| !layer.config_from.is_empty()) {
+            grants.push("configs");
+        }
+        if layers().any(|layer| !layer.config.is_empty()) {
+            grants.push("inline config");
+        }
+        if !self.ports.is_empty() {
+            grants.push("listening ports");
+        }
+        if !self.allowed_hosts.is_empty()
+            || !self.allowed_ip_name_lookups.is_empty()
+            || !self.allowed_host_loopback_ports.is_empty()
+        {
+            grants.push("network egress");
+        }
+        grants
+    }
+
     /// Refuse fields that only mean something for a plugin this host loads.
     ///
     /// A native entry configures a plugin the host already has: there is no
@@ -750,20 +835,40 @@ impl HostPluginConfig {
         )
     }
 
+    /// The egress half of `allowedHosts`, without any `tls` blocks.
+    fn egress_hosts(&self) -> Arc<[AllowedHost]> {
+        self.allowed_hosts.iter().map(|e| e.host.clone()).collect()
+    }
+
+    /// The trust the `tls` blocks on `allowedHosts` select from `catalog`.
+    /// `None` when no entry declares `tls`.
+    fn tls_policy(
+        &self,
+        catalog: &Arc<wash_runtime::plugin::TlsCatalog>,
+    ) -> Result<Option<Arc<wash_runtime::plugin::PluginTlsPolicy>>> {
+        Ok(
+            wash_runtime::plugin::PluginTlsPolicy::from_grants(&self.allowed_hosts, catalog)
+                .with_context(|| format!("host.plugins '{}'", self.id))?
+                .map(Arc::new),
+        )
+    }
+
     /// Resolve this entry's operator declaration: base config, every named
     /// binding, the policy, and the extra host-owned keys.
     ///
     /// # Errors
     ///
-    /// An empty `id`, an empty binding name, or a `configFrom`/`secretFrom`
+    /// An empty `id`, an empty binding name, a `configFrom`/`secretFrom`
     /// reference that does not resolve — same failure modes as
-    /// [`crate::workload::resolve_workload`].
+    /// [`crate::workload::resolve_workload`] — or a `tls` block `catalog`
+    /// cannot satisfy.
     pub fn to_binding_set(
         &self,
         config: &Config,
         project_dir: &Path,
         repo_root: Option<&Path>,
         default_policy: WorkloadConfigPolicy,
+        catalog: &Arc<wash_runtime::plugin::TlsCatalog>,
     ) -> Result<wash_runtime::plugin::PluginBindingSet> {
         if self.id.is_empty() {
             bail!("host.plugins entry is missing a non-empty `id`");
@@ -797,10 +902,13 @@ impl HostPluginConfig {
             || !self.allowed_host_loopback_ports.is_empty()
         {
             set = set.with_egress_policy(
-                self.allowed_hosts.clone().into(),
+                self.egress_hosts(),
                 self.allowed_ip_name_lookups.clone().into(),
                 self.allowed_host_loopback_ports.clone().into(),
             );
+        }
+        if let Some(tls) = self.tls_policy(catalog)? {
+            set = set.with_tls_policy(tls);
         }
         for (name, binding) in &self.bindings {
             if name.is_empty() {
@@ -820,8 +928,9 @@ impl HostPluginConfig {
     }
 
     /// Convert to a runtime [`wash_runtime::plugin::ComponentPluginSpec`],
-    /// without resolving `configFrom`/`secretFrom` — used where no [`Config`]
-    /// is available. Prefer [`HostPluginConfig::to_spec`] when one is.
+    /// without resolving `configFrom`/`secretFrom` or reading `tls` files —
+    /// used where no [`Config`] is available, and leaving `tls_policy` unset.
+    /// Prefer [`HostPluginConfig::to_spec`] when one is.
     ///
     /// `expectedDigest` on a file source is caught by the loader, which only
     /// checks a pin against an `Oci` source, so this only has to validate
@@ -868,12 +977,13 @@ impl HostPluginConfig {
             max_restarts: self.max_restarts,
             expected_digest: self.expected_digest.clone(),
             config: self.environment.config.clone(),
-            allowed_hosts: self.allowed_hosts.clone().into(),
+            allowed_hosts: self.egress_hosts(),
             allowed_ip_name_lookups: self.allowed_ip_name_lookups.clone().into(),
             allowed_host_loopback_ports: self.allowed_host_loopback_ports.clone().into(),
             ports: self.ports.clone().into(),
             volumes: volumes.into(),
             volume_mounts: volume_mounts.into(),
+            tls_policy: None,
         })
     }
 
@@ -881,6 +991,11 @@ impl HostPluginConfig {
     /// resolving `configFrom`/`secretFrom` against `config`'s top-level
     /// `configs:`/`secrets:` catalogs the same way a workload's
     /// `environment.configFrom`/`secretFrom` resolve.
+    ///
+    /// The TLS trust is the one `bindings` already resolved for this entry,
+    /// not a second read of its files: the plugin is built with the trust its
+    /// declaration is later checked against, and a file rotated in between
+    /// cannot split the two.
     ///
     /// # Errors
     ///
@@ -891,8 +1006,10 @@ impl HostPluginConfig {
         config: &Config,
         project_dir: &Path,
         repo_root: Option<&Path>,
+        bindings: &wash_runtime::plugin::PluginBindings,
     ) -> Result<wash_runtime::plugin::ComponentPluginSpec> {
         let mut spec = self.to_spec_unresolved()?;
+        spec.tls_policy = bindings.for_plugin(&self.id).tls_policy();
         let owner = format!("host.plugins '{}'", self.id);
         spec.config = wash_runtime::config_source::resolve_environment_layer(
             Some(&self.environment),
@@ -989,6 +1106,35 @@ fn merge_plugin_entries<'a>(
     Ok(all)
 }
 
+/// Load `trustBundles:` and `identities:` with relative paths resolved against
+/// `project_dir`. Identities with `refresh` start rotating, which needs the
+/// host's async runtime.
+fn load_tls_catalog(
+    config: &Config,
+    project_dir: &Path,
+) -> Result<Arc<wash_runtime::plugin::TlsCatalog>> {
+    let bundles = config
+        .trust_bundles
+        .iter()
+        .map(|(name, bundle)| {
+            let mut bundle = bundle.clone();
+            bundle.resolve_relative_to(project_dir);
+            (name.clone(), bundle)
+        })
+        .collect();
+    let identities = config
+        .identities
+        .iter()
+        .map(|(name, identity)| {
+            let mut identity = identity.clone();
+            identity.resolve_relative_to(project_dir);
+            (name.clone(), identity)
+        })
+        .collect();
+    wash_runtime::plugin::TlsCatalog::load(&bundles, &identities)
+        .context("failed to load `trustBundles`/`identities`")
+}
+
 /// Resolve every entry's operator declaration into one catalog.
 fn plugin_bindings_from(
     entries: &[&HostPluginConfig],
@@ -1004,13 +1150,23 @@ fn plugin_bindings_from(
     // `wasmcloud:nats`, the one plugin with a non-empty schema, refuses the
     // self-contained manifest dev exists to run.
     let mut bindings = wash_runtime::plugin::PluginBindings::new()
-        .with_default_workload_config(default_policy.into());
+        .with_default_workload_config(default_policy.into())
+        .with_secret_catalog(config.secret_sources.iter().filter_map(
+            |(name, entry)| match entry {
+                SecretEntry::Plugin(source) => Some((name.as_str().into(), source.clone())),
+                SecretEntry::Static(_) => None,
+            },
+        ));
+    // Loaded once for every entry, so plugins selecting one identity share its
+    // one rotating credential.
+    let catalog = load_tls_catalog(config, project_dir)?;
     for entry in entries {
         bindings = bindings.with_plugin(entry.to_binding_set(
             config,
             project_dir,
             repo_root,
             default_policy,
+            &catalog,
         )?);
     }
     Ok(bindings)
@@ -1351,6 +1507,12 @@ pub struct DevConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<DevVolume>,
 
+    /// Secrets the component sends by placeholder, as it would under a host
+    /// that brokers them. The component's `env` variable holds a placeholder;
+    /// `wash dev` writes the real value into outgoing requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<DevSecret>,
+
     /// Environment variables exported into the `wash dev` process before the
     /// host is built. Surfaces values to plugins and runtime crates that read
     /// from `std::env` (e.g. `RUST_LOG`, `OTEL_*`, libpq's `PG*` family).
@@ -1369,6 +1531,16 @@ pub struct DevConfig {
     pub tls_key_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_ca_path: Option<PathBuf>,
+    /// Re-read `tls_cert_path`, `tls_key_path` and `tls_ca_path` on this
+    /// interval (minimum `1s`), such as `30s` or `5m`, so a rotated certificate
+    /// is served without restarting. Unset reads them once. A deleted or
+    /// empty CA file rejects every client after two consecutive reloads;
+    /// a malformed one keeps the previous CA trusted. An unreadable key or
+    /// invalid replacement certificate chain also keeps the previous CA
+    /// trusted, even if its file is deleted. Restore valid serving files or
+    /// stop the host in that case.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_reload_interval: Option<String>,
 
     /// Extra CA certificate bundle files (PEM) trusted for *outbound* HTTPS
     /// requests made by the component (`wasi:http` outgoing handler), layered
@@ -1409,7 +1581,7 @@ pub struct DevConfig {
 
     /// How long an outbound request waits for a connection slot once one of
     /// the caps above is reached, before failing with a connect timeout.
-    /// A humantime duration such as `5s` or `500ms`; defaults to the
+    /// A duration such as `5s` or `500ms`; defaults to the
     /// runtime's built-in wait. A component's own `connect-timeout` bounds
     /// its request independently, so this only decides how long an attempt
     /// nothing is waiting on may hold a slot reservation.
@@ -1459,7 +1631,7 @@ pub struct DevConfig {
     pub wasi_blobstore_path: Option<PathBuf>,
 
     /// Optional PostgreSQL connection URL for the wasmcloud:postgres plugin.
-    /// Example: postgres://user:pass@bouncer:6432?sslmode=require&pool_size=10
+    /// Example: postgres://user:pass@bouncer:6432?sslmode=require&pool_size=10&max_result_bytes=67108864
     #[serde(skip_serializing_if = "Option::is_none")]
     pub postgres_url: Option<url::Url>,
 
@@ -1575,7 +1747,7 @@ impl DevConfig {
         let http_connection_wait = self
             .http_connection_wait
             .as_deref()
-            .map(humantime::parse_duration)
+            .map(wash_runtime::duration::parse_duration)
             .transpose()
             .context("dev.http_connection_wait is not a valid duration (e.g. `5s`)")?;
         connection_quotas(
@@ -1585,6 +1757,24 @@ impl DevConfig {
             self.max_inbound_socket_connections_per_workload,
             http_connection_wait,
         )
+    }
+
+    /// Check `service_ports` against the shape rules, and that the session
+    /// has a service to own them: without one a `publish` entry would run
+    /// unexposed with no error.
+    pub fn validate_service_ports(&self) -> Result<()> {
+        wash_runtime::host::declared_port::validate_workload_ports(
+            &self.service_ports,
+            "dev.service_ports",
+        )?;
+        if !self.service_ports.is_empty() && !self.service && self.service_source()?.is_none() {
+            bail!(
+                "dev.service_ports declares ports, but this session has no service to own \
+                 them. Set dev.service = true, or configure dev.service_file or \
+                 dev.service_image"
+            );
+        }
+        Ok(())
     }
 
     /// Where the separately-configured service component comes from, or `None`
@@ -1605,8 +1795,45 @@ impl DevConfig {
         .map(Some)
     }
 
+    /// Resolve the ingress configuration used by both validation and startup.
+    pub(crate) fn ingress_tls(&self) -> Result<Option<TlsConfig>> {
+        let (cert, key) = match (&self.tls_cert_path, &self.tls_key_path) {
+            (Some(cert), Some(key)) => (cert, key),
+            (Some(_), None) => bail!("dev.tls_cert_path is set but dev.tls_key_path is missing"),
+            (None, Some(_)) => bail!("dev.tls_key_path is set but dev.tls_cert_path is missing"),
+            (None, None) => {
+                anyhow::ensure!(
+                    self.tls_ca_path.is_none(),
+                    "dev.tls_ca_path requires dev.tls_cert_path and dev.tls_key_path"
+                );
+                anyhow::ensure!(
+                    self.tls_reload_interval.is_none(),
+                    "dev.tls_reload_interval requires dev.tls_cert_path and dev.tls_key_path"
+                );
+                return Ok(None);
+            }
+        };
+        let mut tls = TlsConfig::new(cert, key);
+        if let Some(ca) = &self.tls_ca_path {
+            tls = tls.with_ca(ca);
+        }
+        if let Some(raw) = &self.tls_reload_interval {
+            let interval = wash_runtime::duration::parse_duration(raw).with_context(|| {
+                format!("dev.tls_reload_interval '{raw}' is not a valid duration (e.g. `30s`)")
+            })?;
+            tls = tls
+                .with_reload_interval(interval)
+                .with_context(|| format!("dev.tls_reload_interval '{raw}' is invalid"))?;
+        }
+        Ok(Some(tls))
+    }
+
     pub fn validate(&self) -> Result<()> {
         let mut errors: Vec<String> = Vec::new();
+
+        if let Err(err) = dev_secrets::parse(&self.secrets) {
+            errors.push(format!("{err:#}"));
+        }
 
         if let Some(addr) = &self.address
             && addr.parse::<std::net::SocketAddr>().is_err()
@@ -1616,14 +1843,8 @@ impl DevConfig {
             ));
         }
 
-        match (self.tls_cert_path.is_some(), self.tls_key_path.is_some()) {
-            (true, false) => {
-                errors.push("dev.tls_cert_path is set but dev.tls_key_path is missing".to_string())
-            }
-            (false, true) => {
-                errors.push("dev.tls_key_path is set but dev.tls_cert_path is missing".to_string())
-            }
-            _ => {}
+        if let Err(err) = self.ingress_tls() {
+            errors.push(err.to_string());
         }
 
         if let Some(url) = &self.data_nats_url {
@@ -1768,28 +1989,6 @@ where
     figment
         .extract()
         .context("failed to load wash configuration")
-}
-
-pub fn locate_project_config(project_dir: &Path) -> PathBuf {
-    for file_name in VALID_CONFIG_FILES.iter() {
-        let config_path = project_dir.join(CONFIG_DIR_NAME).join(file_name);
-        if config_path.exists() {
-            return config_path;
-        }
-    }
-
-    project_dir.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME)
-}
-
-pub fn locate_user_config(dot_dir: &Path) -> PathBuf {
-    for file_name in VALID_CONFIG_FILES.iter() {
-        let config_path = dot_dir.join(file_name);
-        if config_path.exists() {
-            return config_path;
-        }
-    }
-
-    dot_dir.join(CONFIG_FILE_NAME)
 }
 
 /// Parse a single config file at `path` and deserialize it into a [`Config`].
@@ -1995,6 +2194,8 @@ pub fn example_config() -> Config {
         workload: None,
         config_sources: BTreeMap::new(),
         secret_sources: BTreeMap::new(),
+        trust_bundles: BTreeMap::new(),
+        identities: BTreeMap::new(),
     }
 }
 
@@ -2030,6 +2231,43 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    fn published_service_port() -> wash_runtime::host::declared_port::DeclaredPort {
+        wash_runtime::host::declared_port::DeclaredPort {
+            name: "web".into(),
+            port: 8080,
+            protocol: Default::default(),
+            publish: Some(31000),
+            bind: None,
+        }
+    }
+
+    #[test]
+    fn service_ports_without_a_service_are_refused() {
+        let config = DevConfig {
+            service_ports: vec![published_service_port()],
+            ..Default::default()
+        };
+        let err = config.validate_service_ports().unwrap_err().to_string();
+        assert!(err.contains("no service to own them"), "got: {err}");
+    }
+
+    #[test]
+    fn service_ports_with_a_service_are_accepted() {
+        let dev_service = DevConfig {
+            service: true,
+            service_ports: vec![published_service_port()],
+            ..Default::default()
+        };
+        dev_service.validate_service_ports().unwrap();
+        let configured_service = DevConfig {
+            service_file: Some(PathBuf::from("service.wasm")),
+            service_ports: vec![published_service_port()],
+            ..Default::default()
+        };
+        configured_service.validate_service_ports().unwrap();
+        DevConfig::default().validate_service_ports().unwrap();
+    }
 
     #[test]
     fn build_no_command_is_ok() {
@@ -2427,6 +2665,39 @@ workload:
         };
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("tls_cert_path"));
+    }
+
+    #[test]
+    fn dev_tls_reload_interval_is_validated() {
+        let tls = |interval: &str| DevConfig {
+            tls_cert_path: Some("cert.pem".into()),
+            tls_key_path: Some("key.pem".into()),
+            tls_reload_interval: Some(interval.to_string()),
+            ..Default::default()
+        };
+        for valid in ["1s", "1000ms", "30s"] {
+            assert!(tls(valid).validate().is_ok(), "{valid}");
+        }
+        for bad in ["0", "1ns", "999ms", "soon"] {
+            let err = tls(bad).validate().unwrap_err().to_string();
+            assert!(err.contains("dev.tls_reload_interval"), "{err}");
+        }
+        let cfg = DevConfig {
+            tls_reload_interval: Some("30s".to_string()),
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dev.tls_reload_interval"), "{err}");
+    }
+
+    #[test]
+    fn dev_tls_ca_requires_a_serving_certificate() {
+        let cfg = DevConfig {
+            tls_ca_path: Some("ca.pem".into()),
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dev.tls_ca_path"), "{err}");
     }
 
     #[test]
@@ -3284,7 +3555,7 @@ host:
     #[test]
     fn figment_loads_integer_loopback_ports() {
         let dir = tempfile::tempdir().unwrap();
-        let wash_dir = dir.path().join(CONFIG_DIR_NAME);
+        let wash_dir = dir.path().join(crate::cli::CONFIG_DIR_NAME);
         std::fs::create_dir(&wash_dir).unwrap();
         std::fs::write(
             wash_dir.join("config.yaml"),
@@ -3468,7 +3739,13 @@ host:
         assert!(!entry.is_component());
 
         let set = entry
-            .to_binding_set(&config, Path::new("."), None, WorkloadConfigPolicy::Deny)
+            .to_binding_set(
+                &config,
+                Path::new("."),
+                None,
+                WorkloadConfigPolicy::Deny,
+                &load_tls_catalog(&config, Path::new(".")).unwrap(),
+            )
             .unwrap();
         assert_eq!(
             set.workload_config(),
@@ -3548,7 +3825,13 @@ host:
 "#;
         let config: Config = serde_saphyr::from_str(yaml).unwrap();
         let set = config.host().plugins[0]
-            .to_binding_set(&config, Path::new("."), None, WorkloadConfigPolicy::Deny)
+            .to_binding_set(
+                &config,
+                Path::new("."),
+                None,
+                WorkloadConfigPolicy::Deny,
+                &load_tls_catalog(&config, Path::new(".")).unwrap(),
+            )
             .unwrap();
         assert!(!set.host_layer("app-db").contains_key("url"));
         let pending: Vec<_> = set.plugin_secrets().collect();
@@ -3565,9 +3848,41 @@ host:
         );
 
         let err = config.host().plugins[1]
-            .to_spec(&config, Path::new("."), None)
+            .to_spec(&config, Path::new("."), None, &Default::default())
             .unwrap_err();
         assert!(format!("{err:#}").contains("billing-db"), "{err:#}");
+    }
+
+    /// Every plugin-backed entry reaches the host's catalog, named by a plugin
+    /// or not, since a workload's own interface may name it; a static entry
+    /// does not.
+    #[test]
+    fn plugin_secrets_reach_the_catalog_workloads_name() {
+        let yaml = r#"
+secrets:
+  billing-db:
+    plugin: vault-secrets
+    keys:
+      url: apps/billing/pg-url
+    workloads: all
+  local:
+    inline:
+      token: abc
+host:
+  plugins:
+    - id: wasmcloud-nats
+"#;
+        let config: Config = serde_saphyr::from_str(yaml).unwrap();
+        let bindings = config
+            .host()
+            .to_plugin_bindings(&config, Path::new("."), None)
+            .unwrap();
+        let names: Vec<&str> = bindings
+            .secret_catalog()
+            .keys()
+            .map(|name| name.as_str())
+            .collect();
+        assert_eq!(names, ["billing-db"]);
     }
 
     #[test]
@@ -3673,6 +3988,78 @@ host:
     }
 
     #[test]
+    fn a_tls_block_selects_from_catalogs_resolved_against_the_project_dir() {
+        wash_runtime::init_crypto();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("tls")).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        std::fs::write(project.path().join("tls/ca.crt"), ca.pem()).unwrap();
+
+        let yaml = r#"
+trustBundles:
+  nats-ca:
+    ca: tls/ca.crt
+    roots: replace
+host:
+  plugins:
+    - id: wasmcloud-nats
+      allowedHosts:
+        - host: "tls://nats.internal:4222"
+          tls:
+            trust: nats-ca
+        - "nats.internal:8222"
+"#;
+        let config: Config = serde_saphyr::from_str(yaml).unwrap();
+        let hp = &config.host().plugins[0];
+        let catalog = load_tls_catalog(&config, project.path()).unwrap();
+        let set = hp
+            .to_binding_set(
+                &config,
+                project.path(),
+                None,
+                WorkloadConfigPolicy::Deny,
+                &catalog,
+            )
+            .unwrap();
+        let trust = set
+            .tls_policy()
+            .expect("a `tls` block declares a policy")
+            .for_endpoint("nats.internal", 4222, &["tls"])
+            .unwrap()
+            .expect("the entry's endpoint is covered");
+        assert_eq!(trust.grant().trust.as_deref(), Some("nats-ca"));
+        assert!(
+            config
+                .reserved_host_paths(project.path())
+                .contains(&project.path().join("tls/ca.crt"))
+        );
+
+        // A bundle that does not load fails with its name.
+        let err = load_tls_catalog(&config, &project.path().join("elsewhere")).unwrap_err();
+        assert!(format!("{err:#}").contains("nats-ca"), "got: {err:#}");
+
+        // A selection naming nothing declared fails with the plugin's id.
+        let empty = wash_runtime::plugin::TlsCatalog::empty().unwrap();
+        let err = hp
+            .to_binding_set(
+                &config,
+                project.path(),
+                None,
+                WorkloadConfigPolicy::Deny,
+                &empty,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("wasmcloud-nats"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
     fn host_plugins_parse_from_yaml_and_resolve_config_from_secret_from() {
         // `host.hostPlugins` mirrors `dev.host_plugins`'s shape but adds
         // `config`/`configFrom`/`secretFrom` (this plugin's own bind-time
@@ -3722,7 +4109,7 @@ host:
         );
 
         let spec = hp
-            .to_spec(&config, Path::new("."), None)
+            .to_spec(&config, Path::new("."), None, &Default::default())
             .expect("host_plugins entry should resolve");
         assert_eq!(spec.id, "etcd-secrets");
         assert_eq!(
@@ -3758,7 +4145,10 @@ host:
 "#;
         let config: Config = serde_saphyr::from_str(yaml).unwrap();
         let hp = &config.host().host_plugins[0];
-        assert!(hp.to_spec(&config, Path::new("."), None).is_err());
+        assert!(
+            hp.to_spec(&config, Path::new("."), None, &Default::default())
+                .is_err()
+        );
     }
 
     #[test]

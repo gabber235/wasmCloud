@@ -228,7 +228,10 @@ where
             // The one collection failure with a named WIT case: the guest
             // wrote a body no broker would have taken anyway.
             e @ CollectError::LimitExceeded { .. } => MsgError::MessageTooLarge(e.to_string()),
-            e @ CollectError::Abandoned => MsgError::Other(e.to_string()),
+            // Messaging collects uncharged, so it never sees `BudgetExhausted`.
+            e @ (CollectError::Abandoned | CollectError::BudgetExhausted { .. }) => {
+                MsgError::Other(e.to_string())
+            }
         }))
 }
 
@@ -295,7 +298,7 @@ pub(crate) async fn deliver_pooled(
 ) -> anyhow::Result<Result<(), String>> {
     use crate::engine::instance_driver::InstanceJob;
     use crate::engine::instance_pool::{ComponentInstance, Declined, Dispatch};
-    use crate::host::trigger_service::{MessagingJob, MessagingTask};
+    use crate::host::trigger_service::{MessagingJob, deliver_message};
 
     /// The subject a shed is attributed to, read back off the job.
     fn subject_of(job: &InstanceJob) -> &str {
@@ -406,18 +409,14 @@ pub(crate) async fn deliver_pooled(
     // runs inside `await_reply`, so a cold delivery that skipped it would be
     // unbounded while looking bounded. No pool slot — the store goes when this
     // future is dropped, which is what ends the guest's work.
-    let task = MessagingTask {
-        handler,
-        msg,
-        result_tx,
-        abandoned,
-        attributes,
-        pool_slot: None,
-    };
+    //
     // Two unwraps, not one: the outer is `run_concurrent` faulting, the inner
-    // the task's own trap.
+    // the delivery's own trap.
     call.await_reply(store.run_concurrent(async move |accessor| {
-        wasmtime::component::AccessorTask::run(task, accessor).await
+        let (reply, outcome) =
+            deliver_message(accessor, &handler, msg, abandoned, attributes, None).await;
+        let _ = result_tx.send(reply);
+        outcome
     }))
     .await
     .ok_or_else(|| anyhow::anyhow!("delivery produced no message response in time"))?
@@ -1708,7 +1707,7 @@ pub(crate) const ADMISSION_WAIT_CONFIG: &str = "admission_wait";
 
 /// Parses an [`ADMISSION_WAIT_CONFIG`] value into a wait duration.
 ///
-/// Accepts what `humantime` accepts — `30s`, `5m`, `1m30s`, `500ms` — and a
+/// Accepts human-readable durations — `30s`, `5m`, `1m30s`, `500ms` — and a
 /// bare integer as seconds, since that is what an operator used to plain
 /// numeric knobs is most likely to write. `None` for absent, empty, or
 /// unparseable; the caller falls back to [`DEFAULT_ADMISSION_WAIT`].
@@ -1729,7 +1728,7 @@ pub(crate) fn parse_admission_wait<'a>(raw: Option<impl Into<ConfigStr<'a>>>) ->
     if let Ok(secs) = raw.expose().parse::<u64>() {
         return Some(clamp_admission_wait(Duration::from_secs(secs)));
     }
-    match humantime::parse_duration(raw.expose()) {
+    match crate::duration::parse_duration(raw.expose()) {
         Ok(d) => Some(clamp_admission_wait(d)),
         Err(_) => {
             tracing::warn!(
@@ -1861,8 +1860,7 @@ mod tests {
             package: "messaging".to_string(),
             interfaces: ["consumer".to_string()].into_iter().collect(),
             version: version.map(|v| semver::Version::parse(v).unwrap()),
-            config: Default::default(),
-            name: None,
+            ..Default::default()
         }
     }
 

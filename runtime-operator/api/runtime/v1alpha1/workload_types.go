@@ -7,6 +7,7 @@ import (
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
@@ -27,11 +28,16 @@ type HostPathVolume struct {
 }
 
 // Volume represents a named volume that can be mounted by components.
+// At most one volume type may be set; a volume with none is ephemeral.
+// +kubebuilder:validation:XValidation:rule="!(has(self.ephemeral) && has(self.hostPath))",message="ephemeral and hostPath are mutually exclusive"
 type Volume struct {
 	// Name of the volume. Must be a DNS_LABEL and unique within the Workload.
 	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Name string `json:"name"`
 	// EphemeralVolume represents a temporary directory that shares a workload's lifetime.
+	// It is the default when no volume type is set.
 	// +kubebuilder:validation:Optional
 	EphemeralVolume *EphemeralVolume `json:"ephemeral,omitempty"`
 	// HostPathVolume represents a pre-existing file or directory on the host machine.
@@ -214,6 +220,39 @@ type WorkloadComponent struct {
 	LocalResources *LocalResources `json:"localResources,omitempty"`
 }
 
+// ServicePort is a port a workload's service listens on inside the workload's
+// virtual network, and whether the host exposes it on a real address.
+// +kubebuilder:validation:XValidation:rule="!(has(self.publish) && has(self.protocol) && self.protocol == 'UDP')",message="a UDP port cannot be published"
+type ServicePort struct {
+	// Name identifies this port within the workload. It appears in logs and in
+	// the error when two declarations claim the same real port.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+	// Port is what the service binds on 127.0.0.1 inside its virtual network.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port"`
+	// Protocol is TCP (the default) or UDP. A UDP port may be declared, so the
+	// workload's own components reach it, but it cannot be published.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Enum=TCP;UDP
+	Protocol string `json:"protocol,omitempty"`
+	// Publish is the real port the host binds, splicing accepted connections
+	// into the service's listener. The service keeps binding 127.0.0.1:Port.
+	// Absent declares the port without exposing it. Needs a TCP port and a
+	// host with publishing enabled (the chart's networking.publishPorts).
+	//
+	// A published service is reachable by every co-tenant on the machine
+	// unless the host enforces socket egress.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Publish int32 `json:"publish,omitempty"`
+}
+
 // WorkloadService represents a long-running service that is part of the workload.
 // It is also sometimes referred to as a "sidecar" and is optional.
 // A Service differs from a Component in that it is long-running and represents the Workload's "localhost".
@@ -223,6 +262,11 @@ type WorkloadComponent struct {
 type WorkloadService struct {
 	// +kubebuilder:validation:Required
 	Image string `json:"image"`
+	// Ports this service listens on, and which of them the host publishes.
+	// +kubebuilder:validation:Optional
+	// +listType=map
+	// +listMapKey=name
+	Ports []ServicePort `json:"ports,omitempty"`
 	// +kubebuilder:validation:Optional
 	ImagePullSecret *corev1.LocalObjectReference `json:"imagePullSecret,omitempty"`
 	// +kubebuilder:validation:Optional
@@ -231,6 +275,38 @@ type WorkloadService struct {
 	MaxRestarts int32 `json:"maxRestarts"`
 	// +kubebuilder:validation:Optional
 	LocalResources *LocalResources `json:"localResources,omitempty"`
+}
+
+// PluginSecretReference names an entry of the host's `pluginSecrets`.
+type PluginSecretReference struct {
+	// Name of the `pluginSecrets` entry.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// Keys selects the entry's keys this Workload takes. Unset takes every
+	// key of the entry under its own name.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MinItems=1
+	Keys []PluginSecretKey `json:"keys,omitempty"`
+}
+
+// PluginSecretKey selects one key of a `pluginSecrets` entry.
+type PluginSecretKey struct {
+	// Key is the entry's key.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Key string `json:"key"`
+	// As is the config key the value is delivered under. Defaults to Key.
+	// +kubebuilder:validation:Optional
+	As string `json:"as,omitempty"`
+}
+
+// ConfigKey is the config key the value is delivered under.
+func (k PluginSecretKey) ConfigKey() string {
+	if k.As != "" {
+		return k.As
+	}
+	return k.Key
 }
 
 type HostInterface struct {
@@ -354,7 +430,43 @@ type WorkloadSpec struct {
 	// +kubebuilder:validation:Optional
 	Service *WorkloadService `json:"service,omitempty"`
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=map
+	// +listMapKey=name
 	Volumes []Volume `json:"volumes,omitempty"`
+
+	// PluginSecretFrom names entries of the host's `pluginSecrets` (its
+	// plugin-backed `secrets:` catalog) that this Workload receives through
+	// its components' `wasmcloud:secrets` imports (served by the built-in
+	// `wasmcloud-secrets` plugin). No `wasmcloud:secrets` `hostInterfaces`
+	// entry is required: each component's own WIT imports determine whether it
+	// receives opaque handles (`store` / `secret`) and whether it can read
+	// them (`reveal`).
+	//
+	// Entries bound by any other host plugin stay reserved for host plugins
+	// and cannot be referenced here. This cannot select workload identities or
+	// host-only broker credentials.
+	//
+	// Each time it binds the Workload, the host checks the entry's `workloads`
+	// grant, then asks the entry's plugin for the values through
+	// `wasmcloud:host/secret-source`. The values never pass through the
+	// operator or a Kubernetes Secret. Only a host that advertises support is
+	// chosen for a Workload that sets this; when host groups declare different
+	// `pluginSecrets` catalogs, use `hostSelector` to target a group that
+	// serves the referenced entries.
+	// +kubebuilder:validation:Optional
+	// +listType=map
+	// +listMapKey=name
+	PluginSecretFrom []PluginSecretReference `json:"pluginSecretFrom,omitempty"`
+
+	// IdentityRef names the WorkloadIdentity the workload runs as, in the
+	// workload's namespace. The operator passes only the name: the host also
+	// needs a scheduling lease and the approved component digests, which a
+	// control plane that defines WorkloadIdentity supplies, and refuses the
+	// workload without them or without an identity issuer.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:XValidation:rule="has(self.name) && self.name != ''",message="identityRef.name is required"
+	IdentityRef *corev1.LocalObjectReference `json:"identityRef,omitempty"`
 
 	// Kubernetes groups Kubernetes-specific configuration such as Service
 	// references and endpoint management.
@@ -449,8 +561,21 @@ func maxVersion(a, b string) string {
 	}
 }
 
+// IdentityLeaseStatus records the last reserved signed lease and whether the
+// host accepted it. Only writers of workloads/status may advance this state.
+type IdentityLeaseStatus struct {
+	// Sequence increases before each dispatch, even when dispatch fails.
+	// +kubebuilder:validation:Minimum=0
+	Sequence   int64       `json:"sequence"`
+	RenewAfter metav1.Time `json:"renewAfter"`
+	Pending    bool        `json:"pending,omitempty"`
+}
+
 // WorkloadStatus defines the observed state of Workload.
 type WorkloadStatus struct {
+	// IdentityLease persists signing progress independently of tenant metadata.
+	// +kubebuilder:validation:Optional
+	IdentityLease               *IdentityLeaseStatus `json:"identityLease,omitempty"`
 	condition.ConditionedStatus `json:",inline"`
 	// +kubebuilder:validation:Optional
 	HostID string `json:"hostId,omitempty"`
@@ -462,6 +587,26 @@ type WorkloadStatus struct {
 	Environment string `json:"environment,omitempty"`
 	// +kubebuilder:validation:Optional
 	WorkloadID string `json:"workloadId,omitempty"`
+	// Owner is what grants name this Workload by, verified and recorded
+	// before each start. A new UID is taken; a new kind or name is refused
+	// with OwnerChanged. It is as trustworthy as write access to
+	// workloads/status.
+	// +kubebuilder:validation:Optional
+	Owner *WorkloadOwner `json:"owner,omitempty"`
+}
+
+// WorkloadOwner names an object in the Workload's namespace by kind, name and
+// UID. Kinds keep names apart, so a Workload and a WorkloadDeployment of the
+// same name are different owners, and the UID tells an object from one
+// recreated under its name.
+type WorkloadOwner struct {
+	// +kubebuilder:validation:Required
+	Kind string `json:"kind"`
+	// +kubebuilder:validation:Required
+	Name string `json:"name"`
+	// UID tells the owner from one recreated under its name.
+	// +kubebuilder:validation:Required
+	UID types.UID `json:"uid"`
 }
 
 // +kubebuilder:object:root=true

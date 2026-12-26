@@ -223,7 +223,8 @@ fn stricter_ownership(left: KeyOwnership, right: KeyOwnership) -> KeyOwnership {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BindingSchema {
     ownership: BTreeMap<String, KeyOwnership>,
-    entry_keys: BTreeSet<String>,
+    /// Host ceilings used when the operator leaves a key unset.
+    ceiling_defaults: Config,
     /// Every non-representative spelling mapped to the one it stands for, both
     /// already folded by [`canonical_key`]. See
     /// [`BindingSchema::and_aliases`].
@@ -265,6 +266,27 @@ impl BindingSchema {
         self.classify(keys, KeyOwnership::HostCeiling)
     }
 
+    /// Declare narrowable keys whose unset value grants a default ceiling.
+    ///
+    /// Defaults fill keys left unset by operator config and applicable default
+    /// bundles, before the workload's narrowing check. Use only values the
+    /// plugin already uses when a key is unset; ordinary allowlists should
+    /// keep granting nothing.
+    #[must_use]
+    pub fn and_host_ceiling_defaults<I, K, V>(mut self, defaults: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: Into<String>,
+    {
+        for (key, value) in defaults {
+            let key = self.canonical(key.as_ref());
+            self = self.classify([&key], KeyOwnership::HostCeiling);
+            self.ceiling_defaults.insert(key, value.into());
+        }
+        self
+    }
+
     /// Name the remaining keys this plugin reads, closing the schema: from here
     /// on a key it does not classify is refused as unknown.
     ///
@@ -279,28 +301,6 @@ impl BindingSchema {
         self = self.classify(keys, KeyOwnership::Workload);
         self.closed = true;
         self
-    }
-
-    /// Keep these settings on their original interface entry.
-    /// Shared connection settings and grants still resolve once per binding.
-    #[must_use]
-    pub fn and_entry_owned_keys<I, S>(mut self, keys: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        for key in keys {
-            self = self.classify([key.as_ref()], KeyOwnership::Workload);
-            self.entry_keys.insert(self.canonical(key.as_ref()));
-        }
-        self
-    }
-
-    fn is_entry_key(&self, key: &str) -> bool {
-        let identity = self.canonical(key);
-        self.entry_keys
-            .iter()
-            .any(|entry| self.canonical(entry) == identity)
     }
 
     /// Declare pairs of spellings as the same key.
@@ -429,6 +429,18 @@ impl BindingSchema {
     pub fn identifies(&self, key: &str) -> bool {
         let folded = canonical_key(key);
         self.aliases.contains_key(&folded) || self.ownership.contains_key(&self.canonical(key))
+    }
+
+    /// Whether `a` and `b` are one key to this plugin: by [`Self::canonical`]
+    /// where it [identifies](Self::identifies) both, else only if spelled the
+    /// same.
+    #[must_use]
+    pub fn same_key(&self, a: &str, b: &str) -> bool {
+        if self.identifies(a) && self.identifies(b) {
+            self.canonical(a) == self.canonical(b)
+        } else {
+            a == b
+        }
     }
 
     /// Classify `keys`, keeping the strictest answer where one is already
@@ -673,6 +685,7 @@ pub struct PluginBindingSet {
     allowed_ip_name_lookups: Arc<[crate::host::allowed_ip_name::AllowedIpName]>,
     allowed_host_loopback_ports: Arc<[crate::host::allowed_loopback::AllowedLoopbackPort]>,
     egress_policy_declared: bool,
+    tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
 }
 
 /// A set of defaults that applies only when nobody set its anchor key.
@@ -793,6 +806,20 @@ impl PluginBindingSet {
         )))
     }
 
+    /// Declares the TLS trust the `tls` blocks on the plugin's `allowedHosts`
+    /// resolved to.
+    #[must_use]
+    pub fn with_tls_policy(mut self, policy: Arc<crate::plugin::PluginTlsPolicy>) -> Self {
+        self.tls_policy = Some(policy);
+        self
+    }
+
+    /// The declared TLS trust, if any entry declared `tls`.
+    #[must_use]
+    pub fn tls_policy(&self) -> Option<Arc<crate::plugin::PluginTlsPolicy>> {
+        self.tls_policy.clone()
+    }
+
     /// Seed `key` on the base layer only if the operator did not set it — how a
     /// CLI flag supplies a fallback without overriding the config file.
     #[must_use]
@@ -873,6 +900,33 @@ impl PluginBindingSet {
     /// The names the operator declared, sorted.
     pub fn binding_names(&self) -> impl Iterator<Item = &str> {
         self.bindings.keys().map(String::as_str)
+    }
+
+    /// Whether skipping the unnamed layer can skip operator restrictions.
+    /// Pending secrets count conservatively because their values are unknown.
+    pub(crate) fn unnamed_binding_restricts(&self, schema: &BindingSchema) -> bool {
+        self.binding_secrets
+            .get(UNNAMED_BINDING)
+            .is_some_and(|secrets| !secrets.is_empty())
+            || self.bindings.get(UNNAMED_BINDING).is_some_and(|layer| {
+                layer.iter().any(|(key, value)| {
+                    self.ownership_of(key, schema) != KeyOwnership::Workload
+                        || !self.base.iter().any(|(base_key, base_value)| {
+                            (base_key == key
+                                || (schema.identifies(key)
+                                    && schema.canonical(base_key) == schema.canonical(key)))
+                                && base_value == value
+                        })
+                })
+            })
+    }
+
+    /// Whether this name is permitted by the operator's binding declarations.
+    pub(crate) fn permits_binding_name(&self, binding: &str, schema: &BindingSchema) -> bool {
+        binding == UNNAMED_BINDING
+            || self.bindings.contains_key(binding)
+            || (self.named_binding_names().next().is_none()
+                && !self.unnamed_binding_restricts(schema))
     }
 
     /// The operator's config for `binding`: the base with the named entry
@@ -1013,24 +1067,16 @@ impl PluginBindingSet {
             let binding = self.binding_name(interface);
             let config = folded.entry(binding).or_default();
             for (key, value) in &interface.config {
-                if schema.is_entry_key(key) {
-                    continue;
-                }
                 // Two spellings are one key only where the plugin says so.
                 // `subject_allow` and `subject-allow` are one grant, because
                 // `wasmcloud:nats` reads them as one. A pair of keys a *guest*
                 // chose — `wasi:config` hands `interface.config` to the
                 // component verbatim — are two settings, and folding them
                 // would refuse a manifest that is fine.
-                let matched = if schema.identifies(key) {
-                    let canonical = schema.canonical(key);
-                    config
-                        .iter()
-                        .find(|(k, _)| schema.canonical(k) == canonical)
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                } else {
-                    config.get_value(key).map(|v| (key.clone(), v.clone()))
-                };
+                let matched = config
+                    .iter()
+                    .find(|(k, _)| schema.same_key(key, k))
+                    .map(|(k, v)| (k.clone(), v.clone()));
                 match matched {
                     Some((spelling, existing)) if existing != *value => anyhow::bail!(
                         // Named by the spelling the plugin itself uses, so one
@@ -1102,39 +1148,19 @@ impl PluginBindingSet {
                 self.resolve(binding, &workload, schema, narrows)?,
             );
         }
-        for interface in interfaces {
-            let entry: Config = interface
-                .config
-                .iter()
-                .filter(|(key, _)| schema.is_entry_key(key))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            reject_conflicting_spellings(&entry, schema, "interface entry")?;
-            if !entry.is_empty() {
-                let binding = self.binding_name(interface);
-                self.check_workload_policy(
-                    binding,
-                    &entry,
-                    &self.host_layer_with(binding, schema),
-                    schema,
-                    narrows,
-                )?;
-            }
-        }
-
         Ok(resolved)
     }
 
     /// Stamp the configs `resolve_by_name` produced back onto `interfaces`.
     ///
-    /// Shared settings carry the resolved binding configuration. Entry settings
-    /// retain their original selector and subscription ownership.
+    /// Every entry of one label carries the same folded, checked map, so a
+    /// plugin reading `interface.config` in either bind callback sees the whole
+    /// binding rather than the fragment that entry happened to declare.
     #[must_use]
     pub fn apply_resolved(
         &self,
         interfaces: &HashSet<WitInterface>,
         resolved: &BTreeMap<String, Config>,
-        schema: &BindingSchema,
     ) -> HashSet<WitInterface> {
         interfaces
             .iter()
@@ -1142,11 +1168,6 @@ impl PluginBindingSet {
                 let mut stamped = interface.clone();
                 if let Some(config) = resolved.get(self.binding_name(interface)) {
                     stamped.config = config.clone();
-                    for (key, value) in &interface.config {
-                        if schema.is_entry_key(key) {
-                            layer_insert(&mut stamped.config, key, value, schema);
-                        }
-                    }
                 }
                 stamped
             })
@@ -1156,11 +1177,16 @@ impl PluginBindingSet {
     /// Merge the operator's declaration for `binding` with what a workload
     /// wrote, refusing under [`WorkloadConfigPolicy::Deny`] what the host owns.
     ///
-    /// Precedence is host layer, then workload config — last wins — compared by
-    /// canonical key, so a workload's `subject_allow` replaces the operator's
-    /// `subject-allow` rather than sitting beside it. Under `Deny` no key the
-    /// host owns survives the check, so that ordering only ever applies to keys
-    /// the workload is entitled to write.
+    /// Precedence, lowest first: schema defaults, applicable default bundles,
+    /// operator base, named binding, then accepted workload config. Bundles
+    /// fill only missing keys and are suppressed by explicit anchors or
+    /// exclusions, including workload values. Pending and withheld secret keys
+    /// count as set. The effective host layer is the narrowing ceiling.
+    ///
+    /// Values are compared by canonical key, so a workload's `subject_allow`
+    /// replaces the operator's `subject-allow` rather than sitting beside it.
+    /// Under `Deny` no key the host owns survives the check, so that ordering
+    /// only ever applies to keys the workload is entitled to write.
     ///
     /// # Errors
     ///
@@ -1200,12 +1226,26 @@ impl PluginBindingSet {
         }
 
         let mut resolved = self.host_layer_with(binding, schema);
-        self.check_workload_policy(binding, workload, &resolved, schema, narrows)?;
+        self.apply_defaults(binding, &mut resolved, workload, schema, &BTreeSet::new());
+        if self.workload_config.reports() {
+            let findings = self.findings(binding, workload, &resolved, schema, narrows);
+            if !findings.is_empty() {
+                if self.workload_config.enforces() {
+                    anyhow::bail!("{}", findings.join("; "));
+                }
+                for finding in findings {
+                    warn!(
+                        plugin_id = %self.plugin_id,
+                        binding = describe_binding(binding),
+                        "`workloadConfig: deny` would refuse this workload — {finding}"
+                    );
+                }
+            }
+        }
 
         for (key, value) in workload {
             layer_insert(&mut resolved, key, value, schema);
         }
-        self.apply_default_bundles(binding, &mut resolved, schema, &BTreeSet::new());
 
         // After the bundles, so a default that supplies the address counts,
         // and outside the policy branch above, because this is not a question
@@ -1229,33 +1269,6 @@ impl PluginBindingSet {
         Ok(resolved)
     }
 
-    fn check_workload_policy(
-        &self,
-        binding: &str,
-        workload: &Config,
-        host_layer: &Config,
-        schema: &BindingSchema,
-        narrows: NarrowsFn<'_>,
-    ) -> anyhow::Result<()> {
-        if self.workload_config.reports() {
-            let findings = self.findings(binding, workload, host_layer, schema, narrows);
-            if !findings.is_empty() {
-                if self.workload_config.enforces() {
-                    anyhow::bail!("{}", findings.join("; "));
-                }
-                for finding in findings {
-                    warn!(
-                        plugin_id = %self.plugin_id,
-                        binding = describe_binding(binding),
-                        "`workloadConfig: deny` would refuse this workload — {finding}"
-                    );
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     /// Everything `Deny` would refuse about `workload`, in a stable order.
     ///
     /// One function for both modes, so `Warn` reports exactly what `Deny`
@@ -1270,24 +1283,25 @@ impl PluginBindingSet {
     ) -> Vec<String> {
         let mut findings = Vec::new();
 
-        // Falling back to the base config for an undeclared name would start
-        // the workload against the right backend with none of the grants the
-        // operator meant it to have, and every call would be refused one at a
-        // time with nothing pointing at the missing declaration.
-        //
-        // Only once the operator has declared *something*, though: a plugin
-        // with no declared bindings is not an operator saying "these are the
-        // ones I serve", it is an operator who has not spoken. Refusing every
-        // label there would break named routing on every host that never wrote
-        // a `host.plugins` entry, which is what makes `Deny` safe as the
-        // default.
-        if binding != UNNAMED_BINDING
-            && !self.bindings.is_empty()
-            && !self.bindings.contains_key(binding)
-        {
+        // Undeclared labels use only the base. Named declarations close the
+        // list, as does an unnamed layer carrying a host-owned key, a ceiling,
+        // or a value different from the base. Otherwise selecting a label
+        // could skip tenant scoping on the plain-import default route.
+        // Empty unnamed layers and repeated workload-owned defaults leave
+        // labels open. Restrictions for every binding belong in the base.
+        if !self.permits_binding_name(binding, schema) {
+            let restrictions = if self.unnamed_binding_restricts(schema) {
+                format!(
+                    "; binding {} carries restrictions, so labels must be declared explicitly \
+                     or restrictions moved to `base` (the entry's `config`)",
+                    describe_binding(UNNAMED_BINDING),
+                )
+            } else {
+                String::new()
+            };
             findings.push(format!(
                 "this plugin declares bindings{} and `{binding}` is not among them; add it under \
-                 `host.plugins` entry `{}`'s `bindings`",
+                 `host.plugins` entry `{}`'s `bindings`{restrictions}",
                 self.describe_available(),
                 self.plugin_id,
             ));
@@ -1368,13 +1382,16 @@ impl PluginBindingSet {
         findings
     }
 
-    /// Apply every default bundle whose anchor nobody set. A key in `pending`
-    /// counts as set, since a plugin secret supplies it at bind, and so does a
-    /// key [withheld](Self::withhold) from the workload.
-    fn apply_default_bundles(
+    /// Fill the host layer from applicable bundles, then schema defaults.
+    ///
+    /// Workload values suppress anchored bundles, but land only after their
+    /// grant has been checked against this host layer. Pending and withheld
+    /// secret keys count as set so a fallback cannot replace them.
+    fn apply_defaults(
         &self,
         binding: &str,
         resolved: &mut Config,
+        workload: &Config,
         schema: &BindingSchema,
         pending: &BTreeSet<String>,
     ) {
@@ -1384,8 +1401,15 @@ impl PluginBindingSet {
                 || pending.contains(&canonical)
                 || self.withheld.contains(&canonical)
         };
+        let overrides_anchor = |resolved: &Config, key: &str| {
+            lookup(workload, key, schema).is_some() || is_set(resolved, key)
+        };
         for bundle in &self.default_bundles {
-            if let Some(key) = bundle.unless_any.iter().find(|key| is_set(resolved, key)) {
+            if let Some(key) = bundle
+                .unless_any
+                .iter()
+                .find(|key| overrides_anchor(resolved, key))
+            {
                 debug!(
                     plugin_id = %self.plugin_id,
                     binding = describe_binding(binding),
@@ -1395,7 +1419,7 @@ impl PluginBindingSet {
                 );
                 continue;
             }
-            if is_set(resolved, &bundle.anchor) {
+            if overrides_anchor(resolved, &bundle.anchor) {
                 debug!(
                     plugin_id = %self.plugin_id,
                     binding = describe_binding(binding),
@@ -1416,6 +1440,11 @@ impl PluginBindingSet {
                 if !is_set(resolved, key) {
                     resolved.insert(key.clone(), value.clone());
                 }
+            }
+        }
+        for (key, value) in &schema.ceiling_defaults {
+            if !is_set(resolved, key) {
+                resolved.insert(key.clone(), value.clone());
             }
         }
     }
@@ -1446,7 +1475,7 @@ impl PluginBindingSet {
         self.bindings.keys().map(move |name| {
             let pending = self.pending_secret_keys(name, schema);
             let mut layer = self.host_layer_with(name, schema);
-            self.apply_default_bundles(name, &mut layer, schema, &pending);
+            self.apply_defaults(name, &mut layer, &Config::new(), schema, &pending);
             (name.as_str(), layer, pending)
         })
     }
@@ -1510,6 +1539,7 @@ impl PluginBindingSet {
             allowed_ip_name_lookups: Arc::clone(&self.allowed_ip_name_lookups),
             allowed_host_loopback_ports: Arc::clone(&self.allowed_host_loopback_ports),
             egress_policy_declared: self.egress_policy_declared,
+            tls_policy: self.tls_policy.clone(),
         }
     }
 
@@ -1659,11 +1689,20 @@ impl PluginBindingSet {
 
     /// `; this host serves ...` for an error, or nothing when it serves none.
     fn describe_available(&self) -> String {
-        if self.bindings.is_empty() {
+        let names: Vec<String> = self
+            .named_binding_names()
+            .map(|n| format!("`{n}`"))
+            .collect();
+        if names.is_empty() {
             return String::new();
         }
-        let names: Vec<String> = self.bindings.keys().map(|n| format!("`{n}`")).collect();
         format!("; it serves {}", names.join(", "))
+    }
+
+    /// The declared bindings a label can name: every one but the unnamed
+    /// binding, which is the plain-import default route.
+    pub(crate) fn named_binding_names(&self) -> impl Iterator<Item = &str> {
+        self.binding_names().filter(|name| *name != UNNAMED_BINDING)
     }
 }
 
@@ -1834,6 +1873,9 @@ pub struct PluginBindings {
     /// from `dev.plugins` would still resolve under the field default of
     /// `deny`.
     undeclared: WorkloadConfigPolicy,
+    /// The plugin-backed `secrets:` entries a workload's own interfaces may
+    /// name.
+    secret_catalog: BTreeMap<CatalogName, crate::config_source::PluginSecretSource>,
 }
 
 impl PluginBindings {
@@ -1859,6 +1901,38 @@ impl PluginBindings {
     /// The plugin ids something is declared for, sorted.
     pub fn plugin_ids(&self) -> impl Iterator<Item = &str> {
         self.plugins.keys().map(String::as_str)
+    }
+
+    /// Serve these plugin-backed `secrets:` entries to the workloads they
+    /// grant, by the name an interface's [`PluginSecretFrom`] uses.
+    ///
+    /// [`PluginSecretFrom`]: crate::plugin::PluginSecretFrom
+    #[must_use]
+    pub fn with_secret_catalog(
+        mut self,
+        catalog: impl IntoIterator<Item = (CatalogName, crate::config_source::PluginSecretSource)>,
+    ) -> Self {
+        self.secret_catalog = catalog.into_iter().collect();
+        self
+    }
+
+    /// The plugin-backed `secrets:` entries a workload may name.
+    pub fn secret_catalog(
+        &self,
+    ) -> &BTreeMap<CatalogName, crate::config_source::PluginSecretSource> {
+        &self.secret_catalog
+    }
+
+    /// Whether `name` is referenced by any non-`wasmcloud-secrets` host plugin
+    /// entry or binding. Such entries belong to host plugins and cannot be
+    /// referenced by a workload's `pluginSecretFrom`.
+    pub(crate) fn is_plugin_reserved_secret(&self, name: &CatalogName) -> bool {
+        self.plugins.iter().any(|(plugin_id, set)| {
+            plugin_id != crate::plugin::wasmcloud_secrets::WASMCLOUD_SECRETS_ID
+                && set
+                    .plugin_secrets()
+                    .any(|(_, _, secret)| secret.source == *name)
+        })
     }
 
     /// The policy a plugin nobody declared an entry for resolves under.
@@ -2011,9 +2085,9 @@ mod tests {
             namespace: "wasmcloud".into(),
             package: "nats".into(),
             interfaces: ["core"].into_iter().map(str::to_string).collect(),
-            version: None,
             config: map(config),
             name: name.map(str::to_string),
+            ..Default::default()
         }
     }
 
@@ -2069,10 +2143,7 @@ mod tests {
             .unwrap();
         assert_eq!(resolved[""]["servers"], "nats://guest:4222");
         assert_eq!(resolved["some-label"]["bucket"], "cache");
-        assert_eq!(
-            set.apply_resolved(&interfaces, &resolved, &BindingSchema::empty()),
-            interfaces
-        );
+        assert_eq!(set.apply_resolved(&interfaces, &resolved), interfaces);
     }
 
     #[test]
@@ -2335,6 +2406,197 @@ mod tests {
         assert!(err.contains("it serves `orders`"), "got: {err}");
     }
 
+    fn assert_unnamed_restriction(
+        plugin: &str,
+        base: Config,
+        restriction: Config,
+        schema: BindingSchema,
+    ) {
+        for policy in [WorkloadConfigPolicy::Deny, WorkloadConfigPolicy::Warn] {
+            let set = PluginBindingSet::new(plugin)
+                .with_base(base.clone())
+                .with_binding(UNNAMED_BINDING, restriction.clone())
+                .with_workload_config(policy);
+            let host_layer = set.host_layer_with("x", &schema);
+            let findings = set.findings("x", &Config::new(), &host_layer, &schema, never_narrows());
+            assert_eq!(findings.len(), 1, "{plugin}: {findings:?}");
+            assert!(findings[0].contains("<unnamed>"), "{findings:?}");
+            assert!(findings[0].contains("carries restrictions"), "{findings:?}");
+            assert!(!findings[0].contains("``"), "{findings:?}");
+            let result = set.resolve("x", &Config::new(), &schema, never_narrows());
+            assert_eq!(result.is_err(), policy == WorkloadConfigPolicy::Deny);
+            assert!(
+                set.resolve("", &Config::new(), &schema, never_narrows())
+                    .is_ok()
+            );
+            assert!(
+                set.clone()
+                    .with_binding("x", Config::new())
+                    .resolve("x", &Config::new(), &schema, never_narrows())
+                    .is_ok()
+            );
+            assert!(
+                set.with_workload_config(WorkloadConfigPolicy::Allow)
+                    .resolve("x", &Config::new(), &schema, never_narrows())
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn unnamed_keyvalue_prefix_closes_labels() {
+        use crate::plugin::multiplex::{KEYVALUE_HOST_OWNED_KEYS, backend_binding_schema};
+        assert_unnamed_restriction(
+            "wasi-keyvalue-multiplexed",
+            map(&[("backend", "redis"), ("url", "redis://shared:6379")]),
+            map(&[("prefix", "tenant-a:")]),
+            backend_binding_schema(KEYVALUE_HOST_OWNED_KEYS),
+        );
+    }
+
+    #[test]
+    fn unnamed_blobstore_root_closes_labels() {
+        use crate::plugin::multiplex::{BLOBSTORE_HOST_OWNED_KEYS, backend_binding_schema};
+        assert_unnamed_restriction(
+            "wasi-blobstore-multiplexed",
+            map(&[("backend", "filesystem"), ("root", "/data")]),
+            map(&[("root", "/data/tenant-a")]),
+            backend_binding_schema(BLOBSTORE_HOST_OWNED_KEYS),
+        );
+    }
+
+    #[test]
+    fn unnamed_nats_subject_grant_closes_labels() {
+        assert_unnamed_restriction(
+            "wasmcloud-nats",
+            map(&[("servers", "nats://host:4222")]),
+            map(&[("subject-allow", "plain.>")]),
+            nats_schema(),
+        );
+    }
+
+    #[test]
+    fn pending_unnamed_secrets_close_labels() {
+        let set = PluginBindingSet::new("custom")
+            .with_binding("", Config::new())
+            .with_binding_secrets(
+                "",
+                HashMap::from([(
+                    "prefix".to_string(),
+                    PluginSecretRef {
+                        source: "tenant".into(),
+                        plugin: "vault".into(),
+                        key: "prefix".into(),
+                        grant: crate::plugin::WorkloadGrant::All,
+                    },
+                )]),
+            );
+        let err = set
+            .resolve(
+                "x",
+                &Config::new(),
+                &BindingSchema::empty(),
+                never_narrows(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("carries restrictions"), "got: {err}");
+    }
+
+    #[test]
+    fn unnamed_layer_changes_close_labels_even_without_a_schema() {
+        for defaults in [
+            map(&[("timeout", "20")]),
+            map(&[("other", "value")]),
+            map(&[("Timeout", "10")]),
+        ] {
+            let set = PluginBindingSet::new("custom")
+                .with_base(map(&[("timeout", "10")]))
+                .with_binding(UNNAMED_BINDING, defaults);
+            assert!(
+                set.resolve(
+                    "x",
+                    &Config::new(),
+                    &BindingSchema::empty(),
+                    never_narrows()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn unnamed_host_keys_close_labels_even_when_repeating_the_base() {
+        let schema = nats_schema().and_aliases([("servers", "url")]);
+        for key in ["url", "Subject_Allow", "ack-mode"] {
+            let set = PluginBindingSet::new("wasmcloud-nats")
+                .with_base(map(&[
+                    ("servers", "nats://host:4222"),
+                    ("subject-allow", "plain.>"),
+                    ("ack-mode", "explicit"),
+                ]))
+                .with_binding(
+                    UNNAMED_BINDING,
+                    map(&[(
+                        key,
+                        match key {
+                            "url" => "nats://host:4222",
+                            "ack-mode" => "explicit",
+                            _ => "plain.>",
+                        },
+                    )]),
+                )
+                .with_host_owned_keys(["ack-mode"]);
+            assert!(
+                set.resolve("x", &Config::new(), &schema, never_narrows())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn deny_nonrestricting_unnamed_binding_leaves_labels_open() {
+        for defaults in [Config::new(), map(&[("Ack_Mode", "explicit")])] {
+            let set = PluginBindingSet::new("wasmcloud-nats")
+                .with_base(map(&[
+                    ("servers", "nats://host:4222"),
+                    ("ack-mode", "explicit"),
+                ]))
+                .with_binding(UNNAMED_BINDING, defaults)
+                .with_workload_config(WorkloadConfigPolicy::Deny);
+            let resolved = set
+                .resolve("shipping", &Config::new(), &nats_schema(), never_narrows())
+                .unwrap();
+            assert_eq!(resolved["ack-mode"], "explicit");
+        }
+    }
+
+    /// Beside named bindings the refusal lists the declared labels without
+    /// representing the unnamed binding as an empty name.
+    #[test]
+    fn deny_refusal_beside_the_unnamed_binding_lists_only_named_bindings() {
+        let set = PluginBindingSet::new("wasmcloud-nats")
+            .with_binding(UNNAMED_BINDING, map(&[("subject-allow", "plain.>")]))
+            .with_binding("a", map(&[("subject-allow", "a.>")]))
+            .with_workload_config(WorkloadConfigPolicy::Deny);
+
+        let err = set
+            .resolve(
+                "b",
+                &crate::wit::Config::new(),
+                &nats_schema(),
+                never_narrows(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`b`"), "got: {err}");
+        assert!(err.contains("it serves `a` and"), "got: {err}");
+        assert!(
+            !err.contains("``"),
+            "the unnamed binding leaked into: {err}"
+        );
+    }
+
     #[test]
     fn deny_still_serves_the_unnamed_binding() {
         let set = PluginBindingSet::new("wasmcloud-nats")
@@ -2386,6 +2648,99 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("declares no ceiling"), "got: {err}");
+    }
+
+    #[test]
+    fn default_ceilings_are_checked_before_workload_narrowing() {
+        let schema = BindingSchema::empty()
+            .and_host_ceiling_defaults([("storage", "file")])
+            .and_aliases([("storage", "storage-kind")]);
+        let set = PluginBindingSet::new("example").with_workload_config(WorkloadConfigPolicy::Deny);
+        let equal: NarrowsFn<'_> = &|_, host, workload| host == workload;
+
+        let inherited = set.resolve("", &Config::new(), &schema, equal).unwrap();
+        assert_eq!(inherited["storage"], "file");
+        let explicit = set
+            .resolve("", &map(&[("STORAGE_KIND", "file")]), &schema, equal)
+            .unwrap();
+        assert_eq!(
+            lookup(&explicit, "storage", &schema).unwrap().expose(),
+            "file"
+        );
+        assert!(
+            set.resolve("", &map(&[("storage", "memory")]), &schema, equal)
+                .is_err()
+        );
+
+        let declared = set
+            .with_base(map(&[("storage-kind", "memory")]))
+            .with_binding("disk", map(&[("STORAGE", "file")]));
+        let base = declared
+            .resolve("", &Config::new(), &schema, equal)
+            .unwrap();
+        assert_eq!(
+            lookup(&base, "storage", &schema).unwrap().expose(),
+            "memory"
+        );
+        assert!(
+            declared
+                .resolve("", &map(&[("storage", "file")]), &schema, equal)
+                .is_err()
+        );
+        let named = declared
+            .resolve("disk", &Config::new(), &schema, equal)
+            .unwrap();
+        assert_eq!(lookup(&named, "storage", &schema).unwrap().expose(), "file");
+    }
+
+    #[test]
+    fn operator_bundles_precede_schema_ceilings() {
+        let schema = BindingSchema::with_host_owned_keys(["servers", "tls-ca"])
+            .and_host_ceiling_defaults([("storage", "file")]);
+        let set = PluginBindingSet::new("example")
+            .with_workload_config(WorkloadConfigPolicy::Deny)
+            .with_binding("inherited", Config::new())
+            .with_default_bundle(
+                "servers",
+                [
+                    ("servers", "nats://host:4222"),
+                    ("tls-ca", "/host-ca.crt"),
+                    ("storage", "memory"),
+                ],
+            );
+        let equal: NarrowsFn<'_> = &|_, host, workload| host == workload;
+
+        let inherited = set.resolve("", &Config::new(), &schema, equal).unwrap();
+        assert_eq!(inherited["storage"], "memory");
+        let (_, startup, _) = set.host_layers(&schema).next().unwrap();
+        assert_eq!(startup["storage"], "memory");
+        assert!(
+            set.resolve("", &map(&[("storage", "file")]), &schema, equal)
+                .is_err()
+        );
+        assert!(
+            set.resolve("", &map(&[("storage", "memory")]), &schema, equal)
+                .is_ok()
+        );
+
+        let elsewhere = set
+            .with_workload_config(WorkloadConfigPolicy::Allow)
+            .resolve(
+                "",
+                &map(&[("servers", "nats://elsewhere:4222")]),
+                &schema,
+                equal,
+            )
+            .unwrap();
+        assert_eq!(elsewhere["servers"], "nats://elsewhere:4222");
+        assert_eq!(elsewhere["storage"], "file");
+        assert!(!elsewhere.contains_key("tls-ca"));
+
+        let anchored = PluginBindingSet::new("example")
+            .with_default_bundle("storage", [("storage", "memory")])
+            .resolve("", &Config::new(), &schema, equal)
+            .unwrap();
+        assert_eq!(anchored["storage"], "memory");
     }
 
     #[test]
@@ -3302,157 +3657,5 @@ mod tests {
                 )
                 .is_err()
         );
-    }
-    #[test]
-    fn entry_selectors_and_subscriptions_remain_distinct_with_shared_grants() {
-        let schema = nats_schema().and_entry_owned_keys(["component", "core-subscriptions"]);
-        let set = PluginBindingSet::new("wasmcloud-nats").with_base(map(&[
-            ("servers", "nats://host:4222"),
-            ("subject-allow", "orders.>"),
-        ]));
-        let interfaces = HashSet::from([
-            iface(
-                None,
-                &[
-                    ("component", "first"),
-                    ("core-subscriptions", "orders.first"),
-                ],
-            ),
-            iface(
-                None,
-                &[
-                    ("component", "second"),
-                    ("core_subscriptions", "orders.second"),
-                ],
-            ),
-        ]);
-        let resolved = set
-            .resolve_by_name(&interfaces, &schema, prefix_narrows())
-            .unwrap();
-        assert!(!resolved[""].contains_key("component"));
-        assert!(!resolved[""].contains_key("core-subscriptions"));
-        let applied = set.apply_resolved(&interfaces, &resolved, &schema);
-        assert_eq!(applied.len(), 2);
-        for interface in applied {
-            assert_eq!(interface.config["servers"], "nats://host:4222");
-            assert_eq!(interface.config["subject-allow"], "orders.>");
-            assert_eq!(
-                lookup(&interface.config, "core-subscriptions", &schema).map(ConfigStr::expose),
-                Some(format!("orders.{}", interface.config["component"]).as_str())
-            );
-        }
-        let host_owned = set.with_host_owned_keys(["component"]);
-        assert!(
-            host_owned
-                .resolve_by_name(&interfaces, &schema, prefix_narrows())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn entry_aliases_cannot_disagree_within_one_entry() {
-        let schema = nats_schema().and_entry_owned_keys(["core-subscriptions"]);
-        let interfaces = HashSet::from([iface(
-            None,
-            &[
-                ("core-subscriptions", "first"),
-                ("core_subscriptions", "second"),
-            ],
-        )]);
-        assert!(
-            PluginBindingSet::new("wasmcloud-nats")
-                .resolve_by_name(&interfaces, &schema, prefix_narrows())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn entry_settings_do_not_need_to_repeat_required_connection_keys() {
-        let schema = nats_schema()
-            .and_entry_owned_keys(["component"])
-            .and_required_keys(["servers"]);
-        let set = PluginBindingSet::new("wasmcloud-nats")
-            .with_workload_config(WorkloadConfigPolicy::Allow);
-        let interfaces = HashSet::from([
-            iface(
-                None,
-                &[("servers", "nats://host:4222"), ("component", "first")],
-            ),
-            iface(None, &[("component", "second")]),
-        ]);
-        let resolved = set
-            .resolve_by_name(&interfaces, &schema, never_narrows())
-            .unwrap();
-        assert_eq!(resolved[""]["servers"], "nats://host:4222");
-        let applied = set.apply_resolved(&interfaces, &resolved, &schema);
-        assert_eq!(applied.len(), 2);
-        for interface in applied {
-            assert_eq!(interface.config["servers"], "nats://host:4222");
-            assert!(interface.config.contains_key("component"));
-        }
-        assert!(
-            set.resolve_by_name(
-                &HashSet::from([iface(None, &[("component", "first")])]),
-                &schema,
-                never_narrows(),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn entry_aliases_stay_local_in_either_schema_declaration_order() {
-        let schemas = [
-            BindingSchema::empty()
-                .and_entry_owned_keys(["component"])
-                .and_aliases([("component", "target")]),
-            BindingSchema::empty()
-                .and_aliases([("target", "component")])
-                .and_entry_owned_keys(["component"]),
-        ];
-        let set = PluginBindingSet::new("example");
-        let interfaces = HashSet::from([
-            iface(None, &[("component", "first")]),
-            iface(None, &[("target", "second")]),
-        ]);
-        for schema in schemas {
-            let resolved = set
-                .resolve_by_name(&interfaces, &schema, never_narrows())
-                .unwrap();
-            assert!(resolved[""].is_empty());
-            let applied = set.apply_resolved(&interfaces, &resolved, &schema);
-            assert_eq!(applied, interfaces);
-            assert!(
-                set.resolve_by_name(
-                    &HashSet::from([iface(None, &[("component", "first"), ("target", "second")])]),
-                    &schema,
-                    never_narrows(),
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn entry_classification_preserves_the_strictest_alias_ownership() {
-        let schemas = [
-            BindingSchema::with_host_owned_keys(["target"])
-                .and_aliases([("component", "target")])
-                .and_entry_owned_keys(["component"]),
-            BindingSchema::empty()
-                .and_entry_owned_keys(["component"])
-                .and_aliases([("component", "target")])
-                .and_workload_owned_keys(["target"])
-                .and_host_ceiling_keys(["component"]),
-        ];
-        let set = PluginBindingSet::new("example");
-        let interfaces = HashSet::from([iface(None, &[("target", "first")])]);
-        for schema in schemas {
-            assert_ne!(schema.ownership("component"), KeyOwnership::Workload);
-            assert!(
-                set.resolve_by_name(&interfaces, &schema, never_narrows())
-                    .is_err()
-            );
-        }
     }
 }

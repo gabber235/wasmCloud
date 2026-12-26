@@ -46,7 +46,7 @@ This is the wasmCloud monorepo. Other parts of the project such as documentation
 | [`proto/`](./proto/) | Protobuf definitions for control-plane messages exchanged between the operator and hosts over NATS. |
 | [`templates/`](./templates/) | Rust project templates consumed by `wash new` (`http-hello-world`, `http-handler`, `http-kv-handler`, `service-tcp`, etc.). |
 | [`examples/`](./examples/) | Reference component projects (`blobby`, `grpc-hello-world`, `otel-config`, `qrcode`, persistent-storage variants). Built and pushed to `ghcr.io/wasmcloud/components/*` by CI. |
-| [`deploy/`](./deploy/) | `kind` and `k3s` configurations for local clusters. |
+| [`deploy/`](./deploy/) | `kind` and `k3s` configurations for local clusters, plus [`deploy/external-nats/`](./deploy/external-nats/) for pointing the chart at a NATS server it does not install. |
 | [`wit/`](./wit/) | Top-level WIT definitions shared across the project (messaging, secrets). |
 
 ## Install
@@ -76,6 +76,16 @@ brew install wasmcloud/wasmcloud/wash
 ```powershell
 winget install wasmCloud.wash
 ```
+
+**crates.io:**
+
+```bash
+cargo install --locked wash
+```
+
+This builds from source.
+Versions of `wash` on crates.io below 2.0 are the previous CLI;
+`wash --version` should report 2.x.
 
 **From source:**
 
@@ -138,6 +148,11 @@ curl localhost:8000
 
 For a full walkthrough (component development, persistent storage, Kubernetes deployment), see [wasmcloud.com/docs/quickstart](https://wasmcloud.com/docs/quickstart).
 
+Outbound HTTP and gRPC apply the host's address policy after resolving a permitted hostname.
+For HTTP-only local backends, explicitly grant a URL such as `http://localhost:3000` in `allowedHosts` and enable host loopback.
+For shared HTTP and raw socket access, use `host.wasmcloud.internal` with an `allowedHostLoopbackPorts` grant and an `allowedHosts` entry for HTTP;
+see the [HTTP egress breaking-change release note](docs/release-notes/http-egress-address-policy.md) for migration instructions, including `wash dev`.
+
 ## The platform
 
 The wasmCloud platform has three primary parts, all developed in this repository:
@@ -169,6 +184,46 @@ Hosts can be extended with additional custom plugins at build time. See [Creatin
 | `wash wit` | Manage WIT dependencies. |
 
 Run `wash --help` or `wash help <command>` for detailed usage.
+
+Workload `emptyDir` volumes use a private scratch root at `wasmcloud/scratch` under the host user's cache directory.
+Set `wash host --scratch-root <path>` or `WASH_SCRATCH_ROOT` to choose another location.
+The scratch root remains reserved: `hostPath` volumes containing the cache directory (such as `$HOME`) are now refused where `/tmp` was with the old default.
+On Unix, an existing root must belong to the host user with private permissions (`0700`),
+and the root itself cannot be a symlink.
+An unsafe root disables `emptyDir` volumes; the host logs the reason.
+Choose a trusted parent directory that other users cannot modify so the root cannot be replaced.
+Each workload's scratch is removed when it stops, and a restarted host reclaims scratch left by crashed hosts at the same root.
+Scratch left at the previous defaults under the system temporary directory or the wash cache's `scratch` directory must be removed separately after the old hosts stop.
+
+The Kubernetes chart's default `HOME=/tmp` places scratch at `/tmp/.cache/wasmcloud/scratch` on its writable `emptyDir` volume,
+so the host can run without root privileges and with a read-only root filesystem.
+For a custom mounted volume, set `scratchRoot` to a private child directory, such as `/scratch/workloads`, rather than the mount root.
+For persistent volumes, retain `runtime.podSecurityContext.fsGroupChangePolicy: OnRootMismatch`
+to avoid recursively adding group permissions to private directories on remount.
+Storage drivers that apply ownership themselves must preserve the scratch root's ownership and private permissions.
+
+### Ingress TLS rotation and client trust
+
+`wash host --tls-reload-interval=30s` reloads the configured serving certificate, key, and optional client CA bundle.
+The minimum interval is `1s`; omitting it reads the files once at startup.
+`wash dev` uses `dev.tls_reload_interval`, and the runtime chart uses `http.tls.reloadInterval` (default `30s`, empty to disable).
+
+A failed serving certificate or key reload logs a warning and keeps the running serving identity.
+**To revoke a client CA, replace the bundle with one that excludes that CA.**
+Deleting the CA file, or replacing it with one that holds no certificates, rejects every client once two reloads in a row see it, until a bundle with certificates loads.
+A malformed CA file is logged as an error and leaves the previous CA trusted until a valid replacement loads or the host stops.
+Client CA and serving certificate/key reloads are independent; each keeps its last valid configuration on failure.
+An unreadable key or invalid replacement certificate chain does not block CA revocation.
+A malformed or unreadable CA bundle does not block serving certificate rotation.
+Removing a trust anchor immediately closes existing connections, including in-flight HTTP/1.1 requests and HTTP/2 streams.
+Adding trust anchors, reordering a bundle, or refreshing the same anchors preserves existing connections.
+Serving certificate rotation alone affects new connections.
+At startup, a missing or empty CA file stops the host.
+
+By default, the host removes the `X-Workload-Id` header unless the listener verified the peer's client certificate.
+Rust embedders can configure the gateway trust check and protect additional routing headers through [the runtime ingress builder](crates/wash-runtime/README.md#http-ingress-tls).
+Requests between co-located workloads (local routing) always lose those headers.
+The runtime gateway connects to hosts over plain HTTP, so workloads behind it do not receive the header today.
 
 ### Shell completion
 
@@ -262,6 +317,9 @@ For Go components (operator, gateway), see their respective `README.md` files an
 
 See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for code conventions, error handling expectations, and the PR process.
 
+AI-assisted contributions are welcome under the [AI-assisted contributions policy](./CONTRIBUTING.md#ai-assisted-contributions).
+Coding agents follow [`AGENTS.md`](./AGENTS.md).
+
 ## Releases
 
 Releases ship every two weeks: each Tuesday at 16:00 UTC on the train's cycle, the next `vX.Y.Z` is cut from `main` automatically. Anything merged before the train leaves ships in that release. See [`RELEASE_RUNBOOK.md`](./RELEASE_RUNBOOK.md) for the full cadence and procedure.
@@ -271,6 +329,7 @@ Releases ship every two weeks: each Tuesday at 16:00 UTC on the train's cycle, t
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — the parts of wasmCloud, its actors, and what happens when a workload runs
 - [`API.md`](./API.md) — the external interfaces and where each is defined
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — how to contribute, code style, and PR conventions
+- [`AGENTS.md`](./AGENTS.md) — instructions for coding agents
 - [`CONTRIBUTION_LADDER.md`](./CONTRIBUTION_LADDER.md) — contributor → maintainer progression
 - [`GOVERNANCE.md`](./GOVERNANCE.md) — project governance and decision-making
 - [`MAINTAINERS.md`](./MAINTAINERS.md) — current maintainers by area
@@ -289,7 +348,7 @@ Releases ship every two weeks: each Tuesday at 16:00 UTC on the train's cycle, t
 ## Further reading
 
 - [WebAssembly Component Model](https://component-model.bytecodealliance.org/)
-- [WASI Preview 2](https://github.com/WebAssembly/WASI/blob/main/docs/Preview2.md)
+- [WASI Preview 2](https://github.com/WebAssembly/WASI/blob/wasi-0.2/docs/Preview2.md)
 - [Wasmtime](https://wasmtime.dev/)
 - [NATS](https://nats.io/)
 
