@@ -36,7 +36,7 @@ Kept on the new base, because upstream has no equivalent:
 - System subjects through normal host grants, with one time reply grants limited to the server's own `$SYS._INBOX.` inboxes.
 - Deterministic HTTP ingress shutdown.
 - `HostCommand::handle_with_plugins` and `ClusterHostBuilder::with_plugin(Arc<dyn HostPlugin>)`.
-- The `fork-release` workflow and repository guards on upstream publishing workflows. `k6bench` and `gpubench` are new to the guarded set, because they need upstream's runners.
+- The `fork-release` workflow and repository guards on upstream publishing workflows. `k6bench` and `gpubench` are new to the guarded set, because they need upstream's runners. `scorecard` is new too, because it publishes its result to the public OpenSSF service.
 
 ## Guest telemetry
 
