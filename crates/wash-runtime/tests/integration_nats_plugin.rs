@@ -24,7 +24,7 @@ use tokio::time::timeout;
 use wash_runtime::{
     engine::Engine,
     host::{HostApi, HostBuilder},
-    plugin::wasmcloud_nats::{PLUGIN_NATS_ID, WasmcloudNats},
+    plugin::wasmcloud_nats::{PLUGIN_NATS_ID, WasmcloudNats, synchronize},
     plugin::{PluginBindingSet, PluginBindings, WorkloadConfigPolicy},
     types::{Component, LocalResources, Workload, WorkloadStartRequest, WorkloadState},
     wit::WitInterface,
@@ -325,13 +325,25 @@ async fn start_host() -> Result<impl HostApi> {
 
 /// A host that declares its own bindings, the way `wash host` does.
 async fn start_host_with(declared: PluginBindingSet) -> Result<impl HostApi> {
+    start_host_around(
+        Arc::new(WasmcloudNats::new().with_lattice_prefixes(vec![
+            "runtime.host.".to_string(),
+            "runtime.operator.".to_string(),
+        ])),
+        declared,
+    )
+    .await
+}
+
+/// As [`start_host_with`], around a plugin the test keeps a handle on.
+async fn start_host_around(
+    nats: Arc<WasmcloudNats>,
+    declared: PluginBindingSet,
+) -> Result<impl HostApi> {
     let engine = Engine::builder().build()?;
     let host = HostBuilder::new()
         .with_engine(engine)
-        .with_plugin(Arc::new(WasmcloudNats::new().with_lattice_prefixes(vec![
-            "runtime.host.".to_string(),
-            "runtime.operator.".to_string(),
-        ])))?
+        .with_plugin(nats)?
         .with_plugin_bindings(PluginBindings::new().with_plugin(declared))
         .build()?;
     host.start().await.context("failed to start host")
@@ -3707,6 +3719,71 @@ async fn a_recreated_kv_bucket_replays_early_writes_during_consumer_recovery() -
     .await?;
     proxy.abort();
     let _ = proxy.await;
+    Ok(())
+}
+
+/// Waiting on two workloads together covers a delivery one of them causes in
+/// the other, so everything the chain publishes is there once the wait returns.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn waiting_for_idle_follows_messages_between_workloads() -> Result<()> {
+    const MESSAGES: usize = 20;
+
+    let harness = start_nats().await?;
+    let nats = Arc::new(WasmcloudNats::new());
+    let host = start_host_around(
+        Arc::clone(&nats),
+        PluginBindingSet::new(PLUGIN_NATS_ID).with_workload_config(WorkloadConfigPolicy::Allow),
+    )
+    .await?;
+    for (workload, subscription) in [("wl-first", "chain.first"), ("wl-second", "chain.second")] {
+        let response = host
+            .workload_start(workload_request(
+                workload,
+                nats_async_interface(&[
+                    ("servers", &harness.nats_url),
+                    ("subject-allow", "chain.>,test.results"),
+                    ("core-subscriptions", subscription),
+                ]),
+            ))
+            .await?;
+        anyhow::ensure!(
+            response.workload_status.workload_state == WorkloadState::Running,
+            "{:?}",
+            response.workload_status
+        );
+    }
+
+    let mut results = harness.client.subscribe("test.results").await?;
+    // The handler answers on `reply-to`, so the first workload's answer is the
+    // second one's delivery, and only the second reports a result.
+    for n in 0..MESSAGES {
+        harness
+            .client
+            .publish_with_reply("chain.first", "chain.second", n.to_string().into())
+            .await?;
+    }
+    synchronize(&harness.client).await?;
+    timeout(
+        Duration::from_secs(30),
+        nats.wait_core_idle(&["wl-first", "wl-second"]),
+    )
+    .await
+    .context("the workloads never became idle")??;
+    synchronize(&harness.client).await?;
+
+    let mut received = 0;
+    while let Some(Some(result)) = futures::FutureExt::now_or_never(results.next()) {
+        assert!(
+            result.payload.starts_with(b"echo:echo:"),
+            "{:?}",
+            result.payload
+        );
+        received += 1;
+    }
+    assert_eq!(received, MESSAGES);
+
+    assert!(nats.wait_core_idle(&["wl-first", "absent"]).await.is_err());
     Ok(())
 }
 

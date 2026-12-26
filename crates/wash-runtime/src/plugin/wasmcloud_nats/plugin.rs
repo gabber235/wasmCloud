@@ -151,30 +151,46 @@ impl WasmcloudNats {
         self
     }
 
-    /// Waits for queued and executing Core NATS deliveries to finish.
+    /// Waits until the Core NATS deliveries of all `workload_ids`, queued and
+    /// executing, have finished.
+    ///
+    /// Workloads that message each other must be named together: a delivery to
+    /// one can cause a delivery to another that already looked idle.
     ///
     /// Callers must stop producing input and synchronize their clients first. The caller
     /// owns the timeout. This does not wait for JetStream or KV delivery loops.
-    pub async fn wait_core_idle(&self, workload_id: &str) -> anyhow::Result<()> {
-        let connections = self.connections.bindings_for(workload_id).await;
-        anyhow::ensure!(!connections.is_empty(), "no NATS workload connections");
+    ///
+    /// # Errors
+    ///
+    /// When one of the workloads has no NATS connection, or a connection or
+    /// subscription ends while waiting.
+    pub async fn wait_core_idle(&self, workload_ids: &[&str]) -> anyhow::Result<()> {
+        let mut connections = Vec::new();
+        for workload_id in workload_ids {
+            let bound = self.connections.bindings_for(workload_id).await;
+            anyhow::ensure!(
+                !bound.is_empty(),
+                "workload `{workload_id}` has no NATS connections"
+            );
+            connections.extend(bound.into_values());
+        }
         loop {
             let generations: Vec<_> = connections
-                .values()
+                .iter()
                 .map(|c| c.activity.generation())
                 .collect();
             // First settle every producer connection, then every consumer connection.
             // A message can cross connections while the first round is in progress.
             for _ in 0..2 {
-                for conn in connections.values() {
+                for conn in &connections {
                     super::synchronize(&conn.client).await?;
                 }
             }
-            for conn in connections.values() {
+            for conn in &connections {
                 conn.activity.fence().await?;
             }
             if connections
-                .values()
+                .iter()
                 .zip(generations)
                 .all(|(c, g)| c.activity.generation() == g)
             {
