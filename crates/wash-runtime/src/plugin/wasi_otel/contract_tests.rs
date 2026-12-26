@@ -218,7 +218,8 @@ fn component(id: &str, name: &str, workload: &str, namespace: &str) -> WorkloadC
         format!("{name}-rollout"),
         namespace,
         name,
-        wasmtime::component::Component::new(&engine, "(component)").unwrap(),
+        wasmtime::component::Component::new(&engine, wat::parse_str("(component)").unwrap())
+            .unwrap(),
         wasmtime::component::Linker::new(&engine),
         Vec::new(),
         crate::types::LocalResources::default(),
