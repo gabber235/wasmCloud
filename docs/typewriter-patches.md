@@ -1,50 +1,57 @@
-# Typewriter patches on wasmCloud 2.12.2
+# Typewriter patches on wasmCloud 2.14.0
 
-Base: upstream `v2.12.2`, commit `a8da8ac34`.
-Previous published fork: tag `typewriter-v2.10.3-1` (base `v2.10.3`, commit `548bb21b6`).
+Base: upstream `v2.14.0`, commit `d1ffd08c4`.
+Previous published fork: tag `typewriter-v2.12.2-1` (base `v2.12.2`, commit `a8da8ac34`).
 
-The fork provides native `wasmcloud:nats@0.1.3` and accepts compatible `0.1.0` imports through upstream interface matching. Typewriter components import Core NATS and JetStream and export `core-handler`.
+The fork provides native `wasmcloud:nats@0.1.4`, upstream's interface without additions, and accepts compatible `0.1.0` imports through upstream interface matching. Typewriter components import Core NATS and JetStream and export `core-handler`.
 
-The carry is a merge of `v2.12.2` into the previous fork followed by focused commits, the same method as the 2.9 and 2.10.3 carries.
+The carry is a merge of `v2.14.0` into the previous fork followed by focused commits, the same method as the earlier carries.
 
-## Disposition of the 2.10.3 patches
+## Disposition of the 2.12.2 patches
 
-Dropped, upstream now provides the guarantee:
+Dropped, because nothing forces it any more:
 
-- OpenTelemetry `0.32` and tracing OpenTelemetry `0.33` pin. Upstream moved to OpenTelemetry `0.32`, SDK `0.32.1` and tracing OpenTelemetry `0.33`. `Cargo.toml` and `Cargo.lock` are upstream's.
-- Security dependency bumps (Wasmtime `48.0.6`, rustls `0.23.46`, quinn-proto `0.11.19`). Upstream locks Wasmtime `48.0.8`, rustls `0.23.46` and quinn-proto `0.11.19`.
-- Host NATS credentials file support. Upstream `washlet::NatsAuth` reads credentials, nkey seeds, tokens and passwords from files and rereads them on reconnect. The flags keep their names (`--scheduler-nats-creds`, `--data-nats-creds`); the environment variables are now upstream's `WASH_SCHEDULER_NATS_CREDS` and `WASH_DATA_NATS_CREDS`.
-- Strict configured service name (`0d5784c31`). Upstream `default_service_name` treats `unknown_service` and `unknown_service:<executable>` as unnamed, so a deployment that sets `OTEL_SERVICE_NAME`, or `OTEL_RESOURCE_ATTRIBUTES` without `service.name`, keeps the name it configured.
+- Per entry NATS configuration (`BindingSchema::and_entry_owned_keys`). It existed only so that one workload could hold several NATS components, each with its own subscriptions. Deployed workloads hold one component each. Run a composed scenario as one workload per component on the same host, which is also how it is deployed. `PluginBindingSet::apply_resolved` has upstream's signature again.
+- Component log sinks (`TracingLogger::with_sink`, `LogSink`, `LogRecord`). No Typewriter component imports `wasi:logging`, so the sink never received anything. Upstream's logger emits each guest event through `tracing` with the workload's name, namespace and component id, which a subscriber layer can read.
 
-Rewritten smaller:
+Dropped, because upstream or the OpenTelemetry SDK already does it:
 
-- Deterministic HTTP ingress shutdown. Rebuilt on upstream `ConnectionLimit::drained`. The fork's connection `JoinSet` and stored server result are gone. See [Ingress shutdown](#ingress-shutdown).
+- The fork's own attribute, timestamp and id decoding for spans. Upstream's `wasi_otel/convert.rs` and `value.rs` decode them. An attribute the host cannot represent, or an end before the start, no longer costs the whole span. Only a span without a valid trace or span id is dropped.
+- One thread and submission queue per component for spans. The SDK's `BatchSpanProcessor` owns a thread and a bounded queue of its own.
+- The separate P3 HTTP exchange in `http_p3.rs`. Service and component requests share one exchange in `trigger_service/http.rs`.
+- The fixed Rust version in `fork-release`. It is read from `rust-toolchain.toml`.
 
-Kept on the new base:
+Rewritten on upstream's design:
 
-- Exact guest span conversion, now with upstream's guest log levels, quieter per call logging, cumulative metric deduplication and overflow safe log timestamps. Upstream's guest id generator (`wasi_otel/ids.rs`) is deleted. See [Guest telemetry](#guest-telemetry).
-- Per component resource identity, injectable span processors (`WasiOtelConfig::span_processor_factory`) and component log sinks.
-- Guest task bound invocation trace context. `GuestJob` and the upstream `GuestTask` carry the invocation span; native NATS deliveries and P3 HTTP requests register it against the Wasmtime guest task.
+- Exact guest spans, now one small conversion from upstream's decoded parts to the SDK's `SpanData`. Upstream still rebuilds each span through a host tracer with a substituted id generator (`wasi_otel/ids.rs`), which loses event timestamps, dropped counts, the guest scope, trace state and unsampled spans. The fork deletes that tracer and generator. See [Guest telemetry](#guest-telemetry).
+- Per component resource identity and injectable span processors, now one processor per component in upstream's `WorkloadTracker`. See [Guest telemetry](#guest-telemetry).
+- Guest task bound trace context for HTTP, now registered inside upstream's shared exchange, including its lent replies and its trap answers.
+- `Host::stop` after an HTTP stop error. It releases the workload credentials as well as stopping every plugin. See [Ingress shutdown](#ingress-shutdown).
+
+Kept on the new base, because upstream has no equivalent:
+
 - W3C trace context over NATS headers and outbound HTTP.
-- Per entry NATS configuration, merged with upstream's `Key::identity` and retyped for `wit::Config`.
-- Broker synchronization, `WasmcloudNats::wait_core_idle` and activity generations.
+- Guest task bound trace context for native NATS deliveries.
+- Broker synchronization, `WasmcloudNats::wait_core_idle` and activity generations. The wait now takes every workload of a scenario.
 - System subjects through normal host grants, with one time reply grants limited to the server's own `$SYS._INBOX.` inboxes.
+- Deterministic HTTP ingress shutdown.
 - `HostCommand::handle_with_plugins` and `ClusterHostBuilder::with_plugin(Arc<dyn HostPlugin>)`.
-- The `fork-release` workflow and repository guards on upstream publishing workflows.
+- The `fork-release` workflow and repository guards on upstream publishing workflows. `k6bench` and `gpubench` are new to the guarded set, because they need upstream's runners.
 
 ## Guest telemetry
 
-Guest spans reach the component's span processor as the guest reported them: trace, span and parent ids, trace state, event timestamps, dropped counts, instrumentation scope and typed attribute values. Upstream still rebuilds each span through a host tracer with a substituted id generator, which loses event timestamps, dropped counts, the guest scope and trace state.
+Guest spans reach the component's span processor as the guest reported them: trace, span and parent ids, trace state, event timestamps, dropped counts, instrumentation scope and typed attribute values. An empty, invalid or all zero parent id makes a root span. Logs and metrics are upstream's. The fork differs from upstream in four more ways:
 
-An empty or all zero parent span id now makes a root span, as upstream treats it. The previous fork rejected an all zero parent and dropped the span. This only exports spans that were dropped before.
+- **Resource.** A component's spans carry the environment's resource attributes under the component's own identity: `service.name`, `service.namespace`, `service.instance.id`, `wasmcloud.workload.name`, `wasmcloud.component.name` and `wasmcloud.component.id`. `service.name` is the component's name unless `WasiOtelConfig::service_name` is set. `OTEL_SERVICE_NAME` names the host and does not rename a component's spans. Logs and metrics use upstream's resource, so there it does apply.
+- **Processor.** `WasiOtelConfig::span_processor_factory` replaces the OTLP exporter. Each component has its own processor, which is flushed and shut down when its workload unbinds, within the plugin stop budget. Processors of a workload share that budget and do not wait for each other. A span that ends after unbind is dropped.
+- **Unsampled spans.** A span whose sampled flag is clear is handed to the processor, and the default batch processor exports it. An injected processor that filters on the flag, such as `SimpleSpanProcessor`, still drops it.
+- **Remote parents.** A parent counts as remote only when it is the host span that called the guest, so a trace view keeps the guest's own spans local.
 
-Logs and metrics use upstream's conversion. Guest warn and error records log at warn and error on the host; lower severities log at debug. Cumulative guest sums add only their growth per guest instance, bounded per instance by series count and bytes.
-
-The fork hands guest spans whose sampled flag is clear to the component's span processor, as it did on 2.10.3, and the default batch processor exports them. Upstream drops them through its host tracer's sampler. An injected processor that filters on the sampled flag, such as `SimpleSpanProcessor`, still drops them.
+`outer-span-context` returns the host span that called the current guest task. Concurrent tasks in one store each see their own.
 
 ## Ingress shutdown
 
-`HostHandler::stop` on `Ingress` ends the accept loop, tells every established connection to finish the request it is serving and close, waits for `ConnectionLimit::drained`, then releases the routing tables, and only then returns. A caller that awaited it knows the listener is closed and every routed workload is let go. A drain still open at the end of `WASH_INGRESS_DRAIN_TIMEOUT_SECS` releases the routes anyway and returns an error. `Host::stop` still stops every plugin after an HTTP stop error and returns that error.
+`HostHandler::stop` on `Ingress` ends the accept loop, tells every established connection to finish the request it is serving and close, waits for `ConnectionLimit::drained`, then releases the routing tables, and only then returns. A caller that awaited it knows the listener is closed and every routed workload is let go. A drain still open at the end of `WASH_INGRESS_DRAIN_TIMEOUT_SECS` releases the routes anyway and returns an error. `Host::stop` revokes the workload credentials before the HTTP stop. After an HTTP stop error it still releases those credentials, stops every plugin, and then returns that error.
 
 Upstream instead releases the routes from a detached task after the drain and keeps serving new requests on established connections while it drains, so a fronting proxy does not see a withdrawn route. The fork closes established connections gracefully instead, as it did on 2.10.3, because embedded hosts in Typewriter's component tests must stop within a bounded time while clients keep idle connections open.
 
@@ -54,21 +61,17 @@ System subjects follow normal host subject grants. There is no reserved `$SYS` p
 
 A one time reply grant covers a system subject only under `$SYS._INBOX.`, where nats-server puts the reply inbox of a request it sends itself, such as an auth callout. The requester picks the `reply-to`, so without this limit a requester could aim a responder at `$SYS.REQ.SERVER.PING` or any other system request. The server's other reply subject, `$SYS._INBOX_.<server id>`, answers account connection counts between servers and stays reachable only through a host grant.
 
-## Interface entry configuration
-
-Component selectors and subscription lists belong to their individual interface entries. Upstream folds them into one connection configuration, which rejects composed workloads or copies a subscription onto the wrong handler. The binding schema preserves entry settings while resolving connections, credentials, grants and other shared settings once per binding. Host ownership checks still apply to entry settings.
-
 ## Concurrent trace ownership
 
 The Wasmtime scheduler executes guest code outside the future awaiting its result. Instrumenting that future alone loses the context at host imports. Each native NATS delivery and P3 HTTP request registers its ingress span against the guest task ID; the OpenTelemetry boundary resolves the nearest registered caller through the async call stack. An owned registration removes the context on completion, failure, or cancellation. Concurrent calls share a store without sharing trace identity.
 
-Core NATS publish and request, and JetStream publish, open a producer span and inject its context into the message headers. The operations new in `0.1.3` (direct gets, subject purge, message delete, stream creation time, KV create with TTL and delete by revision) send no guest message and carry no headers, so they get no producer span.
+Core NATS publish and request, and JetStream publish, open a producer span and inject its context into the message headers. The JetStream and KV administration operations of `0.1.3` and `0.1.4` send no guest message and carry no headers, so they get no producer span.
 
 ## Completion contract
 
 `wasmcloud_nats::synchronize` waits for a broker round trip on the client's own inbox. `Client::flush` alone only flushes the client buffer.
 
-`WasmcloudNats::wait_core_idle` covers queued and executing Core NATS handlers. Callers stop injecting input and synchronize their input connection first. Two rounds synchronize producer and consumer connections, reader fences drain already received messages, and activity generations detect work completed or started during observation. The caller owns the overall timeout. This does not claim completion of JetStream consumers, KV watches, timers, or unrelated background tasks.
+`WasmcloudNats::wait_core_idle` covers queued and executing Core NATS handlers of all the workloads it is given. Workloads that message each other must be given together, because a delivery to one can cause a delivery to another that already looked idle. Callers stop injecting input and synchronize their input connection first. Two rounds synchronize producer and consumer connections, reader fences drain already received messages, and activity generations detect work completed or started during observation. The caller owns the overall timeout. This does not claim completion of JetStream consumers, KV watches, timers, or unrelated background tasks.
 
 ## Custom host
 
@@ -82,7 +85,7 @@ Publish host and component images before changing their GitOps references. Local
 
 ## Fork binaries
 
-Run the `fork-release` GitHub Actions workflow on `main` with a new tag such as `typewriter-v2.12.2-1`. The upstream version must match the workspace version, and the final integer identifies the fork revision. Existing tags and releases cannot be replaced by this workflow.
+Run the `fork-release` GitHub Actions workflow on `main` with a new tag such as `typewriter-v2.14.0-1`. The upstream version must match the workspace version, and the final integer identifies the fork revision. The workflow takes its Rust version from `rust-toolchain.toml`. Existing tags and releases cannot be replaced by this workflow.
 
 The workflow builds macOS arm64 and Linux arm64 and amd64 binaries with the default Cargo features. Linux targets glibc 2.17, and each Linux binary is run in a stock Debian Bookworm container as a glibc compatibility check. CLI and runtime tests, ingress lifetime tests, and NATS routing tests must pass before publication.
 
