@@ -43,6 +43,7 @@ permissions: {}
 jobs:
   matrix:
     name: build matrix
+    if: github.repository == 'wasmCloud/wasmCloud'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
