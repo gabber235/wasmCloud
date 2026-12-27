@@ -124,13 +124,15 @@ async fn start_msg_sleeper(
             "subscriptions".to_string(),
             subject.to_string(),
         )]),
-        name: None,
+        ..Default::default()
     });
 
     let workload_id = uuid::Uuid::new_v4().to_string();
     host.workload_start(WorkloadStartRequest {
         workload_id: workload_id.clone(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host_header.to_string(),
             annotations: HashMap::new(),

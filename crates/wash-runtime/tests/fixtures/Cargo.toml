@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     # P2 fixtures (wasm32-wasip2)
     "p2-udp-progress",
+    "svc-tcp-echo-p2",
     "structured-plugin",
     "structured-caller",
     "http-handler-p2",
@@ -15,6 +16,8 @@ members = [
     "messaging-handler",
     "nats-async-handler-p3",
     "nats-implements-p3",
+    "nats-kv-admin-labeled-p3",
+    "nats-legacy-v013-p3",
     "messaging-echo",
     "messaging-echo-p3",
     "messaging-sleeper-p3",
@@ -29,8 +32,10 @@ members = [
     "config-caller",
     "config-callee",
     "http-allowed-hosts",
+    "http-internal-fetch",
     "http-egress-pool",
     "http-ip-name-lookup",
+    "broker-managed-p2",
     "keyvalue-counter",
     "keyvalue-implements",
     "feeds-callee-a",
@@ -41,6 +46,8 @@ members = [
     # P3 fixtures (wasm32-wasip1 + reactor adapter)
     "command-p3",
     "http-handler-p3",
+    "broker-client-p3",
+    "broker-slow-p3",
     "http-local-caller-p3",
     "http-memory-grow",
     "http-ip-name-lookup-p3",
@@ -48,6 +55,11 @@ members = [
     "cli-service-p3",
     "socket-test-p3",
     "tls-echo-client-p3",
+    "tls-echo-plugin-p3",
+    "tls-plugin-p3",
+    "tls-plugin-caller-p3",
+    "delegated-plugin-caller-p3",
+    "socket-echo-plugin",
     "inter-component-call-p3-caller",
     "inter-component-call-p3-callee",
     "stream-producer-p3",
@@ -72,6 +84,9 @@ members = [
     "svc-tcp-echo",
     "http-loopback-gateway",
     "svc-no-run",
+    "cli-run-caller",
+    "cli-run-plugin",
+    "cli-run-plugin-caller",
     "http-sleeper",
     "msg-counter",
     "bridge-backend",
@@ -95,14 +110,17 @@ members = [
     "dispatch-target",
 ]
 
+# Optimize guest code for size, as the component templates do.
+[profile.release]
+lto = true
+opt-level = "s"
+
 [workspace.dependencies]
 anyhow = "1.0"
 bytemuck = "1.24.0"
-flume = { version = "0.11.1", features = ["spin"] }
 futures = { version = "0.3", default-features = false }
 sysinfo = "0.37.2"
 tokio = { version = "1", default-features = false, features = ["sync", "macros", "io-util", "rt", "time"] }
 wstd = "0.6"
 wasmcloud-component = "0.2.0"
-wgpu = { git = "https://github.com/wasi-gfx/wgpu.git", rev = "898122bf2cace048e63f065181a86459edb28205", default-features = false, features = ["wasi", "wgsl"] }
 wit-bindgen = "0.60.0"

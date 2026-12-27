@@ -35,10 +35,15 @@ Wed–Thu as a buffer for any same-week follow-up patch.
    only workspace member entries change), and bumps `appVersion` in
    `charts/runtime-operator/Chart.yaml`. It then moves the
    [VEX assessments](vex/README.md) to the new version and lists them in the PR body.
+   The prepared changes are saved as an immutable artifact before a separate job runs
+   `cargo publish --dry-run --allow-dirty --locked` for both crates.
+   That verification job has only `contents: read`, no persisted Git credentials, no OIDC,
+   and no cache; dependency build scripts and proc macros execute there.
+   Only after verification succeeds does a fresh runner obtain the Octo STS token,
+   apply the original prepared changes, and push the release branch.
 3. A PR labeled `release-train` is opened; the job enables **rebase auto-merge** (not squash —
    see [Why rebase merge](#why-rebase-merge)) and watches the PR's required checks. If checks
-   fail, the job fails loudly with a stage-tagged Slack message to `#release-bot` so a human
-   can fix forward the same day.
+   fail, the job fails so a human can fix forward the same day.
 4. The job then waits for the PR to actually merge. Once merged, the merge commit's subject is
    exactly `release: vX.Y.Z` (rebase preserves the branch's commit subject; no `(#NNN)`
    PR ref is appended). That subject is what `wash.yml`'s `canary-binaries` job keys off to run
@@ -59,6 +64,12 @@ Wed–Thu as a buffer for any same-week follow-up patch.
      (OCI image tags are bare semver, no `v` prefix — that is the convention `docker pull`
      users expect). Same manifest digest, no rebuild — the bytes that passed canary CI are
      the bytes users pull.
+     Promotion reads the digest records uploaded by successful canary runs on
+     that SHA and checks existing release tags against those records on retries.
+     The records are retained for 90 days. Missing records or a mismatched tag
+     fail promotion, including during manual recovery.
+     Recovery uses the image policy from the workflow revision, even when the
+     release commit predates that policy.
    - **Re-attests** each promoted manifest digest (Sigstore-signed via Fulcio).
    - **Downloads** the canary-binaries artifacts from the wash.yml run that built them, attests
      them, and (after pushing the tag) creates the GitHub Release with those exact binaries.
@@ -71,9 +82,10 @@ Wed–Thu as a buffer for any same-week follow-up patch.
    matching OCI release exists), then creates the GitHub Release with the promoted binaries,
    then dispatches Homebrew and runs winget update inline. All sequenced after canary
    validation.
-7. The tag push triggers the remaining tag-listening workflow: `charts.yml`'s release job
-   repackages the chart at `vX.Y.Z` (charts are templated and deterministic, so rebuild is
-   acceptable here).
+7. The tag push triggers the remaining tag-listening workflows: `wash-runtime.yml` publishes the
+   `wash-runtime` and `wash` crates to crates.io (idempotent on re-run: an already-published version is skipped), and
+   `charts.yml`'s release job repackages the chart at `vX.Y.Z` (charts are templated and
+   deterministic, so rebuild is acceptable here).
 
 ### Private fuzzing
 
@@ -115,8 +127,8 @@ release-train PRs. The train will:
 Maintainers should treat release-train PRs as a normal review item: read the diff (only
 `Cargo.toml`, `Cargo.lock`, `Chart.yaml`, and `vex/wasmcloud.openvex.json` should change),
 confirm the version bump matches expectations, confirm each carried VEX statement still holds
-(see [Release SBOMs](#release-sboms)), approve. If the PR sits unapproved past the 2h timeout, the train fails with a
-Slack page; resolve and re-dispatch.
+(see [Release SBOMs](#release-sboms)), approve. If the PR sits unapproved past the 2h timeout, the train fails;
+resolve and re-dispatch.
 
 ### Bumping minor or major
 
@@ -166,6 +178,7 @@ matrix binary build and is what `release-tag.yml` looks for to identify a releas
      git tag -s runtime-operator/vX.Y.Z <MERGE_SHA> -m "Release runtime-operator/vX.Y.Z"
      git push origin vX.Y.Z runtime-operator/vX.Y.Z
      ```
+     Only an organization administrator can push this break-glass tag.
      Local signing uses the maintainer's OIDC identity. Publish the expected identity and
      issuer through a trusted project channel, and document this exception in the release
      notes so users can verify it with the flags in [Verifying release tags](#verifying-release-tags).
@@ -175,7 +188,8 @@ matrix binary build and is what `release-tag.yml` looks for to identify a releas
      create vX.Y.Z artifacts/*/* --target <MERGE_SHA> --generate-notes`).
    - Dispatch the Homebrew tap update and run winget-releaser as documented in
      `release-tag.yml`.
-5. `charts.yml` repackages and pushes the chart on the `vX.Y.Z` tag push.
+5. On the `vX.Y.Z` tag push, `wash-runtime.yml` publishes the `wash-runtime` and `wash` crates
+   (each skipped if already published) and `charts.yml` repackages and pushes the chart.
 
 Do not bypass canary validation in step 3 — promoting a digest that hasn't passed canary defeats the
 "tested what we're publishing" guarantee.
@@ -186,15 +200,46 @@ OCI image tags use bare semver (`X.Y.Z`); the git tag, GitHub Release, and Go mo
 
 | Component | What gets published on `vX.Y.Z` |
 |-----------|---------------------------------|
-| `wash` (CLI) | Cross-platform binaries with SLSA provenance, GitHub Release, `ghcr.io/wasmcloud/wash:X.Y.Z` (plus `:X.Y.Z-all-features`), Homebrew tap update, winget |
+| `wash` (CLI) | Cross-platform binaries with SLSA provenance, GitHub Release, `ghcr.io/wasmcloud/wash:X.Y.Z` (plus `:X.Y.Z-all-features`), Homebrew tap update, winget, [crates.io](https://crates.io/crates/wash) `X.Y.Z` (`cargo install wash`) |
 | `runtime-gateway` | `ghcr.io/wasmcloud/runtime-gateway:X.Y.Z` |
 | `runtime-operator` | `ghcr.io/wasmcloud/runtime-operator:X.Y.Z`, Go module tag `runtime-operator/vX.Y.Z` |
 | Helm chart | `ghcr.io/wasmcloud/charts/runtime-operator:X.Y.Z` |
+| `wash-runtime` (library crate) | [crates.io](https://crates.io/crates/wash-runtime) `X.Y.Z` |
 
-All four ship from a single `vX.Y.Z` tag and are co-versioned. `wash-runtime` is co-versioned
-with the workspace (it ships inside the `wash` binary and the runtime-gateway / runtime-operator
-images) but is not currently published as a standalone crate on crates.io — see
-`crates/wash-runtime/Cargo.toml` for the reason.
+All five ship from a single `vX.Y.Z` tag and are co-versioned.
+
+### crates.io trusted publishing
+
+`wash-runtime.yml` publishes `wash-runtime` and then `wash` with crates.io trusted publishing: the job exchanges its GitHub OIDC
+token for a short-lived crates.io token through `rust-lang/crates-io-auth-action`, so no registry
+token is stored in the repo. Each crate has a trusted publisher on crates.io configured for
+repository `wasmCloud/wasmCloud`, workflow `wash-runtime.yml`, environment `release`.
+Renaming the workflow file or the environment breaks publishing until the crates.io configuration is updated to match.
+`wash` pins `wash-runtime` to the exact release version in the root `Cargo.toml`;
+the train bumps that pin together with the workspace version.
+
+The tag workflow first runs `cargo package --locked -p wash-runtime -p wash` on a read-only runner without OIDC or a cache.
+After it succeeds, the publish job checks out the same tag on a fresh runner and runs `cargo publish --no-verify --locked` in dependency order.
+It repackages from source rather than accepting files from the runner that executed dependency code.
+Only the publish job enters the `release` environment and can request an OIDC token.
+
+These repository settings are part of the publishing trust boundary and must remain configured:
+
+- The [release tag creation ruleset](https://github.com/wasmCloud/wasmCloud/rules/28489429) restricts creation of `v*` tags.
+  Only the Octo STS app (app ID `801323`) and organization administrators for break-glass recovery can bypass creation restrictions.
+  GitHub grants this bypass to the app, not an individual Octo STS trust policy;
+  other identities using the same app also depend on the environment approval below.
+  The separate [release tags ruleset](https://github.com/wasmCloud/wasmCloud/rules/15801902) blocks updates, deletion, and force pushes,
+  with only organization administrators allowed to bypass it.
+  Keeping these rules separate prevents the app's creation bypass from allowing existing tags to be changed.
+- The [release environment](https://github.com/wasmCloud/wasmCloud/settings/environments) allows only `v*` tags,
+  requires approval from `wash-maintainers`, prevents self-review, and disables administrator bypass.
+  Before approving, confirm that the tag was created by a successful `release-tag.yml` run on `main`
+  and points to its validated release commit.
+  For documented [manual recovery](#if-the-train-is-offline), verify the validated commit and the maintainer's expected signing identity instead.
+
+Version, ancestry, or signature checks in a tag-triggered workflow cannot replace these settings:
+a writer who can create a tag on an arbitrary commit also controls that commit's workflow file.
 
 ## Canary builds
 
@@ -228,6 +273,11 @@ The release flow is designed so that **the bytes users pull are the bytes that p
 - **Helm chart.** Repackaged from source at the tag (`charts.yml`'s `release` job). Charts are
   deterministic templates; rebuild risk is low. (If we want bit-identical charts we'd add an
   ORAS-based retag step here, but it's not strictly necessary for safety.)
+- **wash-runtime and wash crates.** Published from source at the tag (`wash-runtime.yml`), gated on the tag
+  version matching the workspace version. The train bumps that version and canary CI validates it
+  before the tag is pushed, and `release-train.yml` runs `cargo publish --dry-run` on the bump, so
+  the published crates match what was tested. `cargo install wash` builds from source, so its
+  binary is not the attested release binary.
 
 ### Image attestations
 
@@ -254,10 +304,12 @@ otherwise. When a dependency update fixes an advisory and its `.cargo/audit.toml
 removed, the train records the statement as `fixed` for the new release. It cannot tell whether
 the code paths or build features behind a `not_affected` conclusion changed, so approving the
 release PR confirms each statement listed in its body still holds. Between releases,
-`check-vex.mjs` warns on any PR that moves an assessed dependency; reassess it then. `release-tag.yml` checks and stages
-[`vex/wasmcloud.openvex.json`](vex/wasmcloud.openvex.json) before image promotion, attests it with
-`actions/attest`, and attaches it and `wasmcloud.openvex.sigstore.json` to every GitHub Release
-alongside the SBOMs. Release tags and assets retain past assessments.
+`check-vex.mjs` warns on any PR that moves an assessed dependency; reassess it then. `release-tag.yml` checks
+[`vex/wasmcloud.openvex.json`](vex/wasmcloud.openvex.json) before image promotion,
+and stages a copy that also names each wash image by the index and platform digests it scanned,
+since scanners match an image by digest.
+It attests that copy with `actions/attest`, and attaches it and `wasmcloud.openvex.sigstore.json`
+to every GitHub Release alongside the SBOMs. Release tags and assets retain past assessments.
 
 Before promoting anything, `release-tag.yml` scans the downloaded canary binaries and the
 `linux/amd64` and `linux/arm64` manifests of each image it is about to release, using
@@ -327,7 +379,7 @@ it). That means a release commit can land on `main` and *then* fail the matrix b
 this happens:
 
 - `release-tag.yml` will fail at `Wait for canary builds on the merge commit` (stage
-  `wait-for-canary`) and Slack-page `#release-bot`.
+  `wait-for-canary`).
 - The release commit is already on `main`, so `Cargo.toml`/`Cargo.lock`/`Chart.yaml` already
   show the bumped version.
 - **Recovery: fix forward, do not revert.** Open a PR fixing the build issue with subject
@@ -345,8 +397,8 @@ the exact merge commit.
 
 ### Tag immutability
 
-- **Git tags** (`vX.Y.Z`) are protected by the [tag ruleset](#ruleset-release-tags): no force
-  push, no update, no delete. `release-tag.yml` checks `git ls-remote` before pushing and is a
+- **Git tags** (`vX.Y.Z`) have [restricted creation](https://github.com/wasmCloud/wasmCloud/rules/28489429)
+  and a separate [immutability ruleset](https://github.com/wasmCloud/wasmCloud/rules/15801902): no force push, no update, no delete. `release-tag.yml` checks `git ls-remote` before pushing and is a
   no-op if the tag exists.
 - **OCI tags** are not registry-immutable on GHCR, but the workflow contract makes them so:
   only `release-tag.yml` writes `vX.Y.Z`, and the promote step skips if the OCI tag already
@@ -383,7 +435,8 @@ build-once-promote, same immutable tag. The only differences are:
   don't surface it as the project's "latest" release).
 - `homebrew` and `winget` updates are skipped (those distros are for stable users).
 - Everything else publishes: OCI images at `vX.Y.Z-rc.N` (with SLSA attestation), the Helm
-  chart at `vX.Y.Z-rc.N`, and the Go module tag `runtime-operator/vX.Y.Z-rc.N`.
+  chart at `vX.Y.Z-rc.N`, the Go module tag `runtime-operator/vX.Y.Z-rc.N`, and the
+  `wash-runtime` and `wash` crates at `X.Y.Z-rc.N` on crates.io.
 
 ### Cutting an RC
 
@@ -423,7 +476,7 @@ gets its own canary cycle as part of the GA cut.
 ### What the cron does during an RC cycle
 
 If a release commit on main is currently an RC (e.g. `2.1.0-rc.1`) when the Tuesday cron
-fires, `bump=patch` will refuse with a Slack page: "current version is a release candidate;
+fires, `bump=patch` will refuse with the error "current version is a release candidate;
 finalize it by dispatching with version=X.Y.Z, or cut another RC with bump=rc." This is
 intentional — the train won't bury an in-flight RC under a quiet patch. Maintainers should
 respond by either:
@@ -438,5 +491,6 @@ respond by either:
 - [ ] GitHub Release is visible with correct binaries attached
 - [ ] Both release tags pass the signature and identity checks in [Verifying release tags](#verifying-release-tags)
 - [ ] Docker images are available on GHCR
+- [ ] `wash-runtime` and `wash` crates are visible on crates.io ([wash-runtime](https://crates.io/crates/wash-runtime), [wash](https://crates.io/crates/wash))
 - [ ] Homebrew tap updated (check [homebrew-wasmcloud](https://github.com/wasmCloud/homebrew-wasmcloud))
 - [ ] Announce the release in [Slack](https://slack.wasmcloud.com) `#announcements`

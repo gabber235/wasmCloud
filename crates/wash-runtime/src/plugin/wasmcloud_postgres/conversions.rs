@@ -21,14 +21,16 @@ use anyhow::Context as _;
 use bigdecimal::num_traits::Float;
 use bit_vec::BitVec;
 use bytes::{BufMut, BytesMut};
-use chrono::{
-    DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset as _, Timelike,
-    Utc,
-};
 use cidr::IpCidr;
 use geo_types::{LineString, Point, Rect, coord};
 use pg_bigdecimal::PgNumeric;
-use postgres_types::{FromSql, IsNull, Kind, PgLsn, ToSql, Type as PgType, WrongType};
+use postgres_types::{
+    Date as PgDate, FromSql, IsNull, Kind, PgLsn, Timestamp as PgTimestamp, ToSql, Type as PgType,
+    WrongType,
+};
+use time::{
+    Date as TimeDate, Month, OffsetDateTime, PrimitiveDateTime, Time as TimeTime, UtcOffset,
+};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -177,6 +179,315 @@ fn counted_points(
         .collect())
 }
 
+/// Checks that `count` items of at least `min_item_len` bytes each fit in
+/// `available` bytes.
+///
+/// postgres-types makes room for as many `hstore` entries or array elements as
+/// the value says it holds before it reads any of them, so a value that
+/// overstates its count would ask for that much memory up front. A count past
+/// what the value's own bytes could hold is refused here instead, which keeps
+/// the room made later in proportion to the value's length.
+fn check_count(
+    ty: &PgType,
+    what: &str,
+    count: usize,
+    available: usize,
+    min_item_len: usize,
+) -> Result<(), Box<dyn Error + Sync + Send>> {
+    if count > available / min_item_len {
+        return Err(format!(
+            "invalid {ty}, {count} {what} cannot fit in {available} bytes"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `numeric` sign words: positive, negative, not-a-number, and the infinities.
+const NUMERIC_POS: u16 = 0x0000;
+const NUMERIC_NEG: u16 = 0x4000;
+const NUMERIC_NAN: u16 = 0xC000;
+const NUMERIC_PINF: u16 = 0xD000;
+const NUMERIC_NINF: u16 = 0xF000;
+/// The largest display scale PostgreSQL stores.
+const NUMERIC_MAX_DSCALE: u16 = 0x3FFF;
+
+/// A binary `numeric`'s header and its base-10000 digits.
+///
+/// The value is an `i16` digit count, an `i16` weight (the power of 10000 of
+/// the first digit), a `u16` sign and a `u16` display scale, then each digit as
+/// an `i16` from 0 to 9999.
+pub(super) struct NumericParts<'a> {
+    weight: i16,
+    sign: u16,
+    dscale: u16,
+    digits: &'a [u8],
+}
+
+impl<'a> NumericParts<'a> {
+    pub(super) fn parse(ty: &PgType, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        let (header, digits) = raw
+            .split_first_chunk::<8>()
+            .ok_or_else(|| format!("invalid {ty}, no numeric header"))?;
+        let ndigits = i16::from_be_bytes([header[0], header[1]]);
+        let weight = i16::from_be_bytes([header[2], header[3]]);
+        let sign = u16::from_be_bytes([header[4], header[5]]);
+        let dscale = u16::from_be_bytes([header[6], header[7]]);
+        let ndigits = usize::try_from(ndigits)
+            .map_err(|_| format!("invalid {ty}, negative digit count"))?;
+        if digits.len() != ndigits * 2 {
+            return Err(format!("invalid {ty}, digit count does not match its length").into());
+        }
+        if !matches!(
+            sign,
+            NUMERIC_POS | NUMERIC_NEG | NUMERIC_NAN | NUMERIC_PINF | NUMERIC_NINF
+        ) {
+            return Err(format!("invalid {ty}, unknown sign {sign:#06x}").into());
+        }
+        if dscale > NUMERIC_MAX_DSCALE {
+            return Err(format!("invalid {ty}, display scale {dscale} out of range").into());
+        }
+        Ok(Self {
+            weight,
+            sign,
+            dscale,
+            digits,
+        })
+    }
+
+    /// The longest text [`Self::to_text`] can produce for this value.
+    pub(super) fn text_len(&self) -> usize {
+        match self.sign {
+            NUMERIC_NAN | NUMERIC_PINF | NUMERIC_NINF => "-Infinity".len(),
+            _ => {
+                let groups = usize::try_from(i32::from(self.weight) + 1).map_or(1, |g| g.max(1));
+                let fraction = match self.dscale {
+                    0 => 0,
+                    scale => 1 + usize::from(scale),
+                };
+                1 + groups * 4 + fraction
+            }
+        }
+    }
+
+    /// The value as PostgreSQL's `numeric_out` prints it.
+    fn to_text(&self, ty: &PgType) -> Result<String, Box<dyn Error + Sync + Send>> {
+        match self.sign {
+            NUMERIC_NAN => return Ok("NaN".into()),
+            NUMERIC_PINF => return Ok("Infinity".into()),
+            NUMERIC_NINF => return Ok("-Infinity".into()),
+            _ => {}
+        }
+        let mut digits = Vec::with_capacity(self.digits.len() / 2);
+        let (pairs, _) = self.digits.as_chunks::<2>();
+        for pair in pairs {
+            let digit = i16::from_be_bytes(*pair);
+            match u16::try_from(digit) {
+                Ok(digit @ 0..=9999) => digits.push(digit),
+                _ => return Err(format!("invalid {ty}, digit {digit} out of range").into()),
+            }
+        }
+        // Digit `i` is worth 10000^(weight - i); a position past the stored
+        // digits is zero.
+        let digit = |i: i32| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| digits.get(i).copied())
+                .unwrap_or(0)
+        };
+        let mut out = String::with_capacity(self.text_len());
+        if self.sign == NUMERIC_NEG {
+            out.push('-');
+        }
+        let weight = i32::from(self.weight);
+        if weight < 0 {
+            out.push('0');
+        }
+        for i in 0..=weight {
+            let group = digit(i);
+            if i == 0 {
+                out.push_str(&group.to_string());
+            } else {
+                out.push_str(&format!("{group:04}"));
+            }
+        }
+        if self.dscale > 0 {
+            out.push('.');
+            // Whole groups through the display scale, then cut to it.
+            let end = out.len() + usize::from(self.dscale);
+            let mut i = weight + 1;
+            while out.len() < end {
+                out.push_str(&format!("{:04}", digit(i)));
+                i += 1;
+            }
+            out.truncate(end);
+        }
+        Ok(out)
+    }
+}
+
+/// A `numeric`, as the text PostgreSQL prints for it.
+///
+/// Formatted straight from the base-10000 digits, so the text is never longer
+/// than [`NumericParts::text_len`] says.
+struct NumericText(String);
+
+impl FromSql<'_> for NumericText {
+    fn from_sql(ty: &PgType, raw: &[u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        NumericParts::parse(ty, raw)?.to_text(ty).map(Self)
+    }
+
+    fn accepts(_: &PgType) -> bool {
+        true
+    }
+}
+
+/// The longest text [`MoneyText`] produces: an `i64` of cents, a sign and a
+/// decimal point.
+pub(super) const MONEY_TEXT_LEN: usize = 22;
+
+/// A `money` value as decimal text.
+///
+/// The wire value is an `i64` count of the currency's smallest unit. This
+/// assumes two fractional digits, as `lc_monetary=C` and most locales use.
+struct MoneyText(String);
+
+impl FromSql<'_> for MoneyText {
+    fn from_sql(ty: &PgType, raw: &[u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        let cents = i64::from_sql(ty, raw)?;
+        let sign = if cents < 0 { "-" } else { "" };
+        let abs = cents.unsigned_abs();
+        let text = format!("{sign}{}.{:02}", abs / 100, abs % 100);
+        debug_assert!(text.len() <= MONEY_TEXT_LEN, "{text}");
+        Ok(Self(text))
+    }
+
+    fn accepts(_: &PgType) -> bool {
+        true
+    }
+}
+
+/// A `json` or `jsonb` value as the text the server sent.
+///
+/// Kept as sent rather than parsed and serialized again, so the text is
+/// exactly as long as its wire bytes and no parse tree is built for it.
+struct JsonText(String);
+
+impl FromSql<'_> for JsonText {
+    fn from_sql(ty: &PgType, raw: &[u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        let text = if *ty == PgType::JSONB {
+            match raw.split_first() {
+                Some((1, text)) => text,
+                Some((version, _)) => {
+                    return Err(format!("unsupported jsonb version {version}").into());
+                }
+                None => return Err("invalid jsonb, no version byte".into()),
+            }
+        } else {
+            raw
+        };
+        // No JSON document is empty; the server never sends one.
+        if text.is_empty() {
+            return Err(format!("invalid {ty}, empty value").into());
+        }
+        Ok(Self(std::str::from_utf8(text)?.to_owned()))
+    }
+
+    fn accepts(_: &PgType) -> bool {
+        true
+    }
+}
+
+/// Checks an `hstore` value's entry count before postgres-types decodes it.
+///
+/// The value is an `i32` count, then for each entry an `i32` key length, the
+/// key, and an `i32` value length (`-1` for a null value) and the value. Each
+/// entry therefore takes at least 8 bytes. Returns the checked count.
+pub(super) fn check_hstore_count(
+    ty: &PgType,
+    raw: &[u8],
+) -> Result<usize, Box<dyn Error + Sync + Send>> {
+    let (count, entries) = hstore_count(ty, raw)?;
+    check_count(ty, "entries", count, entries.len(), 8)?;
+    Ok(count)
+}
+
+/// An `hstore` value's stated entry count, and the bytes after it.
+fn hstore_count<'a>(
+    ty: &PgType,
+    raw: &'a [u8],
+) -> Result<(usize, &'a [u8]), Box<dyn Error + Sync + Send>> {
+    let (count, entries) = raw
+        .split_first_chunk::<4>()
+        .ok_or_else(|| format!("invalid {ty}, no entry count"))?;
+    let count = usize::try_from(i32::from_be_bytes(*count))
+        .map_err(|_| format!("invalid {ty}, negative entry count"))?;
+    Ok((count, entries))
+}
+
+/// Checks an array value's element count before postgres-types decodes it.
+///
+/// The value is an `i32` dimension count, an `i32` null flag and the element
+/// type's `u32` oid, then each dimension's `i32` length and `i32` lower bound,
+/// then for each element an `i32` length (`-1` for null) and its bytes. Each
+/// element therefore takes at least 4 bytes, and the element count is the
+/// product of the dimension lengths. Returns the checked count and the
+/// elements' bytes.
+pub(super) fn check_array_count<'a>(
+    ty: &PgType,
+    raw: &'a [u8],
+) -> Result<(usize, &'a [u8]), Box<dyn Error + Sync + Send>> {
+    let (elements, rest) = array_count(ty, raw)?;
+    check_count(ty, "elements", elements, rest.len(), 4)?;
+    Ok((elements, rest))
+}
+
+/// An array value's stated element count, and the bytes after its header.
+fn array_count<'a>(
+    ty: &PgType,
+    raw: &'a [u8],
+) -> Result<(usize, &'a [u8]), Box<dyn Error + Sync + Send>> {
+    let (header, mut rest) = raw
+        .split_first_chunk::<12>()
+        .ok_or_else(|| format!("invalid {ty}, no array header"))?;
+    let dimensions = i32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let dimensions = usize::try_from(dimensions)
+        .map_err(|_| format!("invalid {ty}, negative dimension count"))?;
+    let mut elements: usize = if dimensions == 0 { 0 } else { 1 };
+    for _ in 0..dimensions {
+        let (dimension, after) = rest
+            .split_first_chunk::<8>()
+            .ok_or_else(|| format!("invalid {ty}, dimensions run past the value"))?;
+        let len = i32::from_be_bytes([dimension[0], dimension[1], dimension[2], dimension[3]]);
+        let len = usize::try_from(len)
+            .map_err(|_| format!("invalid {ty}, negative dimension length"))?;
+        elements = elements
+            .checked_mul(len)
+            .ok_or_else(|| format!("invalid {ty}, too many array elements"))?;
+        rest = after;
+    }
+    Ok((elements, rest))
+}
+
+/// An `int2vector` inside an `int2vector[]`.
+///
+/// postgres-types decodes each element of an array with the element type's own
+/// decoder, not through `PgValue`, so the inner `Vec<i16>` would make room for
+/// whatever count the element states. The element's count is checked against
+/// its own length first, as the outer array's is.
+struct PgInt2Vector(Vec<i16>);
+
+impl FromSql<'_> for PgInt2Vector {
+    fn from_sql(ty: &PgType, raw: &[u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        check_array_count(ty, raw)?;
+        Vec::<i16>::from_sql(ty, raw).map(PgInt2Vector)
+    }
+
+    fn accepts(ty: &PgType) -> bool {
+        *ty == PgType::INT2_VECTOR
+    }
+}
+
 impl FromSql<'_> for PgPolygon {
     fn from_sql(ty: &PgType, raw: &[u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
         counted_points(ty, raw).map(PgPolygon)
@@ -276,25 +587,39 @@ fn mac_eui64_as_bytes(m: MacAddressEui64) -> [u8; 8] {
 
 // ── Date/Time conversions ───────────────────────────────────────────────────
 
-fn date_to_naive(d: &Date) -> anyhow::Result<NaiveDate> {
+fn date_to_postgres(d: &Date) -> anyhow::Result<PgDate<TimeDate>> {
     match d {
-        Date::PositiveInfinity => Ok(NaiveDate::MAX),
-        Date::NegativeInfinity => Ok(NaiveDate::MIN),
-        Date::Ymd((year, month, day)) => NaiveDate::from_ymd_opt(*year, *month, *day)
-            .with_context(|| format!("failed to build date from ymd ({year}/{month}/{day})")),
+        Date::PositiveInfinity => Ok(PgDate::PosInfinity),
+        Date::NegativeInfinity => Ok(PgDate::NegInfinity),
+        Date::Ymd((year, month, day)) => {
+            let month = Month::try_from(u8::try_from(*month)?)?;
+            let date = TimeDate::from_calendar_date(*year, month, u8::try_from(*day)?)
+                .with_context(|| format!("failed to build date from ymd ({year}/{month}/{day})"))?;
+            Ok(PgDate::Value(date))
+        }
     }
 }
 
-fn naive_to_date(nd: NaiveDate) -> Date {
-    match nd {
-        NaiveDate::MAX => Date::PositiveInfinity,
-        NaiveDate::MIN => Date::NegativeInfinity,
-        nd => Date::Ymd((nd.year(), nd.month(), nd.day())),
+fn postgres_to_date(date: PgDate<TimeDate>) -> Date {
+    match date {
+        PgDate::PosInfinity => Date::PositiveInfinity,
+        PgDate::NegInfinity => Date::NegativeInfinity,
+        PgDate::Value(date) => Date::Ymd((
+            date.year(),
+            u32::from(u8::from(date.month())),
+            u32::from(date.day()),
+        )),
     }
 }
 
-fn time_to_naive(t: &Time) -> anyhow::Result<NaiveTime> {
-    NaiveTime::from_hms_micro_opt(t.hour, t.min, t.sec, t.micro).with_context(|| {
+fn time_to_native(t: &Time) -> anyhow::Result<TimeTime> {
+    TimeTime::from_hms_micro(
+        u8::try_from(t.hour)?,
+        u8::try_from(t.min)?,
+        u8::try_from(t.sec)?,
+        t.micro,
+    )
+    .with_context(|| {
         format!(
             "failed to convert time [{}h {}m {}s {}micro]",
             t.hour, t.min, t.sec, t.micro
@@ -302,53 +627,113 @@ fn time_to_naive(t: &Time) -> anyhow::Result<NaiveTime> {
     })
 }
 
-fn naive_to_time(nt: NaiveTime) -> Time {
+fn native_to_time(nt: TimeTime) -> Time {
     Time {
-        hour: nt.hour(),
-        min: nt.minute(),
-        sec: nt.second(),
+        hour: u32::from(nt.hour()),
+        min: u32::from(nt.minute()),
+        sec: u32::from(nt.second()),
         // Intentional truncation: postgres has microsecond precision
         micro: nt.nanosecond() / 1_000,
     }
 }
 
-fn timestamp_to_naive(ts: &Timestamp) -> anyhow::Result<NaiveDateTime> {
-    match &ts.date {
-        Date::PositiveInfinity => Ok(NaiveDateTime::MAX),
-        Date::NegativeInfinity => Ok(NaiveDateTime::MIN),
-        Date::Ymd(_) => Ok(NaiveDateTime::new(
-            date_to_naive(&ts.date)?,
-            time_to_naive(&ts.time)?,
-        )),
+impl FromSql<'_> for Time {
+    fn from_sql(ty: &PgType, raw: &[u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        let micros = i64::from_be_bytes(raw.try_into().map_err(|_| "invalid time length")?);
+        // The time driver wraps values outside one day. Preserve a decode error
+        // for values such as PostgreSQL's 24:00:00 instead of returning midnight.
+        if !(0..86_400_000_000).contains(&micros) {
+            return Err("time is outside the supported range".into());
+        }
+        Ok(native_to_time(TimeTime::from_sql(ty, raw)?))
+    }
+
+    fn accepts(ty: &PgType) -> bool {
+        <TimeTime as FromSql>::accepts(ty)
     }
 }
 
-fn naive_to_timestamp(ndt: NaiveDateTime) -> Timestamp {
-    Timestamp {
-        date: naive_to_date(ndt.date()),
-        time: naive_to_time(ndt.time()),
+impl ToSql for Time {
+    fn to_sql(
+        &self,
+        ty: &PgType,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        time_to_native(self)?.to_sql(ty, out)
+    }
+
+    fn accepts(ty: &PgType) -> bool {
+        <TimeTime as ToSql>::accepts(ty)
+    }
+    tokio_postgres::types::to_sql_checked!();
+}
+
+fn timestamp_to_postgres(ts: &Timestamp) -> anyhow::Result<PgTimestamp<PrimitiveDateTime>> {
+    match date_to_postgres(&ts.date)? {
+        PgDate::PosInfinity => Ok(PgTimestamp::PosInfinity),
+        PgDate::NegInfinity => Ok(PgTimestamp::NegInfinity),
+        PgDate::Value(date) => Ok(PgTimestamp::Value(PrimitiveDateTime::new(
+            date,
+            time_to_native(&ts.time)?,
+        ))),
     }
 }
 
-fn offset_to_fixed(offset: Offset) -> anyhow::Result<FixedOffset> {
-    match offset {
-        Offset::EasternHemisphereSecs(secs) => FixedOffset::east_opt(secs)
-            .with_context(|| format!("failed to convert eastern hemisphere seconds [{secs}]")),
-        Offset::WesternHemisphereSecs(secs) => FixedOffset::west_opt(secs)
-            .with_context(|| format!("failed to convert western hemisphere seconds [{secs}]")),
+fn postgres_to_timestamp(ts: PgTimestamp<PrimitiveDateTime>) -> Timestamp {
+    match ts {
+        PgTimestamp::Value(ts) => Timestamp {
+            date: postgres_to_date(PgDate::Value(ts.date())),
+            time: native_to_time(ts.time()),
+        },
+        PgTimestamp::PosInfinity | PgTimestamp::NegInfinity => Timestamp {
+            date: if matches!(ts, PgTimestamp::PosInfinity) {
+                Date::PositiveInfinity
+            } else {
+                Date::NegativeInfinity
+            },
+            time: native_to_time(TimeTime::MIDNIGHT),
+        },
     }
 }
 
-fn timestamptz_to_utc(tstz: &TimestampTz) -> anyhow::Result<DateTime<Utc>> {
-    let fixed_offset = offset_to_fixed(tstz.offset)?;
-    let timestamp = timestamp_to_naive(&tstz.timestamp)?;
-    Ok(DateTime::<FixedOffset>::from_naive_utc_and_offset(timestamp, fixed_offset).into())
+fn offset_to_utc_offset(offset: Offset) -> anyhow::Result<UtcOffset> {
+    let secs = match offset {
+        Offset::EasternHemisphereSecs(secs) => Some(secs),
+        Offset::WesternHemisphereSecs(secs) => secs.checked_neg(),
+    }
+    .context("invalid time zone offset")?;
+    anyhow::ensure!(
+        (-86_399..=86_399).contains(&secs),
+        "time zone offset must be less than 24 hours"
+    );
+    UtcOffset::from_whole_seconds(secs).context("invalid time zone offset")
 }
 
-fn utc_to_timestamptz(dt: DateTime<Utc>) -> TimestampTz {
+fn timestamptz_to_utc(tstz: &TimestampTz) -> anyhow::Result<PgTimestamp<OffsetDateTime>> {
+    let offset = offset_to_utc_offset(tstz.offset)?;
+    Ok(match timestamp_to_postgres(&tstz.timestamp)? {
+        PgTimestamp::PosInfinity => PgTimestamp::PosInfinity,
+        PgTimestamp::NegInfinity => PgTimestamp::NegInfinity,
+        PgTimestamp::Value(ts) => PgTimestamp::Value(
+            ts.assume_offset(offset)
+                .checked_to_offset(UtcOffset::UTC)
+                .context("timestamp is outside the supported UTC range")?,
+        ),
+    })
+}
+
+fn utc_to_timestamptz(ts: PgTimestamp<OffsetDateTime>) -> TimestampTz {
+    let ts = match ts {
+        PgTimestamp::PosInfinity => PgTimestamp::PosInfinity,
+        PgTimestamp::NegInfinity => PgTimestamp::NegInfinity,
+        PgTimestamp::Value(ts) => {
+            let ts = ts.to_offset(UtcOffset::UTC);
+            PgTimestamp::Value(PrimitiveDateTime::new(ts.date(), ts.time()))
+        }
+    };
     TimestampTz {
-        offset: Offset::WesternHemisphereSecs(dt.offset().fix().local_minus_utc()),
-        timestamp: naive_to_timestamp(dt.naive_local()),
+        offset: Offset::WesternHemisphereSecs(0),
+        timestamp: postgres_to_timestamp(ts),
     }
 }
 
@@ -456,26 +841,38 @@ impl FromSql<'_> for MacAddressEui64 {
     }
 }
 
-/// Postgres types whose binary form is a fixed-width value (or a structured
-/// one, like `uuid` or `numeric`), so the bytes of a `text` value are never a
-/// valid encoding of them.
-const NON_TEXT_TYPES: [PgType; 15] = [
-    PgType::BOOL,
-    PgType::INT2,
-    PgType::INT4,
-    PgType::INT8,
-    PgType::OID,
-    PgType::FLOAT4,
-    PgType::FLOAT8,
-    PgType::MONEY,
-    PgType::DATE,
-    PgType::TIME,
-    PgType::TIMESTAMP,
-    PgType::TIMESTAMPTZ,
-    PgType::INTERVAL,
-    PgType::NUMERIC,
-    PgType::UUID,
-];
+/// Whether Postgres reads the binary form of `ty` as the value's text.
+///
+/// These are the types `&str` binds to (`text`, `varchar`, `bpchar`, `name`,
+/// `unknown`, `citext` and the `ltree` types), plus `json`, `xml`, `refcursor`,
+/// `"char"` and enums. A one-byte text is the binary form of a `"char"`. Any
+/// other type, including fixed-width and extension types, would read the bytes
+/// of the text as a different value.
+fn reads_text(ty: &PgType) -> bool {
+    <&str as ToSql>::accepts(ty)
+        || matches!(
+            *ty,
+            PgType::JSON | PgType::XML | PgType::REFCURSOR | PgType::CHAR
+        )
+        || matches!(ty.kind(), Kind::Enum(_))
+}
+
+/// Whether Postgres reads `ty` from the raw bytes of a text.
+///
+/// The `ltree` types are left out: their binary form starts with a version
+/// byte, which `&str` writes for them but the raw bytes of a `varchar` or
+/// `char` value do not have.
+fn reads_raw_text(ty: &PgType) -> bool {
+    reads_text(ty) && !matches!(ty.name(), "ltree" | "lquery" | "ltxtquery")
+}
+
+/// The type a domain is defined over, or `ty` itself.
+fn domain_base(mut ty: &PgType) -> &PgType {
+    while let Kind::Domain(inner) = ty.kind() {
+        ty = inner;
+    }
+    ty
+}
 
 /// `oid` and the `reg*` aliases share `int4`'s four-byte encoding, so an `int4`
 /// value can stand in for them (`WHERE oid = $1`).
@@ -497,17 +894,20 @@ fn is_oid_like(ty: &PgType) -> bool {
     .contains(ty)
 }
 
-/// Refuse a scalar value bound to a parameter of a type it could be misread as.
+/// Refuse a value bound to a parameter of a type it could be misread as.
 ///
 /// The inner encoders do not look at the parameter type, so without this check
 /// Postgres would read, for example, the eight bytes of an `int8` as a `float8`
 /// (or fail with an error that does not name the parameter's type). A domain
-/// is checked as its base type. Values that are not simple scalars are left to
-/// their own encoders.
+/// is checked as its base type, and an array by its element type (after
+/// `check_array_type` has checked its depth). Values not listed here are left
+/// to their own encoders.
 fn check_scalar_type(value: &PgValue, ty: &PgType) -> Result<(), Box<dyn Error + Sync + Send>> {
-    let mut base = ty;
-    while let Kind::Domain(inner) = base.kind() {
-        base = inner;
+    let mut base = domain_base(ty);
+    for _ in 0..array_depth(value) {
+        if let Kind::Array(member) = base.kind() {
+            base = domain_base(member);
+        }
     }
     let wrong =
         |fits: bool, rust: fn(PgType) -> WrongType| -> Result<(), Box<dyn Error + Sync + Send>> {
@@ -518,57 +918,108 @@ fn check_scalar_type(value: &PgValue, ty: &PgType) -> Result<(), Box<dyn Error +
             }
         };
     match value {
-        PgValue::BigInt(_) | PgValue::Int8(_) | PgValue::BigSerial(_) | PgValue::Serial8(_) => {
-            wrong(<i64 as ToSql>::accepts(base), WrongType::new::<i64>)
-        }
+        PgValue::BigInt(_)
+        | PgValue::Int8(_)
+        | PgValue::BigSerial(_)
+        | PgValue::Serial8(_)
+        | PgValue::Int8Array(_) => wrong(<i64 as ToSql>::accepts(base), WrongType::new::<i64>),
         PgValue::Integer(_)
         | PgValue::Int(_)
         | PgValue::Int4(_)
         | PgValue::Serial(_)
-        | PgValue::Serial4(_) => wrong(
+        | PgValue::Serial4(_)
+        | PgValue::Int4Array(_) => wrong(
             <i32 as ToSql>::accepts(base) || is_oid_like(base),
             WrongType::new::<i32>,
         ),
-        PgValue::SmallInt(_) | PgValue::Int2(_) | PgValue::SmallSerial(_) | PgValue::Serial2(_) => {
+        PgValue::SmallInt(_)
+        | PgValue::Int2(_)
+        | PgValue::SmallSerial(_)
+        | PgValue::Serial2(_)
+        | PgValue::Int2Array(_)
+        | PgValue::Int2Vector(_)
+        | PgValue::Int2VectorArray(_) => {
             wrong(<i16 as ToSql>::accepts(base), WrongType::new::<i16>)
         }
-        PgValue::Double(_) | PgValue::Float8(_) => {
+        PgValue::Double(_) | PgValue::Float8(_) | PgValue::Float8Array(_) => {
             wrong(<f64 as ToSql>::accepts(base), WrongType::new::<f64>)
         }
-        PgValue::Real(_) | PgValue::Float4(_) => {
+        PgValue::Real(_) | PgValue::Float4(_) | PgValue::Float4Array(_) => {
             wrong(<f32 as ToSql>::accepts(base), WrongType::new::<f32>)
         }
-        PgValue::Bool(_) | PgValue::Boolean(_) => {
+        PgValue::Bool(_) | PgValue::Boolean(_) | PgValue::BoolArray(_) => {
             wrong(<bool as ToSql>::accepts(base), WrongType::new::<bool>)
         }
-        PgValue::Date(_) => wrong(*base == PgType::DATE, WrongType::new::<NaiveDate>),
-        PgValue::Time(_) => wrong(*base == PgType::TIME, WrongType::new::<NaiveTime>),
+        PgValue::Date(_) | PgValue::DateArray(_) => {
+            wrong(*base == PgType::DATE, WrongType::new::<PgDate<TimeDate>>)
+        }
+        PgValue::Time(_) | PgValue::TimeArray(_) => {
+            wrong(*base == PgType::TIME, WrongType::new::<TimeTime>)
+        }
         // `timestamp` and `timestamptz` share one binary encoding (microseconds
         // since 2000-01-01), so a value of either binds to either.
-        PgValue::Timestamp(_) => wrong(
+        PgValue::Timestamp(_) | PgValue::TimestampArray(_) => wrong(
             matches!(*base, PgType::TIMESTAMP | PgType::TIMESTAMPTZ),
-            WrongType::new::<NaiveDateTime>,
+            WrongType::new::<PgTimestamp<PrimitiveDateTime>>,
         ),
-        PgValue::TimestampTz(_) => wrong(
+        PgValue::TimestampTz(_) | PgValue::TimestampTzArray(_) => wrong(
             matches!(*base, PgType::TIMESTAMP | PgType::TIMESTAMPTZ),
-            WrongType::new::<DateTime<Utc>>,
+            WrongType::new::<PgTimestamp<OffsetDateTime>>,
         ),
-        // `json`, `xml`, enums and domains over text still read text as is.
+        // `tsquery` and `pg_snapshot` values are encoded as their text.
         PgValue::Text(_)
+        | PgValue::TextArray(_)
         | PgValue::Name(_)
+        | PgValue::NameArray(_)
         | PgValue::Xml(_)
+        | PgValue::XmlArray(_)
+        | PgValue::TsQuery(_)
+        | PgValue::PgSnapshot(_) => wrong(reads_text(base), WrongType::new::<String>),
+        PgValue::Varchar(_)
+        | PgValue::VarcharArray(_)
         | PgValue::Char(_)
-        | PgValue::Varchar(_) => wrong(!NON_TEXT_TYPES.contains(base), WrongType::new::<String>),
+        | PgValue::CharArray(_) => wrong(reads_raw_text(base), WrongType::new::<String>),
+        PgValue::Bytea(_) | PgValue::ByteaArray(_) => {
+            wrong(*base == PgType::BYTEA, WrongType::new::<Vec<u8>>)
+        }
+        PgValue::Json(_) | PgValue::Jsonb(_) | PgValue::JsonArray(_) | PgValue::JsonbArray(_) => {
+            wrong(
+                matches!(*base, PgType::JSON | PgType::JSONB),
+                WrongType::new::<serde_json::Value>,
+            )
+        }
+        PgValue::Bit(_)
+        | PgValue::BitVarying(_)
+        | PgValue::Varbit(_)
+        | PgValue::BitArray(_)
+        | PgValue::VarbitArray(_) => wrong(
+            matches!(*base, PgType::BIT | PgType::VARBIT),
+            WrongType::new::<BitVec>,
+        ),
         // Sixteen bytes each, as are an `interval` and one another.
-        PgValue::Uuid(_) => wrong(*base == PgType::UUID, WrongType::new::<Uuid>),
-        PgValue::Point(_) => wrong(*base == PgType::POINT, WrongType::new::<Point<f64>>),
+        PgValue::Uuid(_) | PgValue::UuidArray(_) => {
+            wrong(*base == PgType::UUID, WrongType::new::<Uuid>)
+        }
+        PgValue::Point(_) | PgValue::PointArray(_) => {
+            wrong(*base == PgType::POINT, WrongType::new::<Point<f64>>)
+        }
         // Thirty-two bytes each.
-        PgValue::Box(_) => wrong(*base == PgType::BOX, WrongType::new::<Rect<f64>>),
-        PgValue::Lseg(_) => wrong(*base == PgType::LSEG, WrongType::new::<PgLseg>),
+        PgValue::Box(_) | PgValue::BoxArray(_) => {
+            wrong(*base == PgType::BOX, WrongType::new::<Rect<f64>>)
+        }
+        PgValue::Lseg(_) | PgValue::LsegArray(_) => {
+            wrong(*base == PgType::LSEG, WrongType::new::<PgLseg>)
+        }
         // Eight bytes, as are an `int8`, a `float8` and a `timestamp`.
-        PgValue::PgLsn(_) => wrong(*base == PgType::PG_LSN, WrongType::new::<PgLsn>),
-        PgValue::Path(_) => wrong(*base == PgType::PATH, WrongType::new::<LineString<f64>>),
-        PgValue::Polygon(_) => wrong(*base == PgType::POLYGON, WrongType::new::<PgPolygon>),
+        PgValue::PgLsn(_) | PgValue::PgLsnArray(_) => {
+            wrong(*base == PgType::PG_LSN, WrongType::new::<PgLsn>)
+        }
+        PgValue::Path(_) | PgValue::PathArray(_) => {
+            wrong(*base == PgType::PATH, WrongType::new::<LineString<f64>>)
+        }
+        PgValue::Polygon(_) | PgValue::PolygonArray(_) => {
+            wrong(*base == PgType::POLYGON, WrongType::new::<PgPolygon>)
+        }
         _ => Ok(()),
     }
 }
@@ -700,8 +1151,11 @@ impl ToSql for PgValue {
         ty: &PgType,
         out: &mut BytesMut,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        check_array_type(self, ty)?;
+        check_array_type(self, domain_base(ty))?;
         check_scalar_type(self, ty)?;
+        // Some encoders pick their format by type (the `jsonb` and `ltree`
+        // version bytes), so they get the type a domain is defined over.
+        let ty = domain_base(ty);
         match self {
             PgValue::Null => Ok(IsNull::Yes),
             // Numeric
@@ -908,38 +1362,31 @@ impl ToSql for PgValue {
 
             // Date-time
             PgValue::Date(d) => {
-                let d: NaiveDate = date_to_naive(d)?;
+                let d: PgDate<TimeDate> = date_to_postgres(d)?;
                 d.to_sql(ty, out)
             }
             PgValue::DateArray(ds) => ds
                 .iter()
-                .map(date_to_naive)
-                .collect::<Result<Vec<NaiveDate>, _>>()?
+                .map(date_to_postgres)
+                .collect::<Result<Vec<PgDate<TimeDate>>, _>>()?
                 .to_sql(ty, out),
             PgValue::Interval(_) | PgValue::IntervalArray(_) => Err(
                 "interval not supported (consider using a cast like 'value'::text::interval)"
                     .into(),
             ),
-            PgValue::Time(t) => {
-                let t = time_to_naive(t)?;
-                t.to_sql(ty, out)
-            }
-            PgValue::TimeArray(ts) => ts
-                .iter()
-                .map(time_to_naive)
-                .collect::<Result<Vec<NaiveTime>, _>>()?
-                .to_sql(ty, out),
+            PgValue::Time(t) => t.to_sql(ty, out),
+            PgValue::TimeArray(ts) => ts.to_sql(ty, out),
             PgValue::TimeTz(_) | PgValue::TimeTzArray(_) => Err(
                 "timetz not supported (consider using a cast like 'value'::text::timetz)".into(),
             ),
             PgValue::Timestamp(ts) => {
-                let ts = timestamp_to_naive(ts)?;
+                let ts = timestamp_to_postgres(ts)?;
                 ts.to_sql(ty, out)
             }
             PgValue::TimestampArray(tss) => tss
                 .iter()
-                .map(timestamp_to_naive)
-                .collect::<Result<Vec<NaiveDateTime>, _>>()?
+                .map(timestamp_to_postgres)
+                .collect::<Result<Vec<PgTimestamp<PrimitiveDateTime>>, _>>()?
                 .to_sql(ty, out),
             PgValue::TimestampTz(tstz) => {
                 let tstz = timestamptz_to_utc(tstz)?;
@@ -948,7 +1395,7 @@ impl ToSql for PgValue {
             PgValue::TimestampTzArray(tstzs) => tstzs
                 .iter()
                 .map(timestamptz_to_utc)
-                .collect::<Result<Vec<DateTime<Utc>>, _>>()?
+                .collect::<Result<Vec<PgTimestamp<OffsetDateTime>>, _>>()?
                 .to_sql(ty, out),
 
             // JSON
@@ -1024,6 +1471,12 @@ impl ToSql for PgValue {
 
 impl FromSql<'_> for PgValue {
     fn from_sql(ty: &PgType, raw: &[u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        // Every array arm below goes through postgres-types' `Vec<T>` decoder,
+        // which makes room for the element count the value states. Check that
+        // count against the value's length once, here, before any of them run.
+        if let Kind::Array(_) = ty.kind() {
+            check_array_count(ty, raw)?;
+        }
         match ty {
             &tokio_postgres::types::Type::BOOL => Ok(PgValue::Bool(bool::from_sql(ty, raw)?)),
             &tokio_postgres::types::Type::BOOL_ARRAY => {
@@ -1103,7 +1556,10 @@ impl FromSql<'_> for PgValue {
                 Ok(PgValue::Int2Vector(Vec::<i16>::from_sql(ty, raw)?))
             }
             &tokio_postgres::types::Type::INT2_VECTOR_ARRAY => Ok(PgValue::Int2VectorArray(
-                Vec::<Vec<i16>>::from_sql(ty, raw)?,
+                Vec::<PgInt2Vector>::from_sql(ty, raw)?
+                    .into_iter()
+                    .map(|v| v.0)
+                    .collect(),
             )),
             &tokio_postgres::types::Type::INT4 => Ok(PgValue::Int4(i32::from_sql(ty, raw)?)),
             &tokio_postgres::types::Type::INT4_RANGE
@@ -1126,16 +1582,24 @@ impl FromSql<'_> for PgValue {
                 Err("int8 ranges are not yet supported".into())
             }
 
-            &tokio_postgres::types::Type::MONEY => Ok(PgValue::Money(Numeric::from_sql(ty, raw)?)),
-            &tokio_postgres::types::Type::MONEY_ARRAY => {
-                Ok(PgValue::MoneyArray(Vec::<Numeric>::from_sql(ty, raw)?))
+            &tokio_postgres::types::Type::MONEY => {
+                Ok(PgValue::Money(MoneyText::from_sql(ty, raw)?.0))
             }
+            &tokio_postgres::types::Type::MONEY_ARRAY => Ok(PgValue::MoneyArray(
+                Vec::<MoneyText>::from_sql(ty, raw)?
+                    .into_iter()
+                    .map(|m| m.0)
+                    .collect(),
+            )),
             &tokio_postgres::types::Type::NUMERIC => {
-                Ok(PgValue::Numeric(Numeric::from_sql(ty, raw)?))
+                Ok(PgValue::Numeric(NumericText::from_sql(ty, raw)?.0))
             }
-            &tokio_postgres::types::Type::NUMERIC_ARRAY => {
-                Ok(PgValue::NumericArray(Vec::<Numeric>::from_sql(ty, raw)?))
-            }
+            &tokio_postgres::types::Type::NUMERIC_ARRAY => Ok(PgValue::NumericArray(
+                Vec::<NumericText>::from_sql(ty, raw)?
+                    .into_iter()
+                    .map(|n| n.0)
+                    .collect(),
+            )),
             &tokio_postgres::types::Type::NUMMULTI_RANGE
             | &tokio_postgres::types::Type::NUMMULTI_RANGE_ARRAY
             | &tokio_postgres::types::Type::NUM_RANGE
@@ -1144,23 +1608,21 @@ impl FromSql<'_> for PgValue {
             }
 
             // JSON
-            &tokio_postgres::types::Type::JSON => Ok(PgValue::Json(
-                serde_json::Value::from_sql(ty, raw)?.to_string(),
-            )),
+            &tokio_postgres::types::Type::JSON => Ok(PgValue::Json(JsonText::from_sql(ty, raw)?.0)),
             &tokio_postgres::types::Type::JSON_ARRAY => Ok(PgValue::JsonArray(
-                Vec::<serde_json::Value>::from_sql(ty, raw)?
+                Vec::<JsonText>::from_sql(ty, raw)?
                     .into_iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>(),
+                    .map(|j| j.0)
+                    .collect(),
             )),
-            &tokio_postgres::types::Type::JSONB => Ok(PgValue::Jsonb(
-                serde_json::Value::from_sql(ty, raw)?.to_string(),
-            )),
+            &tokio_postgres::types::Type::JSONB => {
+                Ok(PgValue::Jsonb(JsonText::from_sql(ty, raw)?.0))
+            }
             &tokio_postgres::types::Type::JSONB_ARRAY => Ok(PgValue::JsonbArray(
-                Vec::<serde_json::Value>::from_sql(ty, raw)?
+                Vec::<JsonText>::from_sql(ty, raw)?
                     .into_iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>(),
+                    .map(|j| j.0)
+                    .collect(),
             )),
             &tokio_postgres::types::Type::VARCHAR => Ok(PgValue::Varchar(
                 Vec::<u8>::from_sql(ty, raw).map(|v| (None, v))?,
@@ -1280,12 +1742,12 @@ impl FromSql<'_> for PgValue {
                 Vec::<MacAddressEui64>::from_sql(ty, raw)?,
             )),
             &tokio_postgres::types::Type::DATE => {
-                Ok(PgValue::Date(naive_to_date(NaiveDate::from_sql(ty, raw)?)))
+                Ok(PgValue::Date(postgres_to_date(PgDate::<TimeDate>::from_sql(ty, raw)?)))
             }
             &tokio_postgres::types::Type::DATE_ARRAY => Ok(PgValue::DateArray(
-                Vec::<NaiveDate>::from_sql(ty, raw)?
+                Vec::<PgDate<TimeDate>>::from_sql(ty, raw)?
                     .into_iter()
-                    .map(naive_to_date)
+                    .map(postgres_to_date)
                     .collect::<Vec<Date>>(),
             )),
 
@@ -1296,21 +1758,18 @@ impl FromSql<'_> for PgValue {
             }
 
             &tokio_postgres::types::Type::TIME => {
-                Ok(PgValue::Time(naive_to_time(NaiveTime::from_sql(ty, raw)?)))
+                Ok(PgValue::Time(Time::from_sql(ty, raw)?))
             }
             &tokio_postgres::types::Type::TIME_ARRAY => Ok(PgValue::TimeArray(
-                Vec::<NaiveTime>::from_sql(ty, raw)?
-                    .into_iter()
-                    .map(naive_to_time)
-                    .collect::<Vec<Time>>(),
+                Vec::<Time>::from_sql(ty, raw)?,
             )),
             &tokio_postgres::types::Type::TIMESTAMP => Ok(PgValue::Timestamp(
-                naive_to_timestamp(NaiveDateTime::from_sql(ty, raw)?),
+                postgres_to_timestamp(PgTimestamp::<PrimitiveDateTime>::from_sql(ty, raw)?),
             )),
             &tokio_postgres::types::Type::TIMESTAMP_ARRAY => Ok(PgValue::TimestampArray(
-                Vec::<NaiveDateTime>::from_sql(ty, raw)?
+                Vec::<PgTimestamp<PrimitiveDateTime>>::from_sql(ty, raw)?
                     .into_iter()
-                    .map(naive_to_timestamp)
+                    .map(postgres_to_timestamp)
                     .collect::<Vec<Timestamp>>(),
             )),
 
@@ -1331,10 +1790,10 @@ impl FromSql<'_> for PgValue {
             }
 
             &tokio_postgres::types::Type::TIMESTAMPTZ => Ok(PgValue::TimestampTz(
-                utc_to_timestamptz(DateTime::<Utc>::from_sql(ty, raw)?),
+                utc_to_timestamptz(PgTimestamp::<OffsetDateTime>::from_sql(ty, raw)?),
             )),
             &tokio_postgres::types::Type::TIMESTAMPTZ_ARRAY => Ok(PgValue::TimestampTzArray(
-                Vec::<DateTime<Utc>>::from_sql(ty, raw)?
+                Vec::<PgTimestamp<OffsetDateTime>>::from_sql(ty, raw)?
                     .into_iter()
                     .map(utc_to_timestamptz)
                     .collect::<Vec<TimestampTz>>(),
@@ -1365,8 +1824,14 @@ impl FromSql<'_> for PgValue {
                     .collect::<Vec<u64>>(),
             )),
 
-            // Extension types (matched by name since they have no built-in Type constant)
-            t if t.name() == "hstore" => {
+            // The hstore extension has no built-in Type constant or fixed oid, so
+            // it is matched by name. Any role that can create a type can also
+            // name one `hstore`, so also require a base type: the extension's is
+            // one, while the enums, composites, domains and ranges an ordinary
+            // role can create are not. The entry count is checked as well, so a
+            // value that is not really an hstore is an error, not an allocation.
+            t if t.name() == "hstore" && matches!(t.kind(), Kind::Simple) => {
+                check_hstore_count(ty, raw)?;
                 let map = HashMap::<String, Option<String>>::from_sql(ty, raw)?;
                 Ok(PgValue::Hstore(map.into_iter().collect()))
             }
@@ -1441,6 +1906,173 @@ mod tests {
         }
         for ty in [PgType::TEXT, PgType::VARCHAR, PgType::JSON, PgType::UNKNOWN] {
             assert!(bind(&PgValue::Text("x".into()), &ty).is_ok(), "{ty}");
+        }
+    }
+
+    #[test]
+    fn string_and_byte_values_bind_only_to_types_that_read_them() {
+        let regclass = PgType::REGCLASS;
+        let int8 = PgType::INT8;
+        for (value, ty) in [
+            (PgValue::Text("abcd".into()), &regclass),
+            (PgValue::Text("abcd".into()), &PgType::XID),
+            (PgValue::Text("abcdefgh".into()), &PgType::PG_LSN),
+            (PgValue::Text("abcdef".into()), &PgType::MACADDR),
+            (PgValue::Text("abcdefgh".into()), &PgType::XID8),
+            (PgValue::Text("abcdefgh".into()), &PgType::MACADDR8),
+            (PgValue::Text("abcdef".into()), &PgType::TID),
+            (PgValue::Text("abcdefghabcdefgh".into()), &PgType::POINT),
+            (PgValue::Text("{}".into()), &PgType::JSONB),
+            (PgValue::Name("12345678".into()), &int8),
+            (PgValue::Varchar((None, b"12345678".to_vec())), &int8),
+            (PgValue::Char((8, b"12345678".to_vec())), &int8),
+            (PgValue::Xml("12345678".into()), &int8),
+            (PgValue::Bytea(b"12345678".to_vec()), &int8),
+            (PgValue::Bytea(b"abc".to_vec()), &PgType::TEXT),
+            (PgValue::Json("1234".into()), &PgType::INT4),
+            (PgValue::Jsonb("1234".into()), &PgType::TEXT),
+        ] {
+            let err = bind(&value, ty).unwrap_err();
+            assert!(err.is::<WrongType>(), "{value:?} as {ty}: {err}");
+            assert!(err.to_string().contains(ty.name()), "{err}");
+        }
+
+        let citext = PgType::new("citext".into(), 0, Kind::Simple, "public".into());
+        let mood = PgType::new(
+            "mood".into(),
+            0,
+            Kind::Enum(vec!["happy".into()]),
+            "public".into(),
+        );
+        let label = PgType::new(
+            "label".into(),
+            0,
+            Kind::Domain(PgType::TEXT),
+            "public".into(),
+        );
+        for ty in [
+            PgType::TEXT,
+            PgType::VARCHAR,
+            PgType::BPCHAR,
+            PgType::NAME,
+            PgType::UNKNOWN,
+            PgType::JSON,
+            PgType::XML,
+            citext,
+            mood,
+            label,
+        ] {
+            for value in [
+                PgValue::Text("happy".into()),
+                PgValue::Name("happy".into()),
+                PgValue::Varchar((None, b"happy".to_vec())),
+                PgValue::Char((5, b"happy".to_vec())),
+                PgValue::Xml("happy".into()),
+            ] {
+                assert!(bind(&value, &ty).is_ok(), "{value:?} as {ty}");
+            }
+        }
+        assert!(bind(&PgValue::Bytea(vec![0, 255]), &PgType::BYTEA).is_ok());
+        for ty in [PgType::JSON, PgType::JSONB] {
+            assert!(bind(&PgValue::Json("{}".into()), &ty).is_ok(), "{ty}");
+            assert!(bind(&PgValue::Jsonb("{}".into()), &ty).is_ok(), "{ty}");
+        }
+    }
+
+    #[test]
+    fn string_values_bind_to_char_refcursor_and_ltree_types() {
+        for ty in [PgType::CHAR, PgType::REFCURSOR] {
+            for value in [
+                PgValue::Text("r".into()),
+                PgValue::Name("r".into()),
+                PgValue::Varchar((None, b"r".to_vec())),
+                PgValue::Char((1, b"r".to_vec())),
+                PgValue::Xml("r".into()),
+            ] {
+                assert!(bind(&value, &ty).is_ok(), "{value:?} as {ty}");
+            }
+        }
+
+        // `&str` writes the version byte that the `ltree` types start with,
+        // but the raw bytes of a `varchar` or `char` value lack it.
+        let ltree = PgType::new("ltree".into(), 0, Kind::Simple, "public".into());
+        for value in [
+            PgValue::Text("a.b".into()),
+            PgValue::Name("a.b".into()),
+            PgValue::Xml("a.b".into()),
+        ] {
+            let mut out = BytesMut::new();
+            value.to_sql_checked(&ltree, &mut out).unwrap();
+            assert_eq!(&out[..], b"\x01a.b", "{value:?}");
+        }
+        for value in [
+            PgValue::Varchar((None, b"a.b".to_vec())),
+            PgValue::Char((3, b"a.b".to_vec())),
+        ] {
+            let err = bind(&value, &ltree).unwrap_err();
+            assert!(err.is::<WrongType>(), "{value:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn values_bound_to_a_domain_are_encoded_as_its_base_type() {
+        let doc = PgType::new(
+            "doc".into(),
+            0,
+            Kind::Domain(PgType::JSONB),
+            "public".into(),
+        );
+        let mut out = BytesMut::new();
+        PgValue::Jsonb("{}".into())
+            .to_sql_checked(&doc, &mut out)
+            .unwrap();
+        assert_eq!(&out[..], b"\x01{}");
+
+        let ltree = PgType::new("ltree".into(), 0, Kind::Simple, "public".into());
+        let label_path = PgType::new("label_path".into(), 0, Kind::Domain(ltree), "public".into());
+        let mut out = BytesMut::new();
+        PgValue::Text("a.b".into())
+            .to_sql_checked(&label_path, &mut out)
+            .unwrap();
+        assert_eq!(&out[..], b"\x01a.b");
+    }
+
+    #[test]
+    fn text_encoded_bit_and_array_values_bind_only_to_types_that_read_them() {
+        for (value, ty) in [
+            (PgValue::TsQuery("abcdefgh".into()), PgType::INT8),
+            (PgValue::PgSnapshot((1, 2, vec![])), PgType::INT8),
+            (PgValue::Bit((8, vec![0; 8])), PgType::INT8),
+            (PgValue::Varbit((None, vec![0; 8])), PgType::INT8),
+            (
+                PgValue::TextArray(vec!["abcdefgh".into()]),
+                PgType::INT8_ARRAY,
+            ),
+            (
+                PgValue::VarcharArray(vec![(None, b"abcdefgh".to_vec())]),
+                PgType::INT8_ARRAY,
+            ),
+            (PgValue::ByteaArray(vec![vec![0; 8]]), PgType::INT8_ARRAY),
+            (PgValue::Int8Array(vec![1]), PgType::FLOAT8_ARRAY),
+            (PgValue::JsonbArray(vec!["{}".into()]), PgType::TEXT_ARRAY),
+        ] {
+            let err = bind(&value, &ty).unwrap_err();
+            assert!(err.is::<WrongType>(), "{value:?} as {ty}: {err}");
+            assert!(err.to_string().contains(ty.name()), "{err}");
+        }
+
+        for (value, ty) in [
+            (PgValue::TsQuery("a & b".into()), PgType::TEXT),
+            (PgValue::PgSnapshot((1, 2, vec![])), PgType::TEXT),
+            (PgValue::TextArray(vec!["a".into()]), PgType::TEXT_ARRAY),
+            (
+                PgValue::VarcharArray(vec![(None, b"a".to_vec())]),
+                PgType::VARCHAR_ARRAY,
+            ),
+            (PgValue::Int4Array(vec![1]), PgType::OID_ARRAY),
+            (PgValue::JsonbArray(vec!["{}".into()]), PgType::JSONB_ARRAY),
+        ] {
+            assert!(bind(&value, &ty).is_ok(), "{value:?} as {ty}");
         }
     }
 
@@ -1636,49 +2268,52 @@ mod tests {
 
     #[test]
     fn dates_times_and_geometry_preserve_values() -> TestResult {
-        let day = NaiveDate::from_ymd_opt(2024, 2, 29).ok_or("invalid fixture date")?;
-        let time =
-            NaiveTime::from_hms_micro_opt(23, 59, 58, 123456).ok_or("invalid fixture time")?;
-        let ts = NaiveDateTime::new(day, time);
-        for date in [day, NaiveDate::MIN, NaiveDate::MAX] {
+        let day = TimeDate::from_calendar_date(2024, Month::February, 29)?;
+        let time = TimeTime::from_hms_micro(23, 59, 58, 123456)?;
+        let ts = PgTimestamp::Value(PrimitiveDateTime::new(day, time));
+        for date in [
+            PgDate::Value(day),
+            PgDate::Value(TimeDate::MIN),
+            PgDate::Value(TimeDate::MAX),
+        ] {
             round_trip(
-                PgValue::Date(naive_to_date(date)),
-                PgValue::Date(naive_to_date(date)),
+                PgValue::Date(postgres_to_date(date)),
+                PgValue::Date(postgres_to_date(date)),
                 PgType::DATE,
                 &date,
             )?;
         }
         round_trip(
-            PgValue::DateArray(vec![naive_to_date(day)]),
-            PgValue::DateArray(vec![naive_to_date(day)]),
+            PgValue::DateArray(vec![postgres_to_date(PgDate::Value(day))]),
+            PgValue::DateArray(vec![postgres_to_date(PgDate::Value(day))]),
             PgType::DATE_ARRAY,
-            &vec![day],
+            &vec![PgDate::Value(day)],
         )?;
         round_trip(
-            PgValue::Time(naive_to_time(time)),
-            PgValue::Time(naive_to_time(time)),
+            PgValue::Time(native_to_time(time)),
+            PgValue::Time(native_to_time(time)),
             PgType::TIME,
             &time,
         )?;
         round_trip(
-            PgValue::TimeArray(vec![naive_to_time(time)]),
-            PgValue::TimeArray(vec![naive_to_time(time)]),
+            PgValue::TimeArray(vec![native_to_time(time)]),
+            PgValue::TimeArray(vec![native_to_time(time)]),
             PgType::TIME_ARRAY,
             &vec![time],
         )?;
         round_trip(
-            PgValue::Timestamp(naive_to_timestamp(ts)),
-            PgValue::Timestamp(naive_to_timestamp(ts)),
+            PgValue::Timestamp(postgres_to_timestamp(ts)),
+            PgValue::Timestamp(postgres_to_timestamp(ts)),
             PgType::TIMESTAMP,
             &ts,
         )?;
         round_trip(
-            PgValue::TimestampArray(vec![naive_to_timestamp(ts)]),
-            PgValue::TimestampArray(vec![naive_to_timestamp(ts)]),
+            PgValue::TimestampArray(vec![postgres_to_timestamp(ts)]),
+            PgValue::TimestampArray(vec![postgres_to_timestamp(ts)]),
             PgType::TIMESTAMP_ARRAY,
             &vec![ts],
         )?;
-        let utc = ts.and_utc();
+        let utc = PgTimestamp::Value(PrimitiveDateTime::new(day, time).assume_utc());
         round_trip(
             PgValue::TimestampTz(utc_to_timestamptz(utc)),
             PgValue::TimestampTz(utc_to_timestamptz(utc)),
@@ -1747,6 +2382,226 @@ mod tests {
             PgType::MACADDR8_ARRAY,
             &vec![mac],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn date_and_timestamp_infinities_use_postgres_sentinels() -> TestResult {
+        for (date, date_wire, timestamp_wire) in [
+            (Date::PositiveInfinity, i32::MAX, i64::MAX),
+            (Date::NegativeInfinity, i32::MIN, i64::MIN),
+        ] {
+            let timestamp = Timestamp {
+                date,
+                time: native_to_time(TimeTime::MIDNIGHT),
+            };
+            for (value, ty, expected) in [
+                (
+                    PgValue::Date(date),
+                    PgType::DATE,
+                    date_wire.to_be_bytes().to_vec(),
+                ),
+                (
+                    PgValue::Timestamp(timestamp),
+                    PgType::TIMESTAMP,
+                    timestamp_wire.to_be_bytes().to_vec(),
+                ),
+                (
+                    PgValue::TimestampTz(TimestampTz {
+                        timestamp,
+                        offset: Offset::WesternHemisphereSecs(0),
+                    }),
+                    PgType::TIMESTAMPTZ,
+                    timestamp_wire.to_be_bytes().to_vec(),
+                ),
+            ] {
+                let mut encoded = BytesMut::new();
+                value.to_sql_checked(&ty, &mut encoded)?;
+                assert_eq!(&encoded[..], expected, "{ty}");
+                let decoded = PgValue::from_sql(&ty, &encoded)?;
+                assert_eq!(format!("{decoded:?}"), format!("{value:?}"));
+            }
+        }
+        let dates = vec![
+            PgDate::NegInfinity,
+            PgDate::Value(TimeDate::from_calendar_date(2024, Month::February, 29)?),
+            PgDate::PosInfinity,
+        ];
+        let value = PgValue::DateArray(dates.iter().copied().map(postgres_to_date).collect());
+        round_trip(value.clone(), value, PgType::DATE_ARRAY, &dates)?;
+        let timestamps = vec![
+            PgTimestamp::NegInfinity,
+            PgTimestamp::Value(TimeDate::from_calendar_date(2024, Month::February, 29)?.midnight()),
+            PgTimestamp::PosInfinity,
+        ];
+        let value = PgValue::TimestampArray(
+            timestamps
+                .iter()
+                .copied()
+                .map(postgres_to_timestamp)
+                .collect(),
+        );
+        round_trip(value.clone(), value, PgType::TIMESTAMP_ARRAY, &timestamps)?;
+        let timestamps = vec![
+            PgTimestamp::NegInfinity,
+            PgTimestamp::Value(
+                TimeDate::from_calendar_date(2024, Month::February, 29)?
+                    .midnight()
+                    .assume_utc(),
+            ),
+            PgTimestamp::PosInfinity,
+        ];
+        let value =
+            PgValue::TimestampTzArray(timestamps.iter().copied().map(utc_to_timestamptz).collect());
+        round_trip(value.clone(), value, PgType::TIMESTAMPTZ_ARRAY, &timestamps)?;
+        Ok(())
+    }
+
+    #[test]
+    fn timestamp_offsets_are_applied_before_encoding() -> TestResult {
+        let date = TimeDate::from_calendar_date(2024, Month::February, 29)?;
+        for (offset, utc_hour) in [
+            (Offset::EasternHemisphereSecs(5 * 3600), 7),
+            (Offset::WesternHemisphereSecs(5 * 3600), 17),
+        ] {
+            let value = PgValue::TimestampTz(TimestampTz {
+                timestamp: Timestamp {
+                    date: Date::Ymd((2024, 2, 29)),
+                    time: native_to_time(TimeTime::from_hms_micro(12, 0, 0, 123456)?),
+                },
+                offset,
+            });
+            let native =
+                PgTimestamp::Value(date.with_hms_micro(utc_hour, 0, 0, 123456)?.assume_utc());
+            let expected = PgValue::TimestampTz(utc_to_timestamptz(native));
+            round_trip(value, expected, PgType::TIMESTAMPTZ, &native)?;
+        }
+        for year in [10_000, 262_142] {
+            let native = PgTimestamp::Value(
+                TimeDate::from_calendar_date(year, Month::January, 1)?.midnight(),
+            );
+            let value = PgValue::Timestamp(postgres_to_timestamp(native));
+            round_trip(value.clone(), value, PgType::TIMESTAMP, &native)?;
+        }
+        let out_of_range = TimestampTz {
+            timestamp: Timestamp {
+                date: postgres_to_date(PgDate::Value(TimeDate::MAX)),
+                time: native_to_time(TimeTime::from_hms(23, 59, 59)?),
+            },
+            offset: Offset::WesternHemisphereSecs(1),
+        };
+        assert!(timestamptz_to_utc(&out_of_range).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn out_of_range_times_do_not_wrap_to_midnight() -> TestResult {
+        for micros in [-1_i64, 86_400_000_000, i64::MIN, i64::MAX] {
+            assert!(PgValue::from_sql(&PgType::TIME, &micros.to_be_bytes()).is_err());
+            let mut array = BytesMut::new();
+            vec![TimeTime::MIDNIGHT].to_sql(&PgType::TIME_ARRAY, &mut array)?;
+            let start = array.len() - 8;
+            array[start..].copy_from_slice(&micros.to_be_bytes());
+            assert!(PgValue::from_sql(&PgType::TIME_ARRAY, &array).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker (postgres)"]
+    async fn date_time_values_round_trip_with_postgres() -> TestResult {
+        use testcontainers::{
+            GenericImage, ImageExt,
+            core::{IntoContainerPort, WaitFor},
+            runners::AsyncRunner,
+        };
+
+        let container = GenericImage::new("postgres", "16-alpine")
+            .with_exposed_port(5432.tcp())
+            .with_wait_for(WaitFor::message_on_stderr(
+                "database system is ready to accept connections",
+            ))
+            .with_env_var("POSTGRES_PASSWORD", "postgres")
+            .start()
+            .await?;
+        let port = container.get_host_port_ipv4(5432).await?;
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+        let mut connected = None;
+        for _ in 0..40 {
+            match tokio_postgres::connect(&url, tokio_postgres::NoTls).await {
+                Ok(connection) => {
+                    connected = Some(connection);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+            }
+        }
+        let (client, connection) = connected.ok_or("postgres did not become ready")?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let infinite_timestamp = Timestamp {
+            date: Date::PositiveInfinity,
+            time: native_to_time(TimeTime::MIDNIGHT),
+        };
+        let local_timestamp = Timestamp {
+            date: Date::Ymd((2024, 2, 29)),
+            time: native_to_time(TimeTime::from_hms_micro(23, 0, 0, 123456)?),
+        };
+        let zoned = TimestampTz {
+            timestamp: local_timestamp,
+            offset: Offset::WesternHemisphereSecs(5 * 3600),
+        };
+        let normalized = utc_to_timestamptz(timestamptz_to_utc(&zoned)?);
+        let values = [
+            PgValue::Date(Date::NegativeInfinity),
+            PgValue::DateArray(vec![
+                Date::NegativeInfinity,
+                Date::Ymd((10_000, 1, 1)),
+                Date::PositiveInfinity,
+            ]),
+            PgValue::Timestamp(infinite_timestamp),
+            PgValue::TimestampArray(vec![local_timestamp, infinite_timestamp]),
+            PgValue::TimestampTz(zoned),
+            PgValue::TimestampTzArray(vec![
+                zoned,
+                TimestampTz {
+                    timestamp: infinite_timestamp,
+                    offset: Offset::WesternHemisphereSecs(0),
+                },
+            ]),
+            PgValue::Time(native_to_time(TimeTime::from_hms_micro(
+                23, 59, 59, 999999,
+            )?)),
+        ];
+        let params: Vec<&(dyn ToSql + Sync)> = values
+            .iter()
+            .map(|value| value as &(dyn ToSql + Sync))
+            .collect();
+        let row = client.query_one("SELECT $1::date, $2::date[], $3::timestamp, $4::timestamp[], $5::timestamptz, $6::timestamptz[], $7::time", &params).await?;
+        for (index, original) in values.iter().enumerate() {
+            let expected = match index {
+                4 => PgValue::TimestampTz(normalized),
+                5 => PgValue::TimestampTzArray(vec![
+                    normalized,
+                    TimestampTz {
+                        timestamp: Timestamp {
+                            date: Date::PositiveInfinity,
+                            time: native_to_time(TimeTime::MIDNIGHT),
+                        },
+                        offset: Offset::WesternHemisphereSecs(0),
+                    },
+                ]),
+                _ => original.clone(),
+            };
+            let decoded: PgValue = row.try_get(index)?;
+            assert_eq!(
+                format!("{decoded:?}"),
+                format!("{expected:?}"),
+                "column {index}"
+            );
+        }
         Ok(())
     }
 
@@ -1890,7 +2745,7 @@ mod tests {
             );
             match PgValue::from_sql(&PgType::LSEG, &wire)? {
                 PgValue::Lseg(lseg) => assert_eq!(lseg, expected),
-                other => panic!("an lseg decoded as {other:?}"),
+                _ => return Err("an lseg decoded as an unexpected variant".into()),
             }
 
             // Round trip through the encoder, then as an lseg[] element.
@@ -1902,7 +2757,7 @@ mod tests {
                 .to_sql_checked(&PgType::LSEG_ARRAY, &mut array)?;
             match PgValue::from_sql(&PgType::LSEG_ARRAY, &array)? {
                 PgValue::LsegArray(lsegs) => assert_eq!(lsegs, vec![expected, expected]),
-                other => panic!("an lseg[] decoded as {other:?}"),
+                _ => return Err("an lseg[] decoded as an unexpected variant".into()),
             }
 
             // A line is three float8s; refuse it rather than misread it.
@@ -1971,6 +2826,66 @@ mod tests {
             assert!(bind(&value, &PgType::INT8).is_err(), "{name} value as int8");
             assert!(bind(&value, &PgType::TEXT).is_ok(), "{name} value as text");
         }
+    }
+
+    #[test]
+    fn fixed_width_arrays_are_refused_for_other_element_types() {
+        let point = (1.5_f64.integer_decode(), (-2.5_f64).integer_decode());
+        let uuid = Uuid::from_u128(123).to_string();
+        for (value, own, other) in [
+            (
+                PgValue::UuidArray(vec![uuid]),
+                PgType::UUID_ARRAY,
+                PgType::INTERVAL_ARRAY,
+            ),
+            (
+                PgValue::PointArray(vec![point]),
+                PgType::POINT_ARRAY,
+                PgType::UUID_ARRAY,
+            ),
+            (
+                PgValue::BoxArray(vec![(point, point)]),
+                PgType::BOX_ARRAY,
+                PgType::LSEG_ARRAY,
+            ),
+            (
+                PgValue::LsegArray(vec![(point, point)]),
+                PgType::LSEG_ARRAY,
+                PgType::BOX_ARRAY,
+            ),
+            (
+                PgValue::PgLsnArray(vec![1]),
+                PgType::PG_LSN_ARRAY,
+                PgType::INT8_ARRAY,
+            ),
+            (
+                PgValue::PathArray(vec![vec![point]]),
+                PgType::PATH_ARRAY,
+                PgType::POLYGON_ARRAY,
+            ),
+            (
+                PgValue::PolygonArray(vec![vec![point]]),
+                PgType::POLYGON_ARRAY,
+                PgType::PATH_ARRAY,
+            ),
+        ] {
+            assert!(bind(&value, &own).is_ok(), "{value:?} as {own}");
+            let err = bind(&value, &other).unwrap_err();
+            assert!(err.is::<WrongType>(), "{value:?} as {other}: {err}");
+        }
+    }
+
+    #[test]
+    fn domain_over_an_array_is_checked_as_its_base_array() {
+        let domain = PgType::new(
+            "intarr".into(),
+            0,
+            Kind::Domain(PgType::INT4_ARRAY),
+            "public".into(),
+        );
+        assert!(bind(&PgValue::Int4Array(vec![1]), &domain).is_ok());
+        assert!(bind(&PgValue::Int8Array(vec![1]), &domain).is_err());
+        assert!(bind(&PgValue::Int4(1), &domain).is_err());
     }
 
     #[test]
@@ -2145,9 +3060,109 @@ mod tests {
         for offset in [
             Offset::EasternHemisphereSecs(86400),
             Offset::WesternHemisphereSecs(86400),
+            Offset::WesternHemisphereSecs(i32::MIN),
         ] {
-            assert!(offset_to_fixed(offset).is_err());
+            assert!(offset_to_utc_offset(offset).is_err());
         }
+    }
+
+    /// A `numeric` decodes to the text PostgreSQL prints for it, not to its
+    /// binary wire bytes read as UTF-8.
+    #[test]
+    fn numeric_decodes_to_its_printed_text() -> TestResult {
+        for text in [
+            "0", "1", "1.5", "-2.50", "12345.6789", "0.0001", "-0.000123", "10000", "99999999",
+            "1e20",
+        ] {
+            let mut wire = BytesMut::new();
+            parse_numeric(text)?.to_sql(&PgType::NUMERIC, &mut wire)?;
+            let PgValue::Numeric(decoded) = PgValue::from_sql(&PgType::NUMERIC, &wire)? else {
+                panic!("{text}")
+            };
+            let expected = pg_bigdecimal::BigDecimal::from_str(text)?;
+            let got = pg_bigdecimal::BigDecimal::from_str(&decoded)?;
+            assert_eq!(got, expected, "{text} decoded as {decoded}");
+            assert!(
+                decoded.len() <= NumericParts::parse(&PgType::NUMERIC, &wire)?.text_len(),
+                "{decoded}"
+            );
+        }
+        // ndigits, weight, sign, dscale, then digits: 1.50 with display scale 2.
+        let wire = [0, 2, 0, 0, 0, 0, 0, 2, 0, 1, 0x13, 0x88];
+        assert!(matches!(
+            PgValue::from_sql(&PgType::NUMERIC, &wire)?,
+            PgValue::Numeric(t) if t == "1.50"
+        ));
+        for (sign, text) in [(0xC000u16, "NaN"), (0xD000, "Infinity"), (0xF000, "-Infinity")] {
+            let [hi, lo] = sign.to_be_bytes();
+            let wire = [0, 0, 0, 0, hi, lo, 0, 0];
+            assert!(matches!(
+                PgValue::from_sql(&PgType::NUMERIC, &wire)?,
+                PgValue::Numeric(t) if t == text
+            ));
+        }
+        // A digit past 9999, an unknown sign, and a digit count past the value.
+        for wire in [
+            &[0, 1, 0, 0, 0, 0, 0, 0, 0x27, 0x10][..],
+            &[0, 0, 0, 0, 0x12, 0x34, 0, 0][..],
+            &[0, 2, 0, 0, 0, 0, 0, 0, 0, 1][..],
+        ] {
+            assert!(PgValue::from_sql(&PgType::NUMERIC, wire).is_err(), "{wire:?}");
+        }
+        let mut wire = BytesMut::new();
+        vec![parse_numeric("1.25")?, parse_numeric("-3")?].to_sql(&PgType::NUMERIC_ARRAY, &mut wire)?;
+        assert!(matches!(
+            PgValue::from_sql(&PgType::NUMERIC_ARRAY, &wire)?,
+            PgValue::NumericArray(v) if v == ["1.25", "-3"]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn money_decodes_to_decimal_text() -> TestResult {
+        for (cents, text) in [
+            (12345i64, "123.45"),
+            (-5, "-0.05"),
+            (0, "0.00"),
+            (i64::MIN, "-92233720368547758.08"),
+            (i64::MAX, "92233720368547758.07"),
+        ] {
+            let mut wire = BytesMut::new();
+            cents.to_sql(&PgType::INT8, &mut wire)?;
+            assert!(matches!(
+                PgValue::from_sql(&PgType::MONEY, &wire)?,
+                PgValue::Money(t) if t == text
+            ));
+            assert!(text.len() <= MONEY_TEXT_LEN);
+        }
+        Ok(())
+    }
+
+    /// JSON comes back as the text the server sent, not parsed and serialized
+    /// again, so key order, spacing and number precision are kept.
+    #[test]
+    fn json_decodes_to_the_server_text() -> TestResult {
+        let text = r#"{"b": 1, "a": 12345678901234567890.5}"#;
+        assert!(matches!(
+            PgValue::from_sql(&PgType::JSON, text.as_bytes())?,
+            PgValue::Json(t) if t == text
+        ));
+        let jsonb = [&[1u8][..], text.as_bytes()].concat();
+        assert!(matches!(
+            PgValue::from_sql(&PgType::JSONB, &jsonb)?,
+            PgValue::Jsonb(t) if t == text
+        ));
+        assert!(PgValue::from_sql(&PgType::JSONB, &[2, b'1']).is_err());
+        assert!(PgValue::from_sql(&PgType::JSONB, &[]).is_err());
+        assert!(PgValue::from_sql(&PgType::JSON, &[0xff]).is_err());
+        let mut wire = BytesMut::new();
+        vec![serde_json::json!({"k": [1, 2]}), serde_json::json!(null)]
+            .to_sql(&PgType::JSONB_ARRAY, &mut wire)?;
+        assert!(matches!(
+            PgValue::from_sql(&PgType::JSONB_ARRAY, &wire)?,
+            PgValue::JsonbArray(v) if v == [r#"{"k":[1,2]}"#, "null"]
+        ));
+        Ok(())
     }
 
     #[test]
@@ -2193,6 +3208,118 @@ mod tests {
             IsNull::Yes
         ));
         Ok(())
+    }
+
+    #[test]
+    fn hstore_by_name_alone_is_not_decoded_as_hstore() {
+        // `CREATE TYPE hstore AS ENUM ('zzzz')` sends its label as text. Read as
+        // an hstore, those bytes are an entry count of about two billion,
+        // which postgres-types would make room for (roughly 100 GB) up front.
+        let label = b"zzzz";
+        for kind in [
+            Kind::Enum(vec!["zzzz".into()]),
+            Kind::Composite(vec![]),
+            Kind::Domain(PgType::TEXT),
+        ] {
+            let ty = PgType::new("hstore".into(), 16384, kind, "public".into());
+            let err = PgValue::from_sql(&ty, label).unwrap_err();
+            assert!(err.to_string().contains("unsupported type"), "{err}");
+        }
+    }
+
+    #[test]
+    fn hstore_count_past_its_length_is_refused() {
+        let ty = PgType::new("hstore".into(), 16384, Kind::Simple, "public".into());
+        // The enum label above, under a real base type named hstore.
+        let err = PgValue::from_sql(&ty, b"zzzz").unwrap_err();
+        assert!(err.to_string().contains("cannot fit"), "{err}");
+        // One entry needs at least 8 bytes; 7 are not enough.
+        let mut wire = 1i32.to_be_bytes().to_vec();
+        wire.extend([0; 7]);
+        assert!(PgValue::from_sql(&ty, &wire).is_err());
+        assert!(PgValue::from_sql(&ty, &(-1i32).to_be_bytes()).is_err());
+        assert!(PgValue::from_sql(&ty, &[0; 3]).is_err());
+        // An empty hstore still decodes.
+        assert!(matches!(
+            PgValue::from_sql(&ty, &0i32.to_be_bytes()),
+            Ok(PgValue::Hstore(pairs)) if pairs.is_empty()
+        ));
+    }
+
+    #[test]
+    fn array_count_past_its_length_is_refused() {
+        fn header(dimensions: &[i32]) -> Vec<u8> {
+            let mut wire = Vec::new();
+            wire.extend(i32::try_from(dimensions.len()).unwrap().to_be_bytes());
+            wire.extend(0i32.to_be_bytes());
+            wire.extend(PgType::INT4.oid().to_be_bytes());
+            for len in dimensions {
+                wire.extend(len.to_be_bytes());
+                wire.extend(1i32.to_be_bytes());
+            }
+            wire
+        }
+        let decode = |wire: &[u8]| PgValue::from_sql(&PgType::INT4_ARRAY, wire);
+        // A server can state any count; this one would ask for about 8 GB.
+        let err = decode(&header(&[i32::MAX])).unwrap_err();
+        assert!(err.to_string().contains("cannot fit"), "{err}");
+        // Each element needs at least its 4-byte length, so two cannot fit in 4.
+        let mut wire = header(&[2]);
+        wire.extend(4i32.to_be_bytes());
+        let err = decode(&wire).unwrap_err();
+        assert!(err.to_string().contains("cannot fit"), "{err}");
+        // Two whole elements still decode.
+        wire.extend(7i32.to_be_bytes());
+        wire.extend(4i32.to_be_bytes());
+        wire.extend(8i32.to_be_bytes());
+        assert!(matches!(decode(&wire), Ok(PgValue::Int4Array(v)) if v == [7, 8]));
+        // A product of dimensions that overflows, and malformed headers.
+        assert!(decode(&header(&[i32::MAX, i32::MAX, i32::MAX])).is_err());
+        assert!(decode(&header(&[-1])).is_err());
+        let mut wire = header(&[]);
+        wire[..4].copy_from_slice(&(-1i32).to_be_bytes());
+        assert!(decode(&wire).is_err());
+        assert!(decode(&header(&[1])[..16]).is_err());
+        assert!(decode(&[0; 11]).is_err());
+        // An empty array still decodes.
+        assert!(matches!(decode(&header(&[])), Ok(PgValue::Int4Array(v)) if v.is_empty()));
+    }
+
+    #[test]
+    fn nested_int2vector_count_past_its_length_is_refused() {
+        fn array(oid: u32, elements: &[&[u8]]) -> Vec<u8> {
+            let mut wire = 1i32.to_be_bytes().to_vec();
+            wire.extend(0i32.to_be_bytes());
+            wire.extend(oid.to_be_bytes());
+            wire.extend(i32::try_from(elements.len()).unwrap().to_be_bytes());
+            wire.extend(1i32.to_be_bytes());
+            for element in elements {
+                wire.extend(i32::try_from(element.len()).unwrap().to_be_bytes());
+                wire.extend(*element);
+            }
+            wire
+        }
+        let decode = |wire: &[u8]| PgValue::from_sql(&PgType::INT2_VECTOR_ARRAY, wire);
+        // The outer array is well formed; its one int2vector states i32::MAX
+        // elements, which `Vec<i16>` alone would make about 4 GB of room for.
+        let mut inner = 1i32.to_be_bytes().to_vec();
+        inner.extend(0i32.to_be_bytes());
+        inner.extend(PgType::INT2.oid().to_be_bytes());
+        inner.extend(i32::MAX.to_be_bytes());
+        inner.extend(1i32.to_be_bytes());
+        let outer = array(PgType::INT2_VECTOR.oid(), &[&inner]);
+        let err = decode(&outer).unwrap_err();
+        assert!(err.to_string().contains("cannot fit"), "{err}");
+        // A whole int2vector still decodes.
+        let mut one = 1i32.to_be_bytes().to_vec();
+        one.extend(0i32.to_be_bytes());
+        one.extend(PgType::INT2.oid().to_be_bytes());
+        one.extend(1i32.to_be_bytes());
+        one.extend(1i32.to_be_bytes());
+        one.extend(2i32.to_be_bytes());
+        one.extend(5i16.to_be_bytes());
+        let outer = array(PgType::INT2_VECTOR.oid(), &[&one]);
+        assert!(matches!(decode(&outer), Ok(PgValue::Int2VectorArray(v)) if v == [vec![5]]));
     }
 
     #[test]

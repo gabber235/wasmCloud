@@ -29,8 +29,6 @@ pub struct Key {
     pub ownership: KeyOwnership,
     /// Whether it names who a connection is.
     pub identity: Identity,
-    /// Whether this setting belongs to one interface entry rather than the binding.
-    pub entry: bool,
 }
 
 /// What a key says about who a connection is.
@@ -57,7 +55,6 @@ const fn host(canonical: &'static str) -> Key {
         aliases: &[],
         ownership: KeyOwnership::Host,
         identity: Identity::None,
-        entry: false,
     }
 }
 
@@ -67,7 +64,6 @@ const fn credential(canonical: &'static str, aliases: &'static [&'static str]) -
         aliases,
         ownership: KeyOwnership::Host,
         identity: Identity::Credential,
-        entry: false,
     }
 }
 
@@ -77,7 +73,6 @@ const fn client_cert(canonical: &'static str) -> Key {
         aliases: &[],
         ownership: KeyOwnership::Host,
         identity: Identity::ClientCert,
-        entry: false,
     }
 }
 
@@ -88,7 +83,6 @@ const fn ceiling(canonical: &'static str) -> Key {
         aliases: &[],
         ownership: KeyOwnership::HostCeiling,
         identity: Identity::None,
-        entry: false,
     }
 }
 
@@ -98,14 +92,6 @@ const fn workload(canonical: &'static str) -> Key {
         aliases: &[],
         ownership: KeyOwnership::Workload,
         identity: Identity::None,
-        entry: false,
-    }
-}
-
-const fn entry(canonical: &'static str) -> Key {
-    Key {
-        entry: true,
-        ..workload(canonical)
     }
 }
 
@@ -137,11 +123,17 @@ pub const KEYS: &[Key] = &[
     client_cert("tls-cert"),
     client_cert("tls-key"),
     host("tls-first"),
+    // How a bucket a workload creates is laid out on the cluster.
+    host("bucket-replicas"),
     // Grants — what it may reach.
     ceiling("subject-allow"),
     ceiling("stream-allow"),
     ceiling("stream-delete-allow"),
     ceiling("bucket-allow"),
+    ceiling("bucket-create-allow"),
+    ceiling("bucket-delete-allow"),
+    ceiling("bucket-max-bytes"),
+    ceiling("bucket-storage-allow"),
     // The workload's own behaviour within that grant.
     workload("ack-mode"),
     workload("request-timeout-ms"),
@@ -150,10 +142,10 @@ pub const KEYS: &[Key] = &[
     workload("subscription-capacity-bytes"),
     workload("max-ack-pending"),
     workload("max-deliver"),
-    entry("jetstream-subscriptions"),
-    entry("core-subscriptions"),
-    entry("kv-watches"),
-    entry("component"),
+    workload("jetstream-subscriptions"),
+    workload("core-subscriptions"),
+    workload("kv-watches"),
+    workload("component"),
 ];
 
 /// The keys whose values name files the host reads.
@@ -260,11 +252,6 @@ pub fn workload_owned() -> impl Iterator<Item = &'static str> {
     KEYS.iter()
         .filter(|key| key.ownership == KeyOwnership::Workload)
         .flat_map(Key::spellings)
-}
-
-/// Settings retained on each selector and handler interface entry.
-pub fn entry_owned() -> impl Iterator<Item = &'static str> {
-    KEYS.iter().filter(|key| key.entry).flat_map(Key::spellings)
 }
 
 #[cfg(test)]

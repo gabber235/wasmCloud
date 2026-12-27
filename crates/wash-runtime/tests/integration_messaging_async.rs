@@ -58,7 +58,7 @@ fn messaging_interface(version: (u64, u64, u64), subscriptions: &str) -> WitInte
             "subscriptions".to_string(),
             subscriptions.to_string(),
         )]),
-        name: None,
+        ..Default::default()
     }
 }
 
@@ -70,6 +70,8 @@ fn async_echo_request(workload_id: &str, host_header: &str, subject: &str) -> Wo
     WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host_header.to_string(),
             annotations: HashMap::new(),
@@ -81,6 +83,7 @@ fn async_echo_request(workload_id: &str, host_header: &str, subject: &str) -> Wo
                     ..Default::default()
                 },
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces,
@@ -95,6 +98,8 @@ fn sync_echo_request(workload_id: &str, host_header: &str, subject: &str) -> Wor
     WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host_header.to_string(),
             annotations: HashMap::new(),

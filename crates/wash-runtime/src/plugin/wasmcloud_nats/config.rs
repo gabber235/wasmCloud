@@ -163,6 +163,97 @@ pub struct PolicySpec {
     pub stream_allow: Vec<String>,
     pub stream_delete_allow: Vec<String>,
     pub bucket_allow: Vec<String>,
+    pub bucket_create_allow: Vec<String>,
+    pub bucket_delete_allow: Vec<String>,
+    /// Largest bucket a workload may create, in bytes. `None` is unlimited,
+    /// which a binding that may create buckets must say as `unlimited`.
+    pub bucket_max_bytes: Option<u64>,
+    /// Replicas for a bucket a workload creates. `None` is the server's
+    /// default, a single replica.
+    pub bucket_replicas: Option<usize>,
+    /// Storage types a workload may create a bucket with.
+    pub bucket_storage_allow: Vec<BucketStorage>,
+}
+
+/// `bucket-create-allow` value that grants any bucket name.
+pub const ANY_BUCKET: &str = "*";
+
+impl PolicySpec {
+    /// Whether creation is granted for any bucket name, so only the JetStream
+    /// account's limits bound how many buckets there can be.
+    #[must_use]
+    pub fn creates_any_bucket(&self) -> bool {
+        self.bucket_create_allow
+            .iter()
+            .any(|name| name == ANY_BUCKET)
+    }
+
+    /// Checks that the JetStream account bounds what `*` creation can use: a
+    /// positive stream limit, and a storage limit for each allowed storage
+    /// type. Uses the replica tier's limits when the account has tiers. `Err`
+    /// names the limits that are unlimited.
+    pub fn check_account_budget(
+        &self,
+        account: &async_nats::jetstream::account::Account,
+    ) -> Result<(), String> {
+        let tier = format!("R{}", self.bucket_replicas.unwrap_or(1));
+        let limits = account
+            .tiers
+            .get(&tier)
+            .map_or(&account.limits, |t| &t.limits);
+        let bounded = |limit: Option<i64>| limit.is_some_and(|n| n > 0);
+        let mut unlimited = Vec::new();
+        if !bounded(limits.max_streams) {
+            unlimited.push("max streams");
+        }
+        if self.bucket_storage_allow.contains(&BucketStorage::File) && !bounded(limits.max_storage)
+        {
+            unlimited.push("max file storage");
+        }
+        if self.bucket_storage_allow.contains(&BucketStorage::Memory) && !bounded(limits.max_memory)
+        {
+            unlimited.push("max memory storage");
+        }
+        if unlimited.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "the operator's `bucket-create-allow: *` lets workloads create any number of \
+             buckets, even when one narrows it to names, so the JetStream account must bound \
+             them, but it has no {} limit; set them on the account, or have the operator list \
+             bucket names instead of `*`",
+            unlimited.join(", ")
+        ))
+    }
+}
+
+/// JetStream's cap on replicas per stream.
+pub const MAX_BUCKET_REPLICAS: usize = 5;
+
+/// Where a workload-created bucket may keep its data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BucketStorage {
+    File,
+    Memory,
+}
+
+impl BucketStorage {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "file" => Some(Self::File),
+            "memory" => Some(Self::Memory),
+            _ => None,
+        }
+    }
+
+    /// The spelling `bucket-storage-allow` takes.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Memory => "memory",
+        }
+    }
 }
 
 /// Backpressure and concurrency bounds, all per-workload.
@@ -587,6 +678,72 @@ fn read<A>(
         None => None,
     };
 
+    let bucket_create_allow = r.list("bucket-create-allow");
+    // Names, or `*` on its own: the operator's explicit opt-in to any name,
+    // bounded by the JetStream account's limits (checked at bind).
+    if let Some(pattern) = bucket_create_allow
+        .iter()
+        .find(|name| *name != ANY_BUCKET && name.contains(['*', '>']))
+    {
+        bail!(
+            "`bucket-create-allow` takes bucket names, or `*` on its own for any name, got \
+             `{pattern}`"
+        );
+    }
+    // Creating storage needs a declared size, so leaving it out never grants
+    // unlimited storage.
+    if !bucket_create_allow.is_empty() && !r.is_set("bucket-max-bytes") {
+        bail!(
+            "`bucket-create-allow` needs `bucket-max-bytes`: the largest bucket a workload may \
+             create, in bytes, or `unlimited` to leave it to the JetStream account limits"
+        );
+    }
+    let bucket_max_bytes = match r.get("bucket-max-bytes") {
+        Some(raw) if raw.expose() == "unlimited" => None,
+        Some(raw) => Some(
+            raw.expose()
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0 && *n <= i64::MAX as u64)
+                .with_context(|| {
+                    format!(
+                        "`bucket-max-bytes` must be a positive integer or `unlimited`, got `{raw}`"
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
+    // Memory buckets take server RAM, so they are opt-in.
+    let bucket_storage_allow = match r.get("bucket-storage-allow") {
+        None => vec![BucketStorage::File],
+        Some(_) => r
+            .list("bucket-storage-allow")
+            .iter()
+            .map(|raw| {
+                BucketStorage::parse(raw).with_context(|| {
+                    format!("`bucket-storage-allow` takes `file` and `memory`, got `{raw}`")
+                })
+            })
+            .collect::<anyhow::Result<_>>()?,
+    };
+
+    let bucket_replicas = match r.get("bucket-replicas") {
+        Some(raw) => Some(
+            raw.expose()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=MAX_BUCKET_REPLICAS).contains(n))
+                .with_context(|| {
+                    format!(
+                        "`bucket-replicas` must be an integer from 1 to {MAX_BUCKET_REPLICAS}, \
+                         got `{raw}`"
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
     let limits = Limits {
         max_in_flight: r.parse_usize("max-in-flight", DEFAULT_MAX_IN_FLIGHT)?,
         subscription_capacity: r
@@ -664,6 +821,11 @@ fn read<A>(
             stream_allow: r.list("stream-allow"),
             stream_delete_allow: r.list("stream-delete-allow"),
             bucket_allow: r.list("bucket-allow"),
+            bucket_create_allow,
+            bucket_delete_allow: r.list("bucket-delete-allow"),
+            bucket_max_bytes,
+            bucket_replicas,
+            bucket_storage_allow,
         },
         limits,
         ack_mode,
@@ -760,11 +922,16 @@ impl NatsConfig {
             &self.policy.stream_allow,
             &self.policy.stream_delete_allow,
             &self.policy.bucket_allow,
+            &self.policy.bucket_create_allow,
+            &self.policy.bucket_delete_allow,
         ] {
             let mut sorted = allow.clone();
             sorted.sort_unstable();
             sorted.hash(&mut hasher);
         }
+        self.policy.bucket_max_bytes.hash(&mut hasher);
+        self.policy.bucket_replicas.hash(&mut hasher);
+        self.policy.bucket_storage_allow.hash(&mut hasher);
         self.ack_mode.hash(&mut hasher);
         self.limits.max_in_flight.hash(&mut hasher);
         self.limits.subscription_capacity.hash(&mut hasher);
@@ -780,6 +947,7 @@ impl NatsConfig {
             jetstream_domain: self.jetstream_domain.clone(),
             inbox_prefix: self.inbox_prefix.clone(),
             credential_fingerprint: hasher.finish(),
+            grant_tls_key: None,
         }
     }
 }
@@ -809,6 +977,16 @@ pub struct ConnKey {
     pub jetstream_domain: Option<String>,
     pub inbox_prefix: Option<String>,
     pub credential_fingerprint: u64,
+    pub(crate) grant_tls_key: Option<std::sync::Arc<str>>,
+}
+
+impl ConnKey {
+    /// Scope this key to the resolved plugin TLS grant, if any.
+    #[must_use]
+    pub(crate) fn with_grant_tls(mut self, grant_tls: Option<&crate::plugin::TlsTrust>) -> Self {
+        self.grant_tls_key = grant_tls.map(|trust| std::sync::Arc::clone(trust.pool_key()));
+        self
+    }
 }
 
 impl std::fmt::Debug for ConnKey {
@@ -1210,6 +1388,226 @@ mod tests {
         .unwrap();
         assert_eq!(grant.policy.stream_delete_allow, ["ORDERS"]);
         assert_ne!(base.connection_key(), grant.connection_key());
+    }
+
+    #[test]
+    fn bucket_admin_grants_are_deny_by_default_and_part_of_connection_identity() {
+        let base = NatsConfig::from_map(&map(&[("servers", "nats://localhost:4222")])).unwrap();
+        assert!(base.policy.bucket_create_allow.is_empty());
+        assert!(base.policy.bucket_delete_allow.is_empty());
+        assert_eq!(base.policy.bucket_max_bytes, None);
+        assert_eq!(base.policy.bucket_replicas, None);
+        assert_eq!(base.policy.bucket_storage_allow, [BucketStorage::File]);
+        for pairs in [
+            &[
+                ("bucket-create-allow", "cache"),
+                ("bucket-max-bytes", "unlimited"),
+            ][..],
+            &[("bucket-delete-allow", "cache")],
+            &[("bucket-max-bytes", "1048576")],
+            &[("bucket-replicas", "3")],
+            &[("bucket-storage-allow", "file,memory")],
+        ] {
+            let mut config = vec![("servers", "nats://localhost:4222")];
+            config.extend_from_slice(pairs);
+            let grant = NatsConfig::from_map(&map(&config)).unwrap();
+            assert_ne!(base.connection_key(), grant.connection_key(), "{pairs:?}");
+        }
+        let grant = NatsConfig::from_map(&map(&[
+            ("servers", "nats://localhost:4222"),
+            ("bucket-create-allow", "cache,sessions"),
+            ("bucket-max-bytes", "1048576"),
+        ]))
+        .unwrap();
+        assert_eq!(grant.policy.bucket_create_allow, ["cache", "sessions"]);
+        assert_eq!(grant.policy.bucket_max_bytes, Some(1_048_576));
+    }
+
+    #[test]
+    fn bucket_max_bytes_must_be_a_positive_integer() {
+        let unlimited = NatsConfig::from_map(&map(&[
+            ("servers", "nats://localhost:4222"),
+            ("bucket-max-bytes", "unlimited"),
+        ]))
+        .unwrap();
+        assert_eq!(unlimited.policy.bucket_max_bytes, None);
+        for bad in ["0", "-1", "lots", "9223372036854775808"] {
+            let err = NatsConfig::from_map(&map(&[
+                ("servers", "nats://localhost:4222"),
+                ("bucket-max-bytes", bad),
+            ]))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("bucket-max-bytes"),
+                "{bad}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn bucket_replicas_must_be_within_jetstreams_range() {
+        for (good, want) in [("1", 1), ("3", 3), ("5", 5)] {
+            let config = NatsConfig::from_map(&map(&[
+                ("servers", "nats://localhost:4222"),
+                ("bucket-replicas", good),
+            ]))
+            .unwrap();
+            assert_eq!(config.policy.bucket_replicas, Some(want));
+        }
+        for bad in ["0", "6", "-1", "three"] {
+            let err = NatsConfig::from_map(&map(&[
+                ("servers", "nats://localhost:4222"),
+                ("bucket-replicas", bad),
+            ]))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("bucket-replicas"),
+                "{bad}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_create_grant_needs_a_declared_size() {
+        let err = NatsConfig::from_map(&map(&[
+            ("servers", "nats://localhost:4222"),
+            ("bucket-create-allow", "cache"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("needs `bucket-max-bytes`"),
+            "{err:#}"
+        );
+        // A size a plugin secret supplies at bind counts as declared.
+        let layer = map(&[
+            ("servers", "nats://localhost:4222"),
+            ("bucket-create-allow", "cache"),
+        ]);
+        assert!(read_pending(&layer, &pending(&["bucket-max-bytes"])).is_ok());
+        // `unlimited` is the explicit way to say no ceiling.
+        let unlimited = NatsConfig::from_map(&map(&[
+            ("servers", "nats://localhost:4222"),
+            ("bucket-create-allow", "cache"),
+            ("bucket-max-bytes", "unlimited"),
+        ]))
+        .unwrap();
+        assert_eq!(unlimited.policy.bucket_max_bytes, None);
+    }
+
+    #[test]
+    fn a_create_grant_lists_names_or_any() {
+        for wildcard in [">", "cache,>", "tenant-*", "a.*"] {
+            let err = NatsConfig::from_map(&map(&[
+                ("servers", "nats://localhost:4222"),
+                ("bucket-create-allow", wildcard),
+                ("bucket-max-bytes", "1024"),
+            ]))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("`*` on its own"),
+                "{wildcard}: {err:#}"
+            );
+        }
+        // `*` on its own is the operator's opt-in to any name.
+        for any in ["*", "cache,*"] {
+            let config = NatsConfig::from_map(&map(&[
+                ("servers", "nats://localhost:4222"),
+                ("bucket-create-allow", any),
+                ("bucket-max-bytes", "1024"),
+            ]))
+            .unwrap();
+            assert!(config.policy.creates_any_bucket(), "{any}");
+        }
+        let named = NatsConfig::from_map(&map(&[
+            ("servers", "nats://localhost:4222"),
+            ("bucket-create-allow", "cache"),
+            ("bucket-max-bytes", "1024"),
+        ]))
+        .unwrap();
+        assert!(!named.policy.creates_any_bucket());
+        // Reading and deleting may still use patterns.
+        assert!(
+            NatsConfig::from_map(&map(&[
+                ("servers", "nats://localhost:4222"),
+                ("bucket-allow", ">"),
+                ("bucket-delete-allow", ">"),
+            ]))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn any_bucket_creation_needs_a_bounded_account() {
+        use async_nats::jetstream::account::{Account, Limits, Tier};
+        let limits = |streams, file, memory| Limits {
+            max_streams: streams,
+            max_storage: file,
+            max_memory: memory,
+            ..Default::default()
+        };
+        let account = |l| Account {
+            limits: l,
+            ..Default::default()
+        };
+        let spec = |storage: &[BucketStorage], replicas| PolicySpec {
+            bucket_create_allow: vec![ANY_BUCKET.to_string()],
+            bucket_storage_allow: storage.to_vec(),
+            bucket_replicas: replicas,
+            ..Default::default()
+        };
+        let file = spec(&[BucketStorage::File], None);
+
+        assert!(
+            file.check_account_budget(&account(limits(Some(10), Some(1 << 20), None)))
+                .is_ok()
+        );
+        // Unlimited (`-1`, read as none) or zero is no bound.
+        let err = file
+            .check_account_budget(&account(limits(None, Some(0), None)))
+            .unwrap_err();
+        assert!(err.contains("max streams, max file storage"), "{err}");
+        // Memory is only required when memory buckets are allowed.
+        let both = spec(&[BucketStorage::File, BucketStorage::Memory], None);
+        let err = both
+            .check_account_budget(&account(limits(Some(10), Some(1 << 20), None)))
+            .unwrap_err();
+        assert!(err.contains("max memory storage"), "{err}");
+
+        // A tiered account is checked at the replica count's tier.
+        let mut tiered = account(limits(None, None, None));
+        tiered.tiers.insert(
+            "R3".to_string(),
+            Tier {
+                limits: limits(Some(5), Some(1 << 20), None),
+                ..Default::default()
+            },
+        );
+        assert!(
+            spec(&[BucketStorage::File], Some(3))
+                .check_account_budget(&tiered)
+                .is_ok()
+        );
+        assert!(file.check_account_budget(&tiered).is_err());
+    }
+
+    #[test]
+    fn bucket_storage_allow_defaults_to_file() {
+        let read = |value: &str| {
+            NatsConfig::from_map(&map(&[
+                ("servers", "nats://localhost:4222"),
+                ("bucket-storage-allow", value),
+            ]))
+        };
+        assert_eq!(
+            read("memory").unwrap().policy.bucket_storage_allow,
+            [BucketStorage::Memory]
+        );
+        assert_eq!(
+            read("file, memory").unwrap().policy.bucket_storage_allow,
+            [BucketStorage::File, BucketStorage::Memory]
+        );
+        let err = read("ram").unwrap_err();
+        assert!(err.to_string().contains("bucket-storage-allow"), "{err:#}");
     }
 
     #[test]

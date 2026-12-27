@@ -35,16 +35,7 @@ const PLUGIN_ID: &str = "acme-events-plugin";
 /// workload serves. One manifest entry covers both directions, since interface
 /// matching already looks at a workload's exports as well as its imports.
 fn acme_events_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "events".to_string(),
-        interfaces: ["control".to_string(), "handler".to_string()]
-            .into_iter()
-            .collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:events/control,handler@0.1.0")
 }
 
 /// An `events-caller` workload with a caller-chosen id (so a test can name it
@@ -54,6 +45,8 @@ fn events_workload(workload_id: &str, host: &str, tag: &str) -> WorkloadStartReq
     WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host.to_string(),
             annotations: HashMap::new(),
@@ -429,14 +422,7 @@ async fn test_callable_reports_each_workloads_callable_interfaces() -> Result<()
 /// it imports nothing else of the package, so its manifest entry names only
 /// what the service's own world has.
 fn acme_events_handler_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "events".to_string(),
-        interfaces: ["handler".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:events/handler@0.1.0")
 }
 
 /// A workload whose only item is a SERVICE exporting `acme:events/handler`.
@@ -444,6 +430,8 @@ fn events_service_workload(workload_id: &str, tag: &str) -> WorkloadStartRequest
     WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: workload_id.to_string(),
             annotations: HashMap::new(),
@@ -455,6 +443,7 @@ fn events_service_workload(workload_id: &str, tag: &str) -> WorkloadStartRequest
                     ..LocalResources::default()
                 },
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: vec![acme_events_handler_interface()],

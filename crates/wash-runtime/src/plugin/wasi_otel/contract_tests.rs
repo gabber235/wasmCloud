@@ -1,19 +1,28 @@
 use super::*;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::engine::workload::WorkloadComponent;
 use bindings::wasi::{
     clocks::wall_clock::Datetime,
     otel::{logs as l, metrics as m, tracing as t, types},
 };
+use opentelemetry::KeyValue;
 use opentelemetry::logs::{AnyValue, Severity};
 use opentelemetry::trace::{SpanId, SpanKind, Status};
-use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::logs::InMemoryLogExporter;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
+use opentelemetry_sdk::logs::{InMemoryLogExporter, LogBatch, LogExporter};
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
-use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader};
-use opentelemetry_sdk::trace::{BatchSpanProcessor, SimpleSpanProcessor, SpanData, SpanExporter};
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, Temporality};
+use opentelemetry_sdk::trace::{
+    InMemorySpanExporter, SdkTracerProvider, SimpleSpanProcessor, SpanData, SpanExporter,
+};
+use tokio::sync::Semaphore;
+use tracing::Instrument as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 const LINK_SPAN_ID: &str = "1111111111111111";
@@ -83,9 +92,9 @@ fn record(severity: Option<u8>) -> l::LogRecord {
     l::LogRecord {
         timestamp: Some(time()),
         observed_timestamp: Some(time()),
-        severity_text: None,
+        severity_text: Some("ERROR".into()),
         severity_number: severity,
-        body: Some("hello".into()),
+        body: Some("\"hello\"".into()),
         attributes: Some(attributes()),
         event_name: Some("guest-log".into()),
         resource: None,
@@ -167,101 +176,108 @@ fn context(plugin: Option<Arc<WasiOtel>>) -> SharedCtx {
     SharedCtx::new(builder.build())
 }
 
-/// Exports every span it is handed and keeps them through shutdown, so a test
-/// can read them after the component's exporter thread has drained.
-#[derive(Clone, Debug, Default)]
-struct Captured(Arc<Mutex<Vec<SpanData>>>);
+/// Hands every component a processor from `build`, and keeps the resources the
+/// plugin asked for them with.
+struct Factory<F> {
+    build: F,
+    resources: Arc<Mutex<Vec<Resource>>>,
+}
 
-impl Captured {
-    fn spans(&self) -> Vec<SpanData> {
-        self.0.lock().unwrap().clone()
+impl<F> std::fmt::Debug for Factory<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Factory")
     }
 }
 
-impl SpanExporter for Captured {
-    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-        self.0.lock().unwrap().extend(batch);
-        Ok(())
-    }
-}
-
-/// Hands each bound component a processor exporting straight to `exporter`.
-#[derive(Debug)]
-struct ExportTo<E>(E);
-
-impl<E> WasiOtelSpanProcessorFactory for ExportTo<E>
+impl<F> WasiOtelSpanProcessorFactory for Factory<F>
 where
-    E: SpanExporter + Clone + std::fmt::Debug + 'static,
+    F: Fn() -> Box<dyn SpanProcessor> + Send + Sync + 'static,
 {
-    fn create(&self, _resource: &opentelemetry_sdk::Resource) -> Box<dyn SpanProcessor> {
-        Box::new(SimpleSpanProcessor::new(self.0.clone()))
+    fn create(&self, resource: &Resource) -> Box<dyn SpanProcessor> {
+        self.resources.lock().unwrap().push(resource.clone());
+        (self.build)()
     }
 }
 
-/// Hands each bound component the batch processor the default OTLP path
-/// builds, exporting to `exporter`.
-#[derive(Debug)]
-struct BatchTo<E>(E);
-
-impl<E> WasiOtelSpanProcessorFactory for BatchTo<E>
-where
-    E: SpanExporter + Clone + std::fmt::Debug + 'static,
-{
-    fn create(&self, _resource: &opentelemetry_sdk::Resource) -> Box<dyn SpanProcessor> {
-        Box::new(BatchSpanProcessor::builder(self.0.clone()).build())
-    }
+fn config_with(
+    build: impl Fn() -> Box<dyn SpanProcessor> + Send + Sync + 'static,
+) -> WasiOtelConfig {
+    WasiOtelConfig::builder()
+        .span_processor_factory(Arc::new(Factory {
+            build,
+            resources: Arc::default(),
+        }))
+        .build()
 }
 
-/// A plugin whose span processors export to `exporter`, with the test
-/// context's component bound the way `on_workload_item_bind` binds it.
-async fn plugin_tracing_to<E>(exporter: E) -> Arc<WasiOtel>
-where
-    E: SpanExporter + Clone + std::fmt::Debug + 'static,
-{
-    plugin_with_processors(Arc::new(ExportTo(exporter))).await
-}
-
-/// A plugin whose span processors come from `factory`, bound as
-/// [`plugin_tracing_to`] binds them.
-async fn plugin_with_processors(factory: Arc<dyn WasiOtelSpanProcessorFactory>) -> Arc<WasiOtel> {
-    let plugin = Arc::new(WasiOtel::new(
-        WasiOtelConfig::builder()
-            .span_processor_factory(factory)
-            .build(),
-    ));
-    let resource = opentelemetry_sdk::Resource::builder_empty().build();
-    let processor = plugin.create_span_processor(&resource).unwrap().unwrap();
-    let mut tracker = plugin.tracker.write().await;
-    tracker.workloads.insert(
-        "workload".into(),
-        crate::plugin::WorkloadTrackerItem {
-            workload_data: None,
-            components: std::collections::HashMap::from([(
-                "component".to_string(),
-                component_context(Arc::from("component"), processor, 16),
-            )]),
-        },
+/// A component with a fixed id in the workload `workload`.
+fn component(id: &str, name: &str, workload: &str, namespace: &str) -> WorkloadComponent {
+    let engine = wasmtime::Engine::default();
+    let mut component = WorkloadComponent::new(
+        workload,
+        format!("{name}-rollout"),
+        namespace,
+        name,
+        wasmtime::component::Component::new(&engine, wat::parse_str("(component)").unwrap())
+            .unwrap(),
+        wasmtime::component::Linker::new(&engine),
+        Vec::new(),
+        crate::types::LocalResources::default(),
+        Arc::default(),
+        crate::engine::instance_pool::InstancePolicy::Ephemeral,
     );
-    tracker
-        .components
-        .insert("component".into(), "workload".into());
-    drop(tracker);
+    component.id = id.into();
+    component
+}
+
+/// A plugin whose processors come from `build`, collecting the spans of the
+/// component [`context`] runs.
+fn plugin_processing_with(
+    build: impl Fn() -> Box<dyn SpanProcessor> + Send + Sync + 'static,
+) -> Arc<WasiOtel> {
+    let plugin = Arc::new(WasiOtel::new(config_with(build)));
+    plugin
+        .track_spans(&component("component", "orders", "workload", "shop"))
+        .unwrap();
     plugin
 }
 
-/// Shut the test component's span exporter down, the way unbinding its
-/// workload does, so every span it was handed has been exported.
-async fn drain_component_spans(plugin: &WasiOtel) {
-    plugin
-        .tracker
-        .write()
-        .await
-        .remove_workload_with_cleanup(
-            "workload",
-            |_| async {},
-            |component| async move { component.shutdown() },
-        )
-        .await;
+/// A plugin that exports each span before `on-end` returns.
+fn plugin_tracing_to(exporter: impl SpanExporter + Clone + 'static) -> Arc<WasiOtel> {
+    plugin_processing_with(move || Box::new(SimpleSpanProcessor::new(exporter.clone())))
+}
+
+/// A plugin that exports through the batch processor the OTLP path uses.
+fn plugin_batching_to(exporter: impl SpanExporter + Clone + 'static) -> Arc<WasiOtel> {
+    plugin_processing_with(move || Box::new(BatchSpanProcessor::builder(exporter.clone()).build()))
+}
+
+/// Calls the interfaces that take the store as a guest's import would.
+fn with_access<R>(
+    plugin: Option<Arc<WasiOtel>>,
+    call: impl FnOnce(Access<'_, SharedCtx, SharedCtx>) -> R,
+) -> R {
+    let context = context(plugin);
+    let mut store = wasmtime::Store::new(&wasmtime::Engine::default(), context);
+    call(Access::<_, SharedCtx>::new(
+        wasmtime::AsContextMut::as_context_mut(&mut store),
+        extract_active_ctx,
+    ))
+}
+
+fn end_span(plugin: &Arc<WasiOtel>, span: t::SpanData) {
+    with_access(Some(plugin.clone()), |host| {
+        <SharedCtx as t::HostWithStore<SharedCtx>>::on_end(host, span)
+    })
+    .unwrap();
+}
+
+fn outer_span_context(plugin: Option<Arc<WasiOtel>>) -> t::SpanContext {
+    with_access(
+        plugin,
+        <SharedCtx as t::HostWithStore<SharedCtx>>::outer_span_context,
+    )
+    .unwrap()
 }
 
 /// Every f64 point by metric name: `None` for a gauge, `Some(is_monotonic)` for a sum.
@@ -340,23 +356,53 @@ fn the_plugin_declares_every_wasi_otel_interface() {
 async fn unconfigured_signals_are_safe_and_missing_metrics_are_reported() {
     for plugin in [None, Some(Arc::new(WasiOtel::default()))] {
         let present = plugin.is_some();
-        let mut shared = context(plugin);
+        let mut shared = context(plugin.clone());
         let mut ctx = extract_active_ctx(&mut shared);
         for severity in [None, Some(9), Some(13), Some(17), Some(24)] {
             l::Host::on_emit(&mut ctx, record(severity)).await.unwrap();
         }
         t::Host::on_start(&mut ctx, span_context()).await.unwrap();
-        t::Host::on_end(&mut ctx, span()).await.unwrap();
+        with_access(plugin.clone(), |host| {
+            <SharedCtx as t::HostWithStore<SharedCtx>>::on_end(host, span())
+        })
+        .unwrap();
         assert_eq!(
             m::Host::export(&mut ctx, metrics()).await.unwrap().is_err(),
             present
         );
+        let outer = outer_span_context(plugin);
+        assert!(outer.trace_id.is_empty());
+        assert!(outer.span_id.is_empty());
+        assert_eq!(outer.trace_flags, WitTraceFlags::empty());
+        assert!(!outer.is_remote);
+        assert!(outer.trace_state.is_empty());
     }
 }
 
 #[tokio::test]
 async fn guest_log_severity_picks_the_host_log_level() {
     use tracing::Level;
+    const CHILD: &str = "WASH_TEST_OTEL_LOG_LEVELS";
+
+    // Callsite interest is process-global. Capture events without parallel tests
+    // registering the same callsites under a different default subscriber.
+    if std::env::var_os(CHILD).is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::guest_log_severity_picks_the_host_log_level");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "guest log severity capture failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let levels = Levels::default();
     let _guard =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(levels.clone()));
@@ -389,10 +435,10 @@ async fn guest_log_severity_picks_the_host_log_level() {
 
 #[tokio::test]
 async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
-    let spans = Captured::default();
+    let spans = InMemorySpanExporter::default();
     let logs = InMemoryLogExporter::default();
     let metrics_exporter = InMemoryMetricExporter::default();
-    let plugin = plugin_tracing_to(spans.clone()).await;
+    let plugin = plugin_tracing_to(spans.clone());
     *plugin.logger_provider.write().await = Some(
         SdkLoggerProvider::builder()
             .with_simple_exporter(logs.clone())
@@ -403,15 +449,14 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
             .with_reader(PeriodicReader::builder(metrics_exporter.clone()).build())
             .build(),
     );
-    let service_name = plugin.config.service_name.clone();
+    let service_name = plugin.scope_name();
     let mut shared = context(Some(plugin.clone()));
     let mut ctx = extract_active_ctx(&mut shared);
-    t::Host::on_end(&mut ctx, span()).await.unwrap();
+    end_span(&plugin, span());
     l::Host::on_emit(&mut ctx, record(Some(17))).await.unwrap();
     m::Host::export(&mut ctx, metrics()).await.unwrap().unwrap();
 
-    drain_component_spans(&plugin).await;
-    let exported = spans.spans();
+    let exported = spans.get_finished_spans().unwrap();
     assert_eq!(exported.len(), 1);
     let exported = &exported[0];
     assert_eq!(exported.name, "request");
@@ -427,7 +472,6 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
     );
     assert_eq!(exported.parent_span_id.to_string(), "fedcba9876543210");
     assert_eq!(exported.span_kind, SpanKind::Server);
-    // Guest attribute values are JSON and keep their type.
     assert_eq!(exported.attributes, vec![KeyValue::new("route", "/hello")]);
     assert_eq!(exported.status, Status::Ok);
     assert_eq!(exported.start_time, UNIX_EPOCH + Duration::new(10, 20));
@@ -445,6 +489,7 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
     let log = &emitted[0];
     assert_eq!(log.instrumentation.name(), service_name);
     assert_eq!(log.record.severity_number(), Some(Severity::Error));
+    assert_eq!(log.record.severity_text(), Some("ERROR"));
     assert_eq!(log.record.body(), Some(&AnyValue::String("hello".into())));
     let trace = log.record.trace_context().expect("trace context");
     assert_eq!(trace.trace_id.to_string(), span_context().trace_id);
@@ -456,18 +501,22 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
         .collect::<BTreeMap<_, _>>();
     assert_eq!(
         attributes.get("route"),
-        Some(&AnyValue::String("\"/hello\"".into()))
+        Some(&AnyValue::String("/hello".into()))
     );
     assert_eq!(
         attributes.get("resource.service.name"),
-        Some(&AnyValue::String(service_name.clone().into()))
+        plugin
+            .resource()
+            .get(&"service.name".into())
+            .map(|name| AnyValue::String(name.to_string().into()))
+            .as_ref()
     );
     assert_eq!(
         attributes.get("instrumentation_scope.name"),
         Some(&AnyValue::String("guest".into()))
     );
 
-    let route = vec![KeyValue::new("route", "\"/hello\"")];
+    let route = vec![KeyValue::new("route", "/hello")];
     let points = f64_points(&metrics_exporter.get_finished_metrics().unwrap());
     assert_eq!(points["temperature"], (None, 1.5, route.clone()));
     assert_eq!(points["requests"], (Some(true), 3.0, route.clone()));
@@ -475,17 +524,77 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
 
     plugin.stop().await.unwrap();
     plugin.stop().await.unwrap();
+    assert!(plugin.span_processors.read().unwrap().workloads.is_empty());
     assert!(plugin.logger_provider.read().await.is_none());
     assert!(plugin.meter_provider.read().await.is_none());
 }
 
 #[tokio::test]
-async fn stop_drains_queued_spans() {
-    let names = SpanNames::default();
-    let plugin = plugin_tracing_to(names.clone()).await;
+async fn exported_records_carry_typed_values() {
+    let spans = InMemorySpanExporter::default();
+    let logs = InMemoryLogExporter::default();
+    let plugin = plugin_tracing_to(spans.clone());
+    *plugin.logger_provider.write().await = Some(
+        SdkLoggerProvider::builder()
+            .with_simple_exporter(logs.clone())
+            .build(),
+    );
     let mut shared = context(Some(plugin.clone()));
     let mut ctx = extract_active_ctx(&mut shared);
-    t::Host::on_end(&mut ctx, span()).await.unwrap();
+
+    let typed = || {
+        vec![types::KeyValue {
+            key: "status".into(),
+            value: "200".into(),
+        }]
+    };
+    let mut span = span();
+    span.attributes = typed();
+    span.events[0].attributes = typed();
+    span.links[0].attributes = typed();
+    end_span(&plugin, span);
+
+    let mut log = record(Some(9));
+    log.body = Some(r#"{"status":200}"#.into());
+    log.attributes = Some(typed());
+    log.resource = Some(types::Resource {
+        attributes: typed(),
+        schema_url: None,
+    });
+    l::Host::on_emit(&mut ctx, log).await.unwrap();
+
+    let expected = vec![KeyValue::new("status", 200_i64)];
+    let exported = spans.get_finished_spans().unwrap();
+    assert_eq!(exported[0].attributes, expected);
+    assert_eq!(exported[0].events.events[0].attributes, expected);
+    assert_eq!(exported[0].links.links[0].attributes, expected);
+
+    let emitted = logs.get_emitted_logs().unwrap();
+    assert_eq!(
+        emitted[0].record.body(),
+        Some(&AnyValue::Map(Box::new(std::collections::HashMap::from([
+            ("status".into(), AnyValue::Int(200))
+        ]))))
+    );
+    assert!(
+        emitted[0]
+            .record
+            .attributes_iter()
+            .any(|(key, value)| key.as_str() == "status" && *value == AnyValue::Int(200))
+    );
+    assert!(
+        emitted[0]
+            .record
+            .attributes_iter()
+            .any(|(key, value)| key.as_str() == "resource.status" && *value == AnyValue::Int(200))
+    );
+}
+
+#[tokio::test]
+async fn stop_drains_batched_spans() {
+    let names = SpanNames::default();
+    let plugin = plugin_batching_to(names.clone());
+    end_span(&plugin, span());
     plugin.stop().await.unwrap();
     assert_eq!(*names.0.lock().unwrap(), ["request"]);
 }
@@ -507,18 +616,275 @@ async fn export_reports_a_flush_failure() {
     assert!(error.starts_with("Failed to flush metrics"), "{error}");
 }
 
-#[tokio::test]
-async fn root_spans_have_no_parent() {
-    let spans = Captured::default();
-    let plugin = plugin_tracing_to(spans.clone()).await;
+/// An exporter whose transport, like OTLP's, only progresses while the runtime
+/// it was built on does. Each export adds a permit to `started`, then waits for
+/// one from `release`, and fails if `failing` is set by then.
+#[derive(Clone, Debug)]
+struct RuntimeBoundExporter {
+    runtime: tokio::runtime::Handle,
+    started: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+    failing: Arc<AtomicBool>,
+}
+
+impl RuntimeBoundExporter {
+    async fn send(&self) -> OTelSdkResult {
+        let (started, release) = (self.started.clone(), self.release.clone());
+        let sent = self.runtime.spawn(async move {
+            started.add_permits(1);
+            release.acquire().await.unwrap().forget();
+        });
+        sent.await
+            .map_err(|error| OTelSdkError::InternalFailure(error.to_string()))?;
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(OTelSdkError::InternalFailure("rejected".into()));
+        }
+        Ok(())
+    }
+}
+
+impl SpanExporter for RuntimeBoundExporter {
+    async fn export(&self, _batch: Vec<SpanData>) -> OTelSdkResult {
+        self.send().await
+    }
+}
+
+impl LogExporter for RuntimeBoundExporter {
+    async fn export(&self, _batch: LogBatch<'_>) -> OTelSdkResult {
+        self.send().await
+    }
+}
+
+impl PushMetricExporter for RuntimeBoundExporter {
+    async fn export(&self, _metrics: &ResourceMetrics) -> OTelSdkResult {
+        self.send().await
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn temporality(&self) -> Temporality {
+        Temporality::Cumulative
+    }
+}
+
+/// A plugin exporting metrics through the current runtime.
+async fn runtime_bound_plugin() -> (Arc<WasiOtel>, RuntimeBoundExporter) {
+    let exporter = RuntimeBoundExporter {
+        runtime: tokio::runtime::Handle::current(),
+        started: Arc::new(Semaphore::new(0)),
+        release: Arc::new(Semaphore::new(0)),
+        failing: Arc::default(),
+    };
+    let plugin = Arc::new(WasiOtel::default());
+    *plugin.meter_provider.write().await = Some(
+        SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build(),
+    );
+    (plugin, exporter)
+}
+
+/// Runs `test` on a runtime with a single worker. The watchdog is outside that
+/// runtime, because a blocked worker can keep Tokio's timers from firing.
+fn on_one_worker(test: impl Future<Output = ()> + Send + 'static) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let test = runtime.spawn(async move {
+        test.await;
+        done.send(()).unwrap();
+    });
+
+    let outcome = finished.recv_timeout(Duration::from_secs(20));
+    if outcome == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
+        let panic = runtime.block_on(test).unwrap_err().into_panic();
+        runtime.shutdown_background();
+        std::panic::resume_unwind(panic);
+    }
+    // Dropping the runtime would wait forever for a blocked worker.
+    runtime.shutdown_background();
+    outcome.expect("the runtime deadlocked");
+}
+
+#[test]
+fn a_metrics_flush_leaves_the_runtime_running() {
+    on_one_worker(async {
+        let (plugin, exporter) = runtime_bound_plugin().await;
+        let export = tokio::spawn(export_metrics(plugin.clone()));
+
+        exporter.started.acquire().await.unwrap().forget();
+        tokio::spawn(async {}).await.unwrap();
+        assert!(!export.is_finished());
+        assert!(plugin.meter_provider.try_write().is_ok());
+
+        exporter.release.add_permits(1);
+        export.await.unwrap().unwrap();
+    });
+}
+
+async fn export_metrics(plugin: Arc<WasiOtel>) -> Result<(), String> {
+    let mut shared = context(Some(plugin));
+    let mut ctx = extract_active_ctx(&mut shared);
+    m::Host::export(&mut ctx, metrics()).await.unwrap()
+}
+
+#[test]
+fn queued_exports_share_one_flush_and_its_outcome() {
+    on_one_worker(async {
+        for failing in [false, true] {
+            let (plugin, exporter) = runtime_bound_plugin().await;
+            let first = tokio::spawn(export_metrics(plugin.clone()));
+            exporter.started.acquire().await.unwrap().forget();
+
+            let queued = [(); 3].map(|()| tokio::spawn(export_metrics(plugin.clone())));
+            while plugin.flush_requests.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+
+            exporter.release.add_permits(1);
+            first.await.unwrap().unwrap();
+
+            // The queued exports need only this one further flush.
+            exporter.started.acquire().await.unwrap().forget();
+            exporter.failing.store(failing, Ordering::SeqCst);
+            exporter.release.add_permits(1);
+            for export in queued {
+                assert_eq!(export.await.unwrap().is_err(), failing);
+            }
+            assert_eq!(exporter.started.available_permits(), 0);
+        }
+    });
+}
+
+#[test]
+fn stuck_flushes_time_out_without_stacking_up() {
+    on_one_worker(async {
+        let (plugin, exporter) = runtime_bound_plugin().await;
+        let mut plugin = Arc::into_inner(plugin).unwrap();
+        plugin.flush_budget = Duration::from_millis(500);
+        let plugin = Arc::new(plugin);
+
+        let stuck = [(); 3].map(|()| tokio::spawn(export_metrics(plugin.clone())));
+        for export in stuck {
+            let error = export.await.unwrap().unwrap_err();
+            assert!(error.starts_with("Failed to flush metrics"), "{error}");
+        }
+
+        // Only the first of those reached the exporter, so once it is released
+        // the next export is the second one the exporter sees.
+        exporter.release.add_permits(10);
+        export_metrics(plugin).await.unwrap();
+        assert_eq!(exporter.started.available_permits(), 2);
+    });
+}
+
+/// A plugin with one signal, holding something its shutdown has to export
+/// through the current runtime.
+async fn pending_signal(signal: &str) -> (Arc<WasiOtel>, RuntimeBoundExporter) {
+    let (plugin, exporter) = runtime_bound_plugin().await;
+    if signal == "metrics" {
+        use opentelemetry::metrics::MeterProvider as _;
+        let provider = plugin.meter_provider.read().await;
+        let meter = provider.as_ref().unwrap().meter("test");
+        meter.u64_counter("requests").build().add(1, &[]);
+        drop(provider);
+        return (plugin, exporter);
+    }
+
+    if signal == "traces" {
+        let plugin = plugin_batching_to(exporter.clone());
+        end_span(&plugin, span());
+        return (plugin, exporter);
+    }
+
+    *plugin.meter_provider.write().await = None;
+    *plugin.logger_provider.write().await = Some(
+        SdkLoggerProvider::builder()
+            .with_batch_exporter(exporter.clone())
+            .build(),
+    );
     let mut shared = context(Some(plugin.clone()));
     let mut ctx = extract_active_ctx(&mut shared);
+    l::Host::on_emit(&mut ctx, record(Some(9))).await.unwrap();
+    (plugin, exporter)
+}
+
+#[test]
+fn stopping_leaves_the_runtime_running() {
+    on_one_worker(async {
+        for signal in ["traces", "logs", "metrics"] {
+            let (plugin, exporter) = pending_signal(signal).await;
+            let stop = tokio::spawn(async move { plugin.stop().await.unwrap() });
+            exporter.started.acquire().await.unwrap().forget();
+            assert!(!stop.is_finished(), "{signal}");
+
+            exporter.release.add_permits(1);
+            stop.await.unwrap();
+        }
+    });
+}
+
+/// Unbinding waits for the component's spans, without holding up the runtime
+/// or the spans of components that are still bound.
+#[test]
+fn unbinding_drains_the_components_spans_and_leaves_the_others() {
+    on_one_worker(async {
+        let (plugin, exporter) = pending_signal("traces").await;
+        plugin
+            .track_spans(&component("other", "billing", "other-workload", "shop"))
+            .unwrap();
+        let unbinding = plugin.clone();
+        let unbind = tokio::spawn(async move {
+            let interfaces = std::collections::HashSet::new();
+            unbinding
+                .on_workload_unbind("workload", WitInterfaces::new(&interfaces))
+                .await
+        });
+        exporter.started.acquire().await.unwrap().forget();
+        assert!(!unbind.is_finished());
+        // Unbound already, so a late span goes nowhere.
+        end_span(&plugin, span());
+        {
+            let processors = plugin.span_processors.try_read().unwrap();
+            assert!(processors.get_component_data("component").is_none());
+            assert!(processors.get_component_data("other").is_some());
+        }
+
+        exporter.release.add_permits(1);
+        unbind.await.unwrap().unwrap();
+        assert_eq!(exporter.started.available_permits(), 0);
+    });
+}
+
+#[test]
+fn shutdown_gives_up_on_a_stuck_exporter() {
+    on_one_worker(async {
+        let (plugin, _exporter) = pending_signal("traces").await;
+        let started = std::time::Instant::now();
+        plugin.shut_down_providers(Duration::from_millis(100)).await;
+        // Well short of the SDK's own timeouts.
+        assert!(started.elapsed() < Duration::from_secs(4));
+    });
+}
+
+#[test]
+fn root_spans_have_no_parent() {
+    let spans = InMemorySpanExporter::default();
+    let plugin = plugin_tracing_to(spans.clone());
 
     let mut root = span();
     root.parent_span_id = "0000000000000000".into();
-    t::Host::on_end(&mut ctx, root).await.unwrap();
-    plugin.stop().await.unwrap();
-    let exported = spans.spans();
+    end_span(&plugin, root);
+    let exported = spans.get_finished_spans().unwrap();
     assert_eq!(exported.len(), 1);
     assert_eq!(exported[0].parent_span_id, SpanId::INVALID);
     assert_eq!(
@@ -527,23 +893,185 @@ async fn root_spans_have_no_parent() {
     );
 }
 
-/// The fork hands every span a guest reports to the component's processor,
-/// whatever its sampled flag says, and the batch processor the default OTLP
-/// path builds exports it, as docs/typewriter-patches.md records.
+/// The component's processor decides about a span whose sampled flag is clear,
+/// and the batch processor the OTLP path uses exports it.
 #[tokio::test]
-async fn unsampled_guest_spans_are_still_exported() {
-    let spans = Captured::default();
-    let plugin = plugin_with_processors(Arc::new(BatchTo(spans.clone()))).await;
-    let mut shared = context(Some(plugin.clone()));
-    let mut ctx = extract_active_ctx(&mut shared);
-
+async fn unsampled_spans_reach_the_batch_exporter() {
+    let names = SpanNames::default();
+    let plugin = plugin_batching_to(names.clone());
     let mut unsampled = span();
     unsampled.span_context.trace_flags = WitTraceFlags::empty();
-    t::Host::on_end(&mut ctx, unsampled).await.unwrap();
+    end_span(&plugin, unsampled);
     plugin.stop().await.unwrap();
-    let exported = spans.spans();
-    assert_eq!(exported.len(), 1);
-    assert!(!exported[0].span_context.is_sampled());
+    assert_eq!(*names.0.lock().unwrap(), ["request"]);
+}
+
+/// The context is that of the host's tracing span, whether or not the
+/// OpenTelemetry context is attached to the thread.
+#[tokio::test]
+async fn outer_context_is_the_calling_host_span() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let provider = SdkTracerProvider::builder().build();
+    let _guard = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")))
+        .set_default();
+    let mut caller = span_context();
+    caller.is_remote = true;
+    caller.trace_state = vec![("vendor".into(), "state".into())];
+    let host_span = tracing::info_span!("host");
+    host_span
+        .set_parent(
+            opentelemetry::Context::new()
+                .with_remote_span_context(convert::wit_span_context_to_otel(&caller)),
+        )
+        .unwrap();
+    let expected = host_span.context().span().span_context().clone();
+
+    let actual = async { outer_span_context(None) }
+        .instrument(host_span)
+        .await;
+    assert_eq!(actual.trace_id, caller.trace_id);
+    assert_eq!(actual.span_id, expected.span_id().to_string());
+    assert_ne!(actual.span_id, caller.span_id);
+    assert_eq!(actual.trace_flags, WitTraceFlags::SAMPLED);
+    assert_eq!(actual.trace_state, caller.trace_state);
+}
+
+/// Records the calls a processor gets.
+#[derive(Clone, Debug, Default)]
+struct Recorded(Arc<Mutex<Vec<String>>>);
+
+impl SpanProcessor for Recorded {
+    fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+
+    fn on_end(&self, span: SpanData) {
+        self.0.lock().unwrap().push(span.name.into_owned());
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.0.lock().unwrap().push("flush".into());
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        self.0.lock().unwrap().push("shutdown".into());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_injected_processor_gets_spans_then_a_flush_and_shutdown() {
+    let recorded = Recorded::default();
+    let calls = recorded.0.clone();
+    let plugin = plugin_processing_with(move || Box::new(recorded.clone()));
+    end_span(&plugin, span());
+    plugin.stop().await.unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["request", "flush", "shutdown"]);
+}
+
+/// Each component's spans carry its own identity under the environment's other
+/// attributes. `OTEL_SERVICE_NAME` names the host, so it never renames them.
+#[test]
+fn component_resources_identify_the_component() {
+    let vars = [
+        ("OTEL_SERVICE_NAME", Some("the-host")),
+        (
+            "OTEL_RESOURCE_ATTRIBUTES",
+            Some("deployment.environment=test,service.namespace=the-host"),
+        ),
+    ];
+    for (configured, expected) in [
+        (None, ["orders", "billing"]),
+        (Some("  "), ["orders", "billing"]),
+        (Some("configured"), ["configured", "configured"]),
+    ] {
+        let resources = Arc::<Mutex<Vec<Resource>>>::default();
+        let mut config = config_with(|| unreachable!());
+        config.service_name = configured.map(String::from);
+        config.span_processor_factory = Some(Arc::new(Factory {
+            build: || Box::new(Recorded::default()) as Box<dyn SpanProcessor>,
+            resources: resources.clone(),
+        }));
+        let plugin = WasiOtel::new(config);
+        crate::env_guard::with_vars(vars, || {
+            for component in [
+                component("id-a", "orders", "instance-a", "shop"),
+                component("id-b", "billing", "instance-b", "finance"),
+            ] {
+                plugin.track_spans(&component).unwrap();
+            }
+        });
+
+        let resources = resources.lock().unwrap();
+        assert_eq!(resources.len(), 2);
+        let get = |index: usize, key: &'static str| {
+            let resource: &Resource = &resources[index];
+            resource.get(&key.into()).map(|value| value.to_string())
+        };
+        for (index, name, namespace, instance, id) in [
+            (0, "orders", "shop", "instance-a", "id-a"),
+            (1, "billing", "finance", "instance-b", "id-b"),
+        ] {
+            for (key, value) in [
+                ("service.name", expected[index]),
+                ("service.namespace", namespace),
+                ("service.instance.id", instance),
+                ("wasmcloud.workload.name", &format!("{name}-rollout")),
+                ("wasmcloud.component.name", name),
+                ("wasmcloud.component.id", id),
+                ("deployment.environment", "test"),
+            ] {
+                assert_eq!(get(index, key).as_deref(), Some(value), "{key}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn components_export_spans_over_otlp_only_when_traces_are_enabled() {
+    const MODE: &str = "WASH_OTEL_PROCESSOR_TEST_MODE";
+    if let Ok(mode) = std::env::var(MODE) {
+        let plugin = WasiOtel::default();
+        plugin
+            .track_spans(&component("component", "orders", "workload", "shop"))
+            .unwrap();
+        let collecting = !plugin.span_processors.read().unwrap().workloads.is_empty();
+        assert_eq!(collecting, mode == "enabled");
+        plugin.stop().await.unwrap();
+        return;
+    }
+
+    // Exporter configuration is cached for the process lifetime, so each case
+    // needs a fresh process with its environment set before startup.
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let test = format!("{module}::components_export_spans_over_otlp_only_when_traces_are_enabled");
+    for mode in ["disabled", "enabled"] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &test, "--nocapture"])
+            .env(MODE, mode)
+            .env_remove("OTEL_SDK_DISABLED")
+            .env_remove("OTEL_TRACES_EXPORTER")
+            .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+            .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+        if mode == "enabled" {
+            command
+                .env(
+                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                    "http://localhost:4317",
+                )
+                .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc");
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{mode} processor case failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
 }
 
 fn sums(
@@ -701,6 +1229,48 @@ async fn low_memory_counters_are_deltas_and_up_down_counters_are_totals() {
 }
 
 #[test]
+fn encodings_of_one_attribute_value_share_a_total() {
+    let counter = |encoded: &str, value| convert::CounterValue {
+        scope: "scope".into(),
+        name: "requests".into(),
+        value,
+        is_monotonic: true,
+        attributes: vec![value::AttributeDecoder::default().attribute("ratio".into(), encoded)],
+        series_start: Some((1, 0)),
+    };
+    let mut totals = CumulativeTotals::default();
+    assert_eq!(totals.increment(&counter("1.0", 2.0)), Some(2.0));
+    assert_eq!(totals.increment(&counter("1.00", 5.0)), Some(3.0));
+    assert_eq!(totals.increment(&counter(r#""1.0""#, 5.0)), Some(5.0));
+}
+
+#[tokio::test]
+async fn metric_attributes_are_exported_with_their_types() {
+    let (plugin, exporter) = metering_plugin().await;
+    let mut shared = context(Some(plugin));
+    let mut ctx = extract_active_ctx(&mut shared);
+
+    let mut export = metrics();
+    for metric in &mut export.scope_metrics[0].metrics {
+        let attributes = match &mut metric.data {
+            m::MetricData::F64Gauge(gauge) => &mut gauge.data_points[0].attributes,
+            m::MetricData::U64Sum(sum) | m::MetricData::S64Sum(sum) => {
+                &mut sum.data_points[0].attributes
+            }
+            _ => panic!("unexpected metric data"),
+        };
+        attributes[0].value = "200".into();
+    }
+    m::Host::export(&mut ctx, export).await.unwrap().unwrap();
+
+    let points = f64_points(&exporter.get_finished_metrics().unwrap());
+    let expected = vec![KeyValue::new("route", 200_i64)];
+    for name in ["temperature", "requests", "in-flight"] {
+        assert_eq!(points[name].2, expected, "{name}");
+    }
+}
+
+#[test]
 fn an_instance_stops_tracking_new_series_at_the_limit() {
     let counter = |name: String, value| convert::CounterValue {
         scope: "scope".into(),
@@ -755,4 +1325,134 @@ fn non_finite_values_are_dropped_and_leave_the_total_intact() {
     assert_eq!(totals.increment(&counter(f64::NAN)), None);
     assert_eq!(totals.increment(&counter(f64::INFINITY)), None);
     assert_eq!(totals.increment(&counter(5.0)), Some(3.0));
+}
+
+/// The resource logs and metrics export, in that order, with the environment set
+/// to `vars`. A component's spans carry its own resource; see
+/// [`component_resources_identify_the_component`].
+fn exported_resources(plugin: Arc<WasiOtel>, vars: [(&str, Option<&str>); 2]) -> [Resource; 2] {
+    let logs = InMemoryLogExporter::default();
+    let metrics_exporter = InMemoryMetricExporter::default();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+
+    crate::env_guard::with_vars(vars, || {
+        runtime.block_on(async {
+            *plugin.logger_provider.write().await =
+                Some(plugin.build_logger_provider(logs.clone()));
+            *plugin.meter_provider.write().await =
+                Some(plugin.build_meter_provider(metrics_exporter.clone()));
+        })
+    });
+
+    runtime.block_on(async {
+        let mut shared = context(Some(plugin.clone()));
+        let mut ctx = extract_active_ctx(&mut shared);
+        let mut log = record(Some(9));
+        log.resource = Some(types::Resource {
+            attributes: vec![
+                types::KeyValue {
+                    key: "service.name".into(),
+                    value: r#""impostor""#.into(),
+                },
+                types::KeyValue {
+                    key: "region".into(),
+                    value: r#""eu""#.into(),
+                },
+            ],
+            schema_url: None,
+        });
+        log.attributes = Some(vec![types::KeyValue {
+            key: "resource.service.name".into(),
+            value: r#""impostor""#.into(),
+        }]);
+        l::Host::on_emit(&mut ctx, log).await.unwrap();
+        m::Host::export(&mut ctx, metrics()).await.unwrap().unwrap();
+    });
+    let logger = runtime.block_on(plugin.logger_provider.read()).clone();
+    logger.unwrap().force_flush().unwrap();
+
+    let emitted = logs.get_emitted_logs().unwrap();
+    let service_name = emitted[0]
+        .resource
+        .get(&"service.name".into())
+        .unwrap()
+        .to_string();
+    let attributes = emitted[0]
+        .record
+        .attributes_iter()
+        .filter(|(key, _)| key.as_str().starts_with("resource."))
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        attributes,
+        [
+            (
+                "resource.service.name".to_string(),
+                AnyValue::String(service_name.into())
+            ),
+            ("resource.region".to_string(), AnyValue::String("eu".into())),
+        ]
+    );
+
+    let log_resource = emitted[0].resource.clone().into_owned();
+    let metric_resource = metrics_exporter.get_finished_metrics().unwrap()[0]
+        .resource()
+        .clone();
+    runtime.block_on(plugin.stop()).unwrap();
+
+    [log_resource, metric_resource]
+}
+
+#[test]
+fn logs_and_metrics_carry_the_environments_resource() {
+    let configured = || {
+        Arc::new(WasiOtel {
+            config: WasiOtelConfig::builder().service_name("configured").build(),
+            ..Default::default()
+        })
+    };
+    let unconfigured = || Arc::new(WasiOtel::default());
+
+    for (plugin, service_name, attributes, expected) in [
+        (unconfigured(), None, "example.app.id=123", "wasi-otel"),
+        (
+            unconfigured(),
+            Some("from-env"),
+            "example.app.id=123",
+            "from-env",
+        ),
+        (
+            unconfigured(),
+            None,
+            "example.app.id=123,service.name=from-attributes",
+            "from-attributes",
+        ),
+        // The SDK reads the attributes after `OTEL_SERVICE_NAME`, as for the
+        // host's own resource.
+        (
+            unconfigured(),
+            Some("from-env"),
+            "example.app.id=123,service.name=from-attributes",
+            "from-attributes",
+        ),
+        (
+            configured(),
+            Some("from-env"),
+            "example.app.id=123,service.name=from-attributes",
+            "configured",
+        ),
+    ] {
+        let resources = exported_resources(
+            plugin,
+            [
+                ("OTEL_SERVICE_NAME", service_name),
+                ("OTEL_RESOURCE_ATTRIBUTES", Some(attributes)),
+            ],
+        );
+        for resource in resources {
+            let get = |key: &'static str| resource.get(&key.into()).map(|value| value.to_string());
+            assert_eq!(get("service.name").as_deref(), Some(expected));
+            assert_eq!(get("example.app.id").as_deref(), Some("123"));
+        }
+    }
 }

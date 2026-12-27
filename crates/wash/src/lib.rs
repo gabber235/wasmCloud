@@ -1,6 +1,6 @@
 #![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
 #![cfg_attr(all(test, coverage_nightly), allow(unstable_features))]
-#![doc = include_str!("../../../README.md")]
+#![doc = include_str!("../README.md")]
 #![recursion_limit = "512"]
 
 /// The current version of the wash package, set at build time
@@ -14,6 +14,7 @@ pub mod config;
 pub mod inspect;
 /// Create new wash projects
 pub mod new;
+mod project_paths;
 /// Manage WebAssembly Interface Types (WIT) for wash components
 pub(crate) mod wit;
 /// Resolve workload-level env, secrets, and config from project configuration

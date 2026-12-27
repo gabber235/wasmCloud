@@ -141,6 +141,8 @@ fn messaging_handler_workload(
     WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: workload_name.unwrap_or_else(|| "unnamed".into()),
             annotations: HashMap::new(),
@@ -176,7 +178,7 @@ fn messaging_handler_workload(
                     "subscriptions".to_string(),
                     SUBSCRIPTION_SUBJECT.to_string(),
                 )]),
-                name: None,
+                ..Default::default()
             }],
             volumes: vec![],
         },

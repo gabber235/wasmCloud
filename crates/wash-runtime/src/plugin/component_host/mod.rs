@@ -109,6 +109,7 @@ use crate::sockets::loopback;
 use crate::types::{LocalResources, Volume, VolumeMount};
 use crate::wit::{WitInterface, WitWorld, versions_compatible};
 
+pub(crate) mod caller_egress;
 mod lifecycle;
 mod secret_source;
 mod workload_call;
@@ -120,9 +121,7 @@ use lifecycle::{
     spawn_deferred_unbind,
 };
 use secret_source::{ComponentSecretSource, HOST_SECRET_SOURCE_EXPORT, check_secret_source_export};
-pub(crate) use secret_source::{
-    SecretSourceRequest, SecretSourceResolve, SourceError, secret_source_resolve, secret_value,
-};
+pub(crate) use secret_source::{ResolveFailed, SecretSourceResolve, secret_source_resolve};
 use workload_call::{WorkloadCalls, add_workload_calls_to_linker, install_host_workload};
 
 /// Capacity of a plugin incarnation's capability-call channel. Bounds queued
@@ -183,7 +182,7 @@ fn is_reserved(wit: &WitInterface) -> bool {
 
 /// Runtime state shared between the plugin, the linker shims it installs, and
 /// its supervisor task.
-struct ComponentHostPluginState {
+pub(crate) struct ComponentHostPluginState {
     id: &'static str,
     /// Sender for the *current* incarnation's capability channel. Swapped by the
     /// supervisor on a restart (so already-installed shims reach the new
@@ -238,6 +237,10 @@ struct ComponentHostPluginState {
     /// in-flight guest task is addressing. Empty for a plugin that only
     /// provides capabilities. See [`workload_call`].
     workload_calls: WorkloadCalls,
+    /// Whether this plugin declares any `identity: { caller: true }` grant, so
+    /// capability calls only capture a [`crate::host::CallerNetwork`] when
+    /// delegation is actually enabled.
+    has_caller_identity: bool,
 }
 
 impl ComponentHostPluginState {
@@ -284,6 +287,8 @@ impl ComponentHostPluginState {
 struct PluginStoreContext {
     allowed_hosts: Arc<[crate::host::allowed_hosts::AllowedHost]>,
     allowed_ip_name_lookups: Arc<[crate::host::allowed_ip_name::AllowedIpName]>,
+    /// The TLS trust declared for the plugin's HTTP and `wasi:tls` clients.
+    tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
     /// The host lifetime and optional outgoing HTTP handler for this store.
     host_ref: Option<crate::host::HostRef>,
     network: crate::host::ports::NetworkHandle,
@@ -295,6 +300,7 @@ struct PluginStoreContext {
     /// handles so it lives as long as any copy of them does, including the
     /// one a running supervisor holds.
     _volume_registration: Arc<crate::engine::volumes::PluginVolumeRegistration>,
+    delegation_state: Option<Arc<ComponentHostPluginState>>,
 }
 
 #[derive(Clone)]
@@ -308,6 +314,10 @@ pub struct ComponentHostPlugin {
     id: &'static str,
     runtime: PluginRuntime,
     egress_policy: crate::plugin::PluginEgressPolicy,
+    tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    /// Whether the plugin imports `wasi:http`, so its egress takes a caller
+    /// TLS policy: `tls_policy`, or [`crate::plugin::tls::NoGrantedIdentity`].
+    http_tls: bool,
     world: WitWorld,
     exports: Arc<Vec<ExportedInterface>>,
     /// Every exported function, flattened, for the TriggerService to resolve up front.
@@ -322,6 +332,17 @@ pub struct ComponentHostPlugin {
     /// This plugin's claim on the real addresses its `ports` declared, held so
     /// nothing else takes one while the plugin is loaded.
     _port_reservations: Vec<crate::host::ports::PortReservation>,
+    /// Ports this plugin declared, as the operator wrote them.
+    ports: Arc<[crate::host::declared_port::DeclaredPort]>,
+    /// The host's one port table, so a published port colliding with another
+    /// owner fails with both holders named.
+    port_table: Arc<crate::host::ports::PortTable>,
+    /// Host-wide publishing settings. The default has publishing off.
+    publish_config: Arc<crate::host::ports::PublishConfig>,
+    /// Live published listeners. Filled by `start()` and dropped by `stop()`,
+    /// or by the supervisor once the restart budget runs out, which closes
+    /// them and releases their port-table reservations.
+    published: Arc<Mutex<Vec<crate::host::ports::PublishedPort>>>,
 }
 
 #[bon::bon]
@@ -348,9 +369,17 @@ impl ComponentHostPlugin {
     /// `allowed_host_loopback_ports` gate this plugin's own egress the same way
     /// a workload's `LocalResources` do. `host_ref` tracks host teardown and
     /// supplies its optional outgoing HTTP handler.
+    /// `tls_policy` is the trust the `tls` blocks on those hosts declared,
+    /// served through its HTTP or `wasi:tls` imports.
     /// `socket_policy` supplies the host-wide gate and address policy. If it is
     /// omitted, the default keeps host loopback closed; a non-empty loopback
     /// grant then warns and remains denied.
+    ///
+    /// `publish_config` governs the `ports` that set `publish`: the host binds
+    /// each one on a real address at `start()` and splices accepted
+    /// connections into the plugin's virtual network. Omitted, publishing is
+    /// off and such a port fails `start()`. Published ports are reserved in
+    /// the `socket_policy`'s port table when it has one.
     ///
     /// `volumes` are named host directories, and `volume_mounts` preopen them
     /// into the plugin's store, as a workload's volumes and mounts do. A
@@ -377,6 +406,8 @@ impl ComponentHostPlugin {
         #[builder(default)] volumes: Arc<[crate::types::Volume]>,
         #[builder(default)] volume_mounts: Arc<[crate::types::VolumeMount]>,
         socket_policy: Option<Arc<crate::sockets::policy::SocketPolicy>>,
+        tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+        publish_config: Option<Arc<crate::host::ports::PublishConfig>>,
     ) -> anyhow::Result<Self> {
         crate::host::declared_port::validate_plugin_ports(&ports, &format!("host plugin '{id}'"))?;
         let ResolvedPluginVolumes {
@@ -384,6 +415,9 @@ impl ComponentHostPlugin {
             registration: volume_registration,
         } = resolve_plugin_volumes(id, &volumes, &volume_mounts, engine.host_paths()).await?;
         let socket_policy = socket_policy.unwrap_or_default();
+        // A host without a shared table still gets the OS's own collision
+        // check at bind; it just cannot name the other holder.
+        let port_table = socket_policy.host_owned_ports.clone().unwrap_or_default();
         let egress_policy = crate::plugin::PluginEgressPolicy::new(
             Arc::clone(&allowed_hosts),
             Arc::clone(&allowed_ip_name_lookups),
@@ -431,8 +465,35 @@ impl ComponentHostPlugin {
         // so this is a no-op today, but it makes the cycle-safety invariant
         // hold by construction here too, not just at the caller.
         let native_plugins = native_only(&native_plugins);
-        let (component, base_linker) = engine.prepare_host_component(wasm)?;
-        let (exports, (lifecycle, secret_source)) = introspect_capability_exports(id, &component)?;
+        let (component, base_linker) = engine.prepare_host_component(wasm).await?;
+        let clients = crate::plugin::tls::component::ClientImports::of(
+            introspect_imports(&component)?.iter().map(|i| &i.wit),
+        );
+        anyhow::ensure!(
+            tls_policy.is_none() || clients.any(),
+            "host component plugin '{id}' declares `tls` on its allowedHosts entries, but imports \
+             no supported HTTP or TLS client interface, so nothing would apply that \
+             trust. Drop `tls` from its `host.plugins` entry, or build the plugin against one of \
+             those interfaces"
+        );
+        anyhow::ensure!(
+            !tls_policy.as_ref().is_some_and(|p| p.has_caller_identity()) || clients.http_client_p3,
+            "host component plugin '{id}' declares `identity: {{ caller: true }}` but does not \
+             import `wasi:http/client@0.3.x`"
+        );
+        // Without `wasi-tls` the host links no `wasi:tls`, so a plugin importing it
+        // fails to instantiate and this warning has nothing to add.
+        #[cfg(feature = "wasi-tls")]
+        if tls_policy.is_none() && clients.tls_client && engine.tls_provider.is_none() {
+            warn!(
+                plugin_id = id,
+                "host component plugin imports client TLS, but no allowedHosts entry declares \
+                 `tls`, so every handshake it starts is refused; add `tls: {{}}` to an entry \
+                 to trust the public roots for that host"
+            );
+        }
+        let (exports, (lifecycle, secret_source), exports_cli_run) =
+            introspect_capability_exports(id, &component)?;
         let workload_imports = classify_workload_imports(
             id,
             &component,
@@ -441,18 +502,22 @@ impl ComponentHostPlugin {
             engine.stream_payloads(),
         )?;
         // A plugin has to participate somehow: serve a capability a workload
-        // imports, call an interface a workload exports, or serve the host
-        // secrets. A plugin doing only the second is a legitimate shape — a
-        // trigger that dispatches from its own `wasi:cli/run` and exports no
-        // capability at all.
+        // imports, call an interface a workload exports, serve the host
+        // secrets, or run work of its own off a co-driven `wasi:cli/run` — a
+        // trigger exporting no capability at all.
         anyhow::ensure!(
             exports.iter().any(|e| !e.funcs.is_empty())
                 || !workload_imports.is_empty()
-                || secret_source.is_some(),
-            "host component plugin '{id}' exports no capability functions to serve and imports \
-             no interface for a workload to export"
+                || secret_source.is_some()
+                || exports_cli_run,
+            "host component plugin '{id}' exports no capability functions to serve, imports no \
+             interface for a workload to export, serves no secrets, and has no wasi:cli/run of \
+             its own to drive"
         );
 
+        let has_caller_identity = tls_policy
+            .as_deref()
+            .is_some_and(crate::plugin::PluginTlsPolicy::has_caller_identity);
         let state = Arc::new(ComponentHostPluginState {
             id,
             tx: ArcSwapOption::empty(),
@@ -468,6 +533,7 @@ impl ComponentHostPlugin {
             ),
             native_plugins: native_plugins.clone(),
             workload_calls: WorkloadCalls::new(id, workload_imports),
+            has_caller_identity,
         });
 
         let pre = build_plugin_linker(
@@ -479,6 +545,7 @@ impl ComponentHostPlugin {
             &state,
             &native_plugins,
             &config,
+            has_caller_identity,
         )
         .await?;
 
@@ -524,14 +591,18 @@ impl ComponentHostPlugin {
                 store: PluginStoreContext {
                     allowed_hosts,
                     allowed_ip_name_lookups,
+                    tls_policy: tls_policy.clone(),
                     host_ref,
                     network: crate::host::ports::NetworkHandle::new(),
                     socket_policy,
                     volumes,
                     _volume_registration: Arc::new(volume_registration),
+                    delegation_state: Some(Arc::clone(&state)),
                 },
             },
             egress_policy,
+            http_tls: clients.http_client,
+            tls_policy,
             world,
             exports: Arc::new(exports),
             capability_funcs,
@@ -540,6 +611,10 @@ impl ComponentHostPlugin {
             max_restarts: DEFAULT_MAX_RESTARTS,
             state,
             _port_reservations: port_reservations,
+            ports,
+            port_table,
+            publish_config: publish_config.unwrap_or_default(),
+            published: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -548,6 +623,64 @@ impl ComponentHostPlugin {
     pub fn with_max_restarts(mut self, max_restarts: u32) -> Self {
         self.max_restarts = max_restarts;
         self
+    }
+
+    /// Bind a real listener for every declared port that sets `publish`.
+    ///
+    /// A port without `publish` binds nothing here: the plugin binds it inside
+    /// its own virtual network, where nothing outside the plugin reaches it. A
+    /// port with `bind` is the plugin's own socket and was reserved at load.
+    ///
+    /// # Errors
+    ///
+    /// Fails if publishing is off, a port is outside the host's range, another
+    /// owner holds it, or the OS refuses the bind. Nothing stays published on
+    /// failure: the ports bound so far drop here, closing their listeners and
+    /// releasing their reservations.
+    async fn publish_declared_ports(&self) -> anyhow::Result<()> {
+        let owner = crate::host::ports::PortOwner::Plugin(Arc::from(self.id));
+        let mut published = Vec::new();
+        for port in self.ports.iter() {
+            let crate::host::declared_port::PortMode::Splice { publish } = port.mode() else {
+                continue;
+            };
+            let target = core::net::SocketAddr::new(
+                core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST),
+                port.port,
+            );
+            let request = crate::host::ports::PublishRequest::new(
+                port.protocol,
+                owner.clone(),
+                port.name.as_str(),
+                publish,
+                target,
+                self.runtime.store.network.clone(),
+            )
+            // The allowance the plugin's own sockets draw on, so its exposed
+            // ports cannot outrun it.
+            .with_quota(self.runtime.store.socket_policy.quota_for(self.id));
+            let handle =
+                crate::host::ports::publish(&self.publish_config, &self.port_table, request)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to publish port '{}' for host plugin '{}'",
+                            port.name, self.id
+                        )
+                    })?;
+            debug!(
+                id = self.id,
+                port = %port.name,
+                addr = %handle.local_addr(),
+                "published host plugin port"
+            );
+            published.push(handle);
+        }
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = published;
+        Ok(())
     }
 
     /// Override the per-call budget for a lifecycle (bind/unbind) delivery
@@ -632,6 +765,20 @@ impl ComponentHostPlugin {
 
         let linker = item.linker()?;
         for exported in self.exports.iter() {
+            // Shared value types carry no callable capability or resource.
+            // WIT imports them plainly even when every operation is labeled.
+            if exported.funcs.is_empty() && exported.resources.is_empty() {
+                for label in import_labels(&world, &exported.wit) {
+                    add_capabilities_to_linker(
+                        linker,
+                        &self.state,
+                        exported,
+                        label.as_deref(),
+                        None,
+                    )?;
+                }
+                continue;
+            }
             let iface_names: Vec<&str> =
                 exported.wit.interfaces.iter().map(String::as_str).collect();
             // Only wire interfaces this workload was actually matched on.
@@ -758,7 +905,9 @@ pub(crate) fn native_only(
 /// registered on the host — typically `HostBuilder::native_plugins()` — so
 /// this plugin's own capability imports can resolve against them.
 ///
-/// `spec.ports` supplies the plugin's declared direct-bind grants.
+/// `spec.ports` supplies the plugin's declared ports. A `bind` entry is a
+/// direct-bind grant; a `publish` entry is bound by the host under
+/// `publish_config`, which defaults to publishing off.
 pub async fn load_component_plugin(
     spec: &ComponentPluginSpec,
     engine: &Engine,
@@ -766,6 +915,7 @@ pub async fn load_component_plugin(
     native_plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
     host_ref: Option<crate::host::HostRef>,
     socket_policy: Option<Arc<crate::sockets::policy::SocketPolicy>>,
+    publish_config: Option<Arc<crate::host::ports::PublishConfig>>,
 ) -> anyhow::Result<Arc<ComponentHostPlugin>> {
     let loaded = spec
         .source
@@ -787,8 +937,10 @@ pub async fn load_component_plugin(
         .ports(Arc::clone(&spec.ports))
         .volumes(Arc::clone(&spec.volumes))
         .volume_mounts(Arc::clone(&spec.volume_mounts))
+        .maybe_tls_policy(spec.tls_policy.clone())
         .maybe_host_ref(host_ref)
         .socket_policy(socket_policy)
+        .maybe_publish_config(publish_config)
         .build()
         .await
         .with_context(|| format!("failed to build host component plugin '{}'", spec.id))?;
@@ -808,6 +960,21 @@ fn intern_plugin_id(id: &str) -> &'static str {
     Box::leak(id.to_owned().into_boxed_str())
 }
 
+/// The id a plugin's outgoing HTTP is pooled, quota'd and TLS-selected
+/// under. It starts with a control character, which the host refuses in a
+/// workload id, so no workload can share a plugin's pools or policy by
+/// taking its name.
+pub(crate) fn plugin_egress_caller(id: &str) -> String {
+    format!("\u{1f}plugin\u{1f}{id}")
+}
+
+impl ComponentHostPlugin {
+    /// The host's HTTP handler, when there is one and the host is still up.
+    fn http_handler(&self) -> Option<Arc<dyn crate::host::http::HostHandler>> {
+        self.runtime.store.host_ref.as_ref()?.handler()
+    }
+}
+
 #[async_trait]
 impl HostPlugin for ComponentHostPlugin {
     fn id(&self) -> &'static str {
@@ -825,6 +992,21 @@ impl HostPlugin for ComponentHostPlugin {
         anyhow::ensure!(
             self.egress_policy.same_declaration(&policy),
             "component plugin '{}' was built with an egress policy different from its host.plugins declaration",
+            self.id
+        );
+        Ok(())
+    }
+
+    fn configure_tls_policy(
+        &self,
+        policy: Arc<crate::plugin::PluginTlsPolicy>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.tls_policy
+                .as_deref()
+                .is_some_and(|built| built.same_declaration(&policy)),
+            "component plugin '{}' was built with TLS trust different from its host.plugins \
+             declaration",
             self.id
         );
         Ok(())
@@ -856,6 +1038,44 @@ impl HostPlugin for ComponentHostPlugin {
     }
 
     async fn start(&self) -> anyhow::Result<()> {
+        // Before the plugin runs anything: its HTTPS takes the declared trust
+        // from its first request, and a handler that cannot apply it fails the
+        // start rather than letting the plugin send without it. A plugin that
+        // declared none still gets a policy, so it never presents the host's
+        // client identity.
+        if self.http_tls
+            && let Some(handler) = self.http_handler()
+        {
+            let policy: Arc<dyn crate::host::http_client::CallerTlsPolicy> = match &self.tls_policy
+            {
+                Some(policy) => Arc::clone(policy) as _,
+                None => Arc::new(crate::plugin::tls::NoGrantedIdentity),
+            };
+            match handler
+                .egress()
+                .set_caller_tls(&plugin_egress_caller(self.id), Some(policy))
+            {
+                Ok(()) => {}
+                Err(err) if self.tls_policy.is_some() => {
+                    return Err(err.context(format!("host component plugin '{}'", self.id)));
+                }
+                Err(_) if handler.egress().never_presents_client_identity() => {}
+                Err(err) => {
+                    return Err(err.context(format!(
+                        "host component plugin '{}' imports wasi:http, and this host's HTTP \
+                         handler can neither withhold its client identity from the plugin nor \
+                         guarantee it presents none",
+                        self.id
+                    )));
+                }
+            }
+        }
+
+        // Bind real ports before the first incarnation exists, so a conflict
+        // fails the start with both holders named. Connections that arrive
+        // before the guest listens wait out the readiness window.
+        self.publish_declared_ports().await?;
+
         let (tx, rx) = tokio::sync::mpsc::channel(CAPABILITY_CHANNEL_CAPACITY);
         // Publish the sender and snapshot the bound workloads atomically (see
         // [`replay_snapshot`]); leftover binds (a stop()/start() cycle) replay,
@@ -877,6 +1097,7 @@ impl HostPlugin for ComponentHostPlugin {
             self.secret_source.clone(),
             Arc::clone(&self.state),
             self.max_restarts,
+            Arc::clone(&self.published),
             replay,
             rx,
         ));
@@ -1099,6 +1320,19 @@ impl HostPlugin for ComponentHostPlugin {
     }
 
     async fn stop(&self) -> anyhow::Result<()> {
+        // Close the real listeners first: past this point there is no
+        // incarnation to splice into, so an accepted connection would only wait
+        // out a readiness window that cannot be met. Closing each
+        // `PublishedPort` also releases its port-table reservation once its
+        // socket is closed.
+        let published = std::mem::take(
+            &mut *self
+                .published
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        crate::host::ports::close_all(published).await;
+
         // Clearing the sender closes the current incarnation's channel, ending
         // the TriggerService's serve loop and letting the supervisor exit cleanly; the
         // registry goes with it (the driver's tasks retire their jobs as they end).
@@ -1132,6 +1366,18 @@ impl HostPlugin for ComponentHostPlugin {
                 "host component plugin supervisor did not stop in time; aborting it"
             );
             handle.abort();
+            // Cancellation is complete only after the task has dropped its store.
+            // Keep the caller's TLS policy installed until then.
+            let _ = handle.await;
+        }
+        // Last: until the plugin has stopped it may still be sending, and must
+        // not fall back to the host's default TLS while it does.
+        if self.http_tls
+            && let Some(handler) = self.http_handler()
+        {
+            let _ = handler
+                .egress()
+                .set_caller_tls(&plugin_egress_caller(self.id), None);
         }
         debug!(id = self.id, "stopped host component plugin");
         Ok(())
@@ -1143,9 +1389,12 @@ impl HostPlugin for ComponentHostPlugin {
 /// `wasi:filesystem`, `wasi:clocks`, `wasi:random`, `wasi:cli`,
 /// `wasi:sockets`), plus `wasi:http` (linked whenever the component uses it).
 /// An import in one of these packages is never a candidate for native-builtin
-/// resolution below — it's already satisfied.
+/// resolution below — it's already satisfied. `wasi:cli/run` is the one
+/// exception within them: a component exports it, the host never serves it.
 fn is_base_wasi(wit: &WitInterface) -> bool {
-    wit.namespace == "wasi" && crate::wit::WASI_BASE_PACKAGES.contains(&wit.package.as_str())
+    wit.namespace == "wasi"
+        && crate::wit::WASI_BASE_PACKAGES.contains(&wit.package.as_str())
+        && !wit.is_cli_run()
 }
 
 /// Resolve a plugin's remaining unsatisfied imports against the host's native
@@ -1260,16 +1509,26 @@ async fn link_native_imports(
 type HostInvokedExports = (Option<LifecycleFuncs>, Option<Arc<str>>);
 
 /// Partition a plugin component's exports: the reserved `wasmcloud:host`
-/// lifecycle and secret-source interfaces are host-invoked contracts, while
-/// everything else is a capability workloads may import.
+/// lifecycle and secret-source interfaces are host-invoked contracts and
+/// `wasi:cli/run` is the plugin's own run loop, while everything else is a
+/// capability workloads may import. The flag reports whether that run loop is
+/// present.
 fn introspect_capability_exports(
     id: &str,
     component: &Component,
-) -> anyhow::Result<(Vec<ExportedInterface>, HostInvokedExports)> {
+) -> anyhow::Result<(Vec<ExportedInterface>, HostInvokedExports, bool)> {
     let mut lifecycle = None;
     let mut secret_source = None;
     let mut exports = Vec::new();
+    let mut exports_cli_run = false;
     for export in introspect_exports(component)? {
+        if export.wit.is_cli_run() {
+            // The plugin's own run loop, not a capability it serves. Advertised
+            // as one it would take the routing that belongs to the workload's
+            // own `run` component.
+            exports_cli_run = true;
+            continue;
+        }
         if is_reserved(&export.wit) {
             // Matched by interface name, not the exact `export.name` string —
             // `wasmcloud:host` is versioned as one package, so a patch bump
@@ -1291,7 +1550,7 @@ fn introspect_capability_exports(
             exports.push(export);
         }
     }
-    Ok((exports, (lifecycle, secret_source)))
+    Ok((exports, (lifecycle, secret_source), exports_cli_run))
 }
 
 /// Whether an import is already accounted for by something other than a
@@ -1402,8 +1661,9 @@ fn classify_workload_imports(
                  not take the plugin down for it — so the signature has to be able to say so. \
                  Return a `result` whose error arm the host can build: \
                  `wasmcloud:host/types.{{call-error}}` for the structured form (recommended), a \
-                 plain `string`, or the interface's own error type so long as one of its cases \
-                 carries nothing, a `string`, or an `option<string>`.",
+                 plain `string`, the interface's own error type so long as one of its cases \
+                 carries nothing, a `string`, or an `option<string>`, or a payload-less error arm \
+                 (`result<T>` or `result`).",
                 imported.name,
                 func.name
             );
@@ -1441,7 +1701,25 @@ async fn build_plugin_linker(
     state: &Arc<ComponentHostPluginState>,
     native_plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
     config: &HashMap<String, String>,
+    has_caller_identity: bool,
 ) -> anyhow::Result<InstancePre<SharedCtx>> {
+    let imported_interfaces = introspect_imports(component)?;
+    if has_caller_identity {
+        for imported in &imported_interfaces {
+            if imported.wit.name.is_none()
+                && imported.wit.namespace == "wasi"
+                && imported.wit.package == "http"
+                && imported
+                    .wit
+                    .version
+                    .as_ref()
+                    .is_some_and(|version| version.major == 0 && version.minor == 3)
+                && imported.wit.interfaces.contains("client")
+            {
+                caller_egress::add_delegated_http_to_linker(&mut linker, &imported.name)?;
+            }
+        }
+    }
     install_host_identity(&mut linker, state)
         .with_context(|| format!("failed to install host identity on plugin '{id}'"))?;
     install_host_cancel(&mut linker, state)
@@ -1452,7 +1730,7 @@ async fn build_plugin_linker(
         .with_context(|| format!("failed to install host binding secrets on plugin '{id}'"))?;
 
     let mut linked = std::collections::HashSet::new();
-    for imported in introspect_imports(component)? {
+    for imported in imported_interfaces {
         // A self-import, plain or under a label, is the plugin calling its own
         // capability: it carries no binding, and routes to the export by the
         // export's name whatever the import is called.
@@ -1510,7 +1788,7 @@ const HOST_IDENTITY_INTERFACE: &str = "wasmcloud:host/identity@0.1.0";
 /// [`StoreContextMut::async_call_stack`] only errors in unusual states (e.g.
 /// called outside a guest invocation); treat that as "no caller" but leave a
 /// trace so the degradation isn't silent. Its last item is the root call.
-fn caller_root_task(store: &mut StoreContextMut<'_, SharedCtx>) -> Option<GuestTaskId> {
+fn caller_root_task<T>(store: &mut StoreContextMut<'_, T>) -> Option<GuestTaskId> {
     match store.async_call_stack() {
         Ok(stack) => stack.last(),
         Err(e) => {
@@ -1948,8 +2226,13 @@ async fn route_capability_call(
     let (caller, args) = accessor.with(
         |mut access| -> wasmtime::Result<(CallerIdentity, Vec<Relocated>)> {
             let caller = {
-                let ctx = &access.data_mut().active_ctx;
+                let shared = access.data_mut();
+                let network = (state.has_caller_identity && shared.caller_is_attested())
+                    .then(|| shared.active_ctx.delegated_network())
+                    .flatten();
+                let ctx = &shared.active_ctx;
                 CallerIdentity::Workload(WorkloadCaller {
+                    network,
                     bind_generation: None,
                     workload_id: Arc::clone(&ctx.workload_id),
                     component_id: Some(Arc::clone(&ctx.component_id)),
@@ -2034,6 +2317,7 @@ async fn run_supervisor(
     secret_source: Option<Arc<str>>,
     state: Arc<ComponentHostPluginState>,
     max_restarts: u32,
+    published: Arc<Mutex<Vec<crate::host::ports::PublishedPort>>>,
     mut replay: Vec<LifecycleReplay>,
     mut rx: tokio::sync::mpsc::Receiver<CapabilityJob>,
 ) {
@@ -2154,9 +2438,14 @@ async fn run_supervisor(
                 );
                 state.tx.store(None);
                 state.registry.store(None);
-                // No further incarnation will register a listener. Any still-open
-                // published listener now fails its readiness window rather than
-                // polling a network nothing will ever bind in.
+                // No further incarnation will register a listener, so close the
+                // real ports now. Left open they would accept and then reset each
+                // client after the readiness window, which a TCP health check
+                // reads as healthy.
+                published
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
                 runtime.store.network.clear();
                 return;
             }
@@ -2230,9 +2519,6 @@ fn build_plugin_store(
     let policy = Arc::clone(&store_context.socket_policy);
     // A fresh network per incarnation, published on the handle so a
     // `PublishedPort` bound before this incarnation existed splices into it.
-    // It must be fresh: tearing down a store does not release the virtual ports
-    // its sockets registered, so reusing one would fail the next incarnation's
-    // bind with `AddressInUse`.
     let loopback = store_context.network.replace();
     // The policy is reused by every incarnation; the lookup history
     // `for_store` allocates is this incarnation's alone.
@@ -2243,6 +2529,7 @@ fn build_plugin_store(
     );
 
     let mut ctx_builder = Ctx::builder(id, id)
+        .with_egress_caller(plugin_egress_caller(id))
         .with_plugins(
             native_plugins
                 .iter()
@@ -2250,11 +2537,25 @@ fn build_plugin_store(
                 .collect(),
         )
         .with_sockets(sockets_ctx)
-        .with_allowed_hosts(Arc::clone(&store_context.allowed_hosts));
+        .with_allowed_hosts(Arc::clone(&store_context.allowed_hosts))
+        .with_plugin_tls(store_context.tls_policy.clone())
+        .with_plugin_network(crate::plugin::tls::PluginNetwork {
+            sockets: Arc::clone(&store_context.socket_policy),
+        });
     if let Some(host) = &store_context.host_ref {
         ctx_builder = ctx_builder.with_host(host);
     }
+    #[cfg(feature = "wasi-tls")]
+    {
+        ctx_builder = ctx_builder.with_tls_provider(crate::engine::ctx::SharedTlsProvider::new(
+            crate::plugin::tls::provider::PluginTlsProvider::with_fallback(
+                store_context.tls_policy.clone(),
+                engine.tls_provider.clone(),
+            ),
+        ));
+    }
     let mut ctx = ctx_builder.build();
+    ctx.plugin_callers = store_context.delegation_state.clone();
     // The handles pinned at load, handed over the way a workload's store gets
     // its volume mounts.
     ctx.volume_mounts = store_context.volumes.to_vec();
@@ -2318,6 +2619,11 @@ async fn resolve_plugin_volumes(
         }
     }
 
+    // Reserved for the host's life, not only while this plugin holds them, so
+    // no workload can open one after the plugin fails or stops restarting.
+    // Every embedder that loads a plugin gets this, not just one CLI.
+    host_paths.reserve_plugin_volumes(to_open.iter().map(|(_, path)| path.clone()));
+
     let policy = host_paths.clone();
     let open_owner = owner.clone();
     let (opened, registration) =
@@ -2352,7 +2658,7 @@ fn component_plugin_socket_policy(
         crate::sockets::policy::GuestKind::Plugin {
             direct_binds: Arc::clone(direct_binds),
         },
-        id,
+        &plugin_egress_caller(id),
         Arc::clone(allowed_hosts),
         Arc::clone(allowed_host_loopback_ports),
     )
@@ -2486,10 +2792,7 @@ mod tests {
         Arc::new(registration)
     }
 
-    #[tokio::test]
-    async fn a_timed_out_plugin_stop_releases_its_store() -> anyhow::Result<()> {
-        let wasm = wat::parse_str(
-            r#"(component
+    const CANCELLATION_PROBE: &str = r#"(component
           (core module $m
             (func (export "f") (result i32) i32.const 0)
             (func (export "callback") (param i32 i32 i32) (result i32) i32.const 0))
@@ -2497,8 +2800,11 @@ mod tests {
           (func $f async (canon lift (core func $m "f") async
             (callback (core func $m "callback"))))
           (instance $api (export "f" (func $f)))
-          (export "test:probe/api@0.1.0" (instance $api)))"#,
-        )?;
+          (export "test:probe/api@0.1.0" (instance $api)))"#;
+
+    #[tokio::test]
+    async fn a_timed_out_plugin_stop_releases_its_store() -> anyhow::Result<()> {
+        let wasm = wat::parse_str(CANCELLATION_PROBE)?;
         let plugin = ComponentHostPlugin::builder()
             .id("supervisor-cancellation")
             .wasm(&wasm)
@@ -2531,6 +2837,131 @@ mod tests {
         })
         .await
         .context("a detached driver retained the plugin store")?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_stop_keeps_tls_policy_until_cancellation_finishes() -> anyhow::Result<()> {
+        use crate::host::http::{DefaultOutgoingHandler, HostHandler, Ingress, OutgoingHandler};
+        use crate::host::http_client::{CallerTlsPolicy, TlsSelection};
+
+        struct ForwardOutgoing(Arc<DefaultOutgoingHandler>);
+
+        impl OutgoingHandler for ForwardOutgoing {
+            fn send_request(
+                &self,
+                caller: &str,
+                request: hyper::Request<wasmtime_wasi_http::WasiBody>,
+                options: Option<wasmtime_wasi_http::RequestOptions>,
+                fut: crate::host::http::RequestIoFuture,
+            ) -> crate::host::http::SendFuture {
+                self.0.send_request(caller, request, options, fut)
+            }
+
+            fn set_caller_tls(
+                &self,
+                caller: &str,
+                policy: Option<Arc<dyn CallerTlsPolicy>>,
+            ) -> anyhow::Result<()> {
+                self.0.set_caller_tls(caller, policy)
+            }
+
+            fn destination_tls(&self, caller: &str, uri: &http::Uri) -> TlsSelection {
+                self.0.destination_tls(caller, uri)
+            }
+
+            fn send_request_with(
+                &self,
+                caller: &str,
+                request: hyper::Request<wasmtime_wasi_http::WasiBody>,
+                options: Option<wasmtime_wasi_http::RequestOptions>,
+                fut: crate::host::http::RequestIoFuture,
+                tls: TlsSelection,
+            ) -> crate::host::http::SendFuture {
+                self.0.send_request_with(caller, request, options, fut, tls)
+            }
+
+            fn grpc_transport_with(
+                &self,
+                caller: &str,
+                uri: &http::Uri,
+                tls: TlsSelection,
+            ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error>
+            {
+                self.0.grpc_transport_with(caller, uri, tls)
+            }
+        }
+
+        struct CancellationEgress {
+            outgoing: Arc<DefaultOutgoingHandler>,
+            caller: String,
+            observed: Option<tokio::sync::oneshot::Sender<bool>>,
+        }
+
+        impl Drop for CancellationEgress {
+            fn drop(&mut self) {
+                let selection = self
+                    .outgoing
+                    .destination_tls(&self.caller, &"https://example.com/".parse().unwrap());
+                let _ = self
+                    .observed
+                    .take()
+                    .unwrap()
+                    .send(matches!(selection, TlsSelection::WithoutIdentity));
+            }
+        }
+
+        let outgoing = Arc::new(DefaultOutgoingHandler::default());
+        let handler: Arc<dyn HostHandler> = Arc::new(
+            Ingress::builder(
+                crate::host::http::DevRouter::default(),
+                "127.0.0.1:0".parse()?,
+            )
+            .outgoing_handler(ForwardOutgoing(Arc::clone(&outgoing)))
+            .build()
+            .await?,
+        );
+        let mut plugin = ComponentHostPlugin::builder()
+            .id("tls-policy-cancellation")
+            .wasm(&wat::parse_str(CANCELLATION_PROBE)?)
+            .engine(Engine::builder().with_pooling_allocator(false).build()?)
+            .maybe_host_ref(Some(crate::host::HostRef::from_handler(&handler)))
+            .build()
+            .await?;
+        // Model an HTTP plugin whose supervisor is parked until cancellation.
+        plugin.http_tls = true;
+        let caller = plugin_egress_caller(plugin.id);
+        handler.egress().set_caller_tls(
+            &caller,
+            Some(Arc::new(crate::plugin::tls::NoGrantedIdentity)),
+        )?;
+        let (observed, observation) = tokio::sync::oneshot::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let guard = CancellationEgress {
+            outgoing: Arc::clone(&outgoing),
+            caller: caller.clone(),
+            observed: Some(observed),
+        };
+        let supervisor = tokio::spawn(async move {
+            let _guard = guard;
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+        });
+        *plugin.state.supervisor.lock().unwrap() = Some(supervisor);
+        ready.await?;
+
+        plugin.stop().await?;
+        assert!(
+            observation.await?,
+            "cancellation egress inherited default TLS"
+        );
+        assert!(
+            matches!(
+                outgoing.destination_tls(&caller, &"https://example.com/".parse()?),
+                TlsSelection::Default
+            ),
+            "the stopped caller's policy was not removed"
+        );
         Ok(())
     }
 
@@ -2589,11 +3020,13 @@ mod tests {
         let store_context = PluginStoreContext {
             allowed_hosts: Arc::from([]),
             allowed_ip_name_lookups: Arc::from([]),
+            tls_policy: None,
             host_ref: None,
             network: crate::host::ports::NetworkHandle::new(),
             socket_policy: Arc::default(),
             volumes: Arc::from([]),
             _volume_registration: no_volume_registration(),
+            delegation_state: None,
         };
         let store = build_plugin_store(
             &engine,
@@ -2625,11 +3058,13 @@ mod tests {
         let store_context = PluginStoreContext {
             allowed_hosts,
             allowed_ip_name_lookups: allowed_names,
+            tls_policy: None,
             host_ref: None,
             network: crate::host::ports::NetworkHandle::new(),
             socket_policy: policy,
             volumes: Arc::from([]),
             _volume_registration: no_volume_registration(),
+            delegation_state: None,
         };
         let mut store = build_plugin_store(
             &engine,
@@ -2657,8 +3092,10 @@ mod tests {
         assert_eq!(allowed.plane, Plane::Host);
     }
 
+    /// A plugin may declare a published port, but a host that does not allow
+    /// publishing refuses it at start rather than running it unexposed.
     #[tokio::test]
-    async fn loader_rejects_unimplemented_published_ports() {
+    async fn a_published_port_fails_start_when_publishing_is_off() {
         let engine = Engine::builder().build().unwrap();
         let mut spec = crate::plugin::ComponentPluginSpec::from_plugin_source(
             "published-port-plugin",
@@ -2674,18 +3111,28 @@ mod tests {
             bind: None,
         }]);
 
-        let err = load_component_plugin(
+        // kv-plugin reads its bindings' secrets as `wasmcloud:secrets` handles.
+        let secrets: Arc<dyn HostPlugin> =
+            Arc::new(crate::plugin::wasmcloud_secrets::WasmcloudSecrets::new());
+        let plugin = load_component_plugin(
             &spec,
             &engine,
             crate::oci::OciConfig::default(),
-            &HashMap::new(),
+            &HashMap::from([(secrets.id(), secrets)]),
+            None,
             None,
             None,
         )
         .await
-        .err()
-        .expect("unsupported port splicing must not be silently ignored");
-        assert!(format!("{err:#}").contains("port splicing is not supported"));
+        .expect("a published port is a valid declaration");
+        let err = plugin
+            .start()
+            .await
+            .expect_err("a host with publishing off must refuse the port");
+        assert!(
+            format!("{err:#}").contains("--publish-ports"),
+            "the error should name the flag: {err:#}"
+        );
     }
 
     #[tokio::test]
@@ -2730,6 +3177,7 @@ mod tests {
             &HashMap::from([(secrets.id(), secrets)]),
             None,
             Some(host_policy),
+            None,
         )
         .await
         .unwrap();
@@ -3209,6 +3657,7 @@ mod tests {
                 workload_id: Arc::from("same-workload"),
                 component_id: None,
                 binding: None,
+                network: None,
                 bind_generation: Some(info.generation.clone()),
             })
         };
@@ -3359,6 +3808,7 @@ mod tests {
             lifecycle_timeout_ms: AtomicU64::new(1_000),
             native_plugins: HashMap::new(),
             workload_calls: WorkloadCalls::new(id, Vec::new()),
+            has_caller_identity: false,
         })
     }
 
@@ -3647,14 +4097,17 @@ mod tests {
             .open(unrelated.path())
             .expect("a directory apart from the plugin's is still permitted");
 
+        // A plugin that fails or stops restarting drops its registration; its
+        // directories stay closed for the host's life all the same.
         drop(resolved);
-        workloads
-            .open(data.path())
-            .expect("an unloaded plugin's directories are released");
+        assert!(
+            workloads.open(data.path()).is_err(),
+            "an unloaded plugin's directories stay closed to workloads"
+        );
     }
 
     #[tokio::test]
-    async fn a_directory_two_plugins_mount_stays_closed_until_both_unload() {
+    async fn a_directory_two_plugins_mount_stays_closed_after_both_unload() {
         let data = tempfile::tempdir().unwrap();
         let policy = HostPathPolicy::new([], [data.path().to_path_buf()], None, None);
         let volumes = [host_path("data", data.path())];
@@ -3672,9 +4125,10 @@ mod tests {
             "the second plugin still mounts it"
         );
         drop(second);
-        policy
-            .open(data.path())
-            .expect("released once neither plugin mounts it");
+        assert!(
+            policy.open(data.path()).is_err(),
+            "reserved for the host's life once any plugin has mounted it"
+        );
     }
 
     #[tokio::test]
@@ -3706,7 +4160,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plugin_volumes_are_released_when_the_component_fails_to_load() -> anyhow::Result<()> {
+    async fn plugin_volumes_stay_closed_after_the_component_fails_to_load() -> anyhow::Result<()> {
         let data = tempfile::tempdir()?;
         let engine = Engine::builder()
             .with_allowed_host_paths([data.path().to_path_buf()])
@@ -3721,7 +4175,14 @@ mod tests {
             .build()
             .await;
         assert!(result.is_err(), "invalid WebAssembly must fail to load");
-        engine.host_paths().open(data.path())?;
+        let err = engine
+            .host_paths()
+            .open(data.path())
+            .expect_err("a plugin volume stays reserved after its plugin fails to load");
+        assert!(
+            err.to_string().contains("a host plugin mounts"),
+            "unexpected error: {err:#}"
+        );
         Ok(())
     }
 
@@ -3814,11 +4275,13 @@ mod tests {
         let mut store_context = PluginStoreContext {
             allowed_hosts: Arc::from([]),
             allowed_ip_name_lookups: Arc::from([]),
+            tls_policy: None,
             host_ref: None,
             network: crate::host::ports::NetworkHandle::new(),
             socket_policy: Arc::new(crate::sockets::policy::SocketPolicy::default()),
             volumes: resolved.mounts,
             _volume_registration: Arc::new(resolved.registration),
+            delegation_state: None,
         };
         let store = build_plugin_store(&engine, "vol", &HashMap::new(), &store_context);
         assert_eq!(store.data().active_ctx.volume_mounts.len(), 1);

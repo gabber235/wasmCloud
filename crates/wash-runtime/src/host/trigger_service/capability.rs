@@ -15,13 +15,11 @@ use wasmtime::error::Context as _;
 
 use super::InFlightGuard;
 use crate::engine::ctx::{CallerIdentity, SharedCtx, WorkloadCaller};
-use crate::engine::lent_reply::{LentReplies, LentReply};
+use crate::engine::lent_reply::{LentReplies, LentReply, StoreEnd};
 use crate::engine::store::relocate::{self, Relocated};
 use crate::host::job_registry::{JobGuard, JobRegistry};
-use crate::plugin::SecretValue;
-use crate::plugin::component_host::{
-    SecretSourceRequest, SecretSourceResolve, SourceError, secret_value,
-};
+use crate::plugin::component_host::{ResolveFailed, SecretSourceResolve};
+use crate::plugin::{SecretRequest, SecretSourceError, SecretValue};
 
 /// One exported capability function the TriggerService should be ready to serve,
 /// identified by its interface and function name (e.g. `acme:kv/store@0.1.0` /
@@ -82,12 +80,12 @@ pub struct CapabilityCall {
 
 /// What a `secret-source` resolve answers: each key's value, or the plugin's
 /// `source-error`.
-pub type SecretSourceReply = Result<Vec<(String, SecretValue)>, SourceError>;
+pub type SecretSourceReply = Result<Vec<(String, SecretValue)>, SecretSourceError>;
 
 /// A `secret-source` resolve, made through the typed `resolve` the incarnation
 /// checked when it instantiated. Runs as [`CallerIdentity::Host`].
 pub struct SecretSourceCall {
-    pub request: SecretSourceRequest,
+    pub request: SecretRequest,
     /// Carries the plugin's answer, or a trap or routing error, back to the
     /// host.
     pub reply: tokio::sync::oneshot::Sender<wasmtime::Result<SecretSourceReply>>,
@@ -199,7 +197,7 @@ pub(super) fn admit_and_spawn_call(
     // handle is not retained: wasmtime cannot hard-cancel the guest subtask,
     // so cancellation is cooperative — `request-cancel` marks the job and the
     // guest unwinds itself.
-    let job = registry.admit(call.caller.clone());
+    let job = registry.admit_scoped(call.caller.clone(), call.abandoned.delegation_token());
     let job_guard = JobGuard::new(Arc::clone(registry), job);
     let CapabilityCall {
         interface,
@@ -218,7 +216,7 @@ pub(super) fn admit_and_spawn_call(
         caller,
         args,
         result_tys,
-        reply: replies.lend(reply, |_| Err(plugin_faulted())),
+        reply: replies.lend(reply, |end| Err(plugin_ended(end))),
         abandoned,
         in_flight: guard,
         job_guard,
@@ -227,11 +225,21 @@ pub(super) fn admit_and_spawn_call(
     }
 }
 
-/// What a caller hears when the plugin's store faults. One store serves every
-/// workload, and the trap may come from another workload's call, so the cause
-/// stays in the host log rather than reaching each caller.
-pub(super) fn plugin_faulted() -> wasmtime::Error {
-    wasmtime::format_err!("host component plugin faulted; the host log has the cause")
+/// What a caller hears when the plugin's store ends under its call. One store
+/// serves every workload, and a trap may come from another workload's call, so
+/// the cause stays in the host log rather than reaching each caller.
+pub(super) fn plugin_ended(end: StoreEnd<'_>) -> wasmtime::Error {
+    wasmtime::format_err!("{}", end.summarize("host component plugin"))
+}
+
+/// Whether starting a call on the plugin failed in the guest rather than on the
+/// host. Starting lowers the arguments into guest memory through the plugin's
+/// own allocator and enters the instance, so a trap there (the allocator
+/// trapping, or an instance that can no longer be entered) means the plugin
+/// may not serve again. Any other start error, such as an argument of the
+/// wrong type, is about this call alone.
+pub(crate) fn start_trapped(err: &wasmtime::Error) -> bool {
+    err.downcast_ref::<wasmtime::Trap>().is_some()
 }
 
 /// Take one in-flight slot under [`MAX_INFLIGHT_CAPABILITY_CALLS`], without
@@ -256,6 +264,7 @@ pub(super) fn admit_and_spawn_secret_source(
     resolve: Option<SecretSourceResolve>,
     registry: &Arc<JobRegistry>,
     in_flight: &Arc<AtomicUsize>,
+    replies: &Arc<LentReplies>,
     call: SecretSourceCall,
 ) {
     let Some(resolve) = resolve else {
@@ -273,9 +282,16 @@ pub(super) fn admit_and_spawn_secret_source(
     };
     let job = registry.admit(CallerIdentity::Host);
     let job_guard = JobGuard::new(Arc::clone(registry), job);
+    let SecretSourceCall {
+        request,
+        reply,
+        abandoned,
+    } = call;
     if let Err(e) = accessor.spawn(SecretSourceTask {
         resolve,
-        call,
+        request,
+        reply: replies.lend(reply, |end| Err(plugin_ended(end))),
+        abandoned,
         _in_flight: guard,
         job_guard,
     }) {
@@ -287,7 +303,9 @@ pub(super) fn admit_and_spawn_secret_source(
 /// [`CapabilityTask`] does a capability call.
 struct SecretSourceTask {
     resolve: SecretSourceResolve,
-    call: SecretSourceCall,
+    request: SecretRequest,
+    reply: LentReply<wasmtime::Result<SecretSourceReply>>,
+    abandoned: Arc<crate::engine::abandon::AbandonFlag>,
     _in_flight: InFlightGuard,
     job_guard: JobGuard,
 }
@@ -296,46 +314,33 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
     async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         let SecretSourceTask {
             resolve,
-            call:
-                SecretSourceCall {
-                    request,
-                    reply,
-                    abandoned,
-                },
+            request,
+            reply,
+            abandoned,
             _in_flight,
             mut job_guard,
         } = self;
-        let calls = accessor.with(|mut access| {
-            crate::engine::abandon::rearm_for_call(&mut access);
-            Arc::clone(&access.get().abandoned)
-        });
-        let started = accessor
-            .with(|mut access| resolve.start_call_concurrent(access.as_context_mut(), (request,)));
-        let call = match started {
-            Ok(call) => call,
-            Err(e) => {
-                let _ = reply.send(Err(e));
-                return Ok(());
+        match resolve
+            .call(accessor, request, &mut job_guard, abandoned)
+            .await
+        {
+            Ok(answer) => {
+                reply.send(Ok(answer));
+                Ok(())
             }
-        };
-        // Bound as the host, so no call it makes is attributed to a workload.
-        job_guard.set_task(call.task(), CallerIdentity::Host);
-        let result = crate::engine::abandon::watch_until_abandoned(
-            &calls,
-            abandoned,
-            resolve.finish_call_concurrent(accessor, call),
-        )
-        .await;
-        let _ = reply.send(match result {
-            Ok((answer,)) => Ok(answer.map(|pairs| {
-                pairs
-                    .into_iter()
-                    .map(|(key, value)| (key, secret_value(value)))
-                    .collect()
-            })),
-            Err(e) => Err(e.context("secret-source resolve trapped")),
-        });
-        Ok(())
+            Err(ResolveFailed::Start(e)) => {
+                reply.send(Err(e));
+                Ok(())
+            }
+            // The resolve may be any workload's, so its caller hears only that
+            // the plugin faulted. The error faults the store, so the plugin is
+            // rebuilt rather than left serving on an instance it may no longer
+            // be able to enter, or failing every later resolve the same way.
+            Err(ResolveFailed::Trapped(e)) => {
+                reply.end(StoreEnd::Faulted(&e));
+                Err(e)
+            }
+        }
     }
 }
 
@@ -345,8 +350,9 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
 /// exclusively), and returns the results — or the trap — to the host-side shim.
 ///
 /// A *routing* or host-side error is reported on that call's `reply` only and
-/// leaves the store serving other calls. A *guest trap* (panic/unreachable/OOM),
-/// however, poisons the wasm store: `call_concurrent` faults the driver, and the
+/// leaves the store serving other calls. A *guest trap* (panic/unreachable/OOM,
+/// or the plugin's allocator trapping as the call starts), however, poisons the
+/// wasm store: the call faults the driver, and the
 /// plugin is rebuilt under supervision (see [`crate::plugin::component_host`]).
 /// Because the plugin is a host-scoped singleton, that restart drops every
 /// tenant's in-memory state — the blast radius of the shared-singleton model.
@@ -462,6 +468,14 @@ impl AccessorTask<SharedCtx> for CapabilityTask {
         });
         let (call, task_id) = match started {
             Ok(started) => started,
+            // See [`start_trapped`]: the plugin is rebuilt rather than failing
+            // every later call the same way.
+            Err(e) if start_trapped(&e) => {
+                reply.end(StoreEnd::Faulted(&e));
+                return Err(e.context(format!(
+                    "capability call {interface}/{func} failed to start"
+                )));
+            }
             Err(e) => {
                 reply.send(Err(e));
                 return Ok(());

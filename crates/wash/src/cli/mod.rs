@@ -41,11 +41,7 @@ pub(crate) mod test_support;
 pub mod update;
 pub mod wit;
 
-pub const CONFIG_FILE_NAME: &str = "config.yaml";
-pub const CONFIG_DIR_NAME: &str = ".wash";
-
-pub const VALID_CONFIG_FILES: [&str; 4] =
-    ["config.yaml", "config.yml", "config.json", "config.toml"];
+pub use crate::project_paths::{CONFIG_DIR_NAME, CONFIG_FILE_NAME, VALID_CONFIG_FILES};
 
 /// A trait that defines the interface for all CLI commands
 pub trait CliCommand {
@@ -525,6 +521,26 @@ impl CliContext {
             .interact()
             .context("failed to read user confirmation")
     }
+
+    /// Prompt the user for a yes/no confirmation that defaults to no, and
+    /// answers no without prompting in non-interactive mode. For a choice that
+    /// widens what untrusted input can do.
+    pub fn request_confirmation_defaulting_to_no<S>(&self, prompt: S) -> anyhow::Result<bool>
+    where
+        S: Into<String>,
+    {
+        if self.non_interactive {
+            return Ok(false);
+        }
+
+        restore_cursor_on_interrupt();
+
+        Confirm::with_theme(&ColorfulTheme::default())
+            .with_prompt(prompt)
+            .default(false)
+            .interact()
+            .context("failed to read user confirmation")
+    }
 }
 
 /// Leaves a terminal usable when a prompt is interrupted: dialoguer hides the
@@ -561,8 +577,8 @@ mod tests {
         // the tempdir drops so other parallel tests that read std::env::current_dir()
         // don't see a deleted path.
         let orig_cwd = std::env::current_dir().expect("get cwd");
-        let _restore = scopeguard::guard(orig_cwd, |c| {
-            let _ = std::env::set_current_dir(c);
+        let _restore = std::mem::DropGuard::new(orig_cwd, |cwd| {
+            let _ = std::env::set_current_dir(cwd);
         });
 
         let tempdir = tempfile::tempdir().unwrap();
@@ -577,6 +593,10 @@ mod tests {
         // error with "not a terminal", which is exactly the bug fix we're locking in.
         assert!(
             ctx.request_confirmation("would prompt the user")
+                .expect("non-interactive path should not read stdin")
+        );
+        assert!(
+            !ctx.request_confirmation_defaulting_to_no("would prompt the user")
                 .expect("non-interactive path should not read stdin")
         );
     }

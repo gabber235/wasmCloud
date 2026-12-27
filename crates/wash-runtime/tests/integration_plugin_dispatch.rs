@@ -68,14 +68,7 @@ mod bindings {
 /// covers it, because interface matching looks at an item's exports as well as
 /// its imports.
 fn acme_tasks_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "tasks".to_string(),
-        interfaces: ["runner".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:tasks/runner@0.1.0")
 }
 
 /// One `runner.run` call, as the plugin hands it to the host: the message to
@@ -241,6 +234,8 @@ fn component_workload_with(
     WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: workload_id.to_string(),
             annotations: HashMap::new(),
@@ -277,6 +272,8 @@ fn service_workload_with(
     WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: workload_id.to_string(),
             annotations: HashMap::new(),
@@ -288,6 +285,7 @@ fn service_workload_with(
                     ..LocalResources::default()
                 },
                 max_restarts,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: vec![acme_tasks_interface()],

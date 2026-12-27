@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::instance_pool::ComponentInstance;
 use crate::host::http::ResponseBodyCompletion;
+use crate::host::trigger_service::{ExchangeError, exchange};
 use futures::task::AtomicWaker;
 use http_body_util::BodyExt;
 use tracing::Instrument;
-use wasmtime_wasi_http::p3::bindings::{Service, http::types::ErrorCode};
+use wasmtime_wasi_http::p3::bindings::Service;
 use wasmtime_wasi_http::{Error, WasiBody};
 
 /// A guest's response body handed to the HTTP server as it is, reporting how
@@ -285,7 +286,8 @@ pub(crate) async fn handle_component_request_p3(
                     let mut parts_tx = Some(parts_tx);
                     let handler_fut = async move {
                         let response =
-                            match invoke(&service, store, wasi_req, tracing::Span::current()).await
+                            match exchange(&service, store, wasi_req, tracing::Span::current())
+                                .await
                             {
                                 Ok(Ok(response)) => response,
                                 Ok(Err(error_code)) => {
@@ -298,7 +300,14 @@ pub(crate) async fn handle_component_request_p3(
                                     }
                                     return Ok(());
                                 }
-                                Err(e) => {
+                                // Outside the guest, so no fault of its instance.
+                                Err(ExchangeError::Host(e)) => {
+                                    if let Some(tx) = parts_tx.take() {
+                                        let _ = tx.send(Err(anyhow::anyhow!(e)));
+                                    }
+                                    return Ok(());
+                                }
+                                Err(ExchangeError::Guest(e)) => {
                                     store.with(|mut access| {
                                         crate::engine::trap_remediation::note_guest_fault(
                                             access.data_mut(),
@@ -375,9 +384,11 @@ pub(crate) async fn handle_component_request_p3(
             // instance was busy.
             match run {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::error!(err = ?e, "P3 response streaming failed"),
+                Ok(Err(e)) => {
+                    tracing::error!(err = %format_args!("{e:#}"), "P3 response streaming failed")
+                }
                 Err(e) => {
-                    tracing::error!(err = ?e, "P3 run_concurrent failed");
+                    tracing::error!(err = %format_args!("{e:#}"), "P3 run_concurrent failed");
                     crate::engine::trap_remediation::note_guest_fault(store.data(), &e);
                 }
             }
@@ -393,30 +404,6 @@ pub(crate) async fn handle_component_request_p3(
         body.task = Some(task);
         body.boxed_unsync()
     }))
-}
-
-/// Invoke the P3 handler under context owned by its guest task.
-pub(crate) async fn invoke(
-    service: &Service,
-    accessor: &wasmtime::component::Accessor<crate::engine::ctx::SharedCtx>,
-    request: wasmtime_wasi_http::p3::Request,
-    span: tracing::Span,
-) -> wasmtime::Result<Result<wasmtime_wasi_http::p3::Response, ErrorCode>> {
-    let request = accessor.with(|mut access| access.get().table.push(request))?;
-    let (response,) = crate::engine::guest_trace::call(
-        accessor,
-        service.wasi_http_handler().func_handle(),
-        (request,),
-    )
-    .instrument(span)
-    .await?;
-    match response {
-        Ok(response) => accessor
-            .with(|mut access| access.get().table.delete(response))
-            .map(Ok)
-            .map_err(Into::into),
-        Err(error) => Ok(Err(error)),
-    }
 }
 
 #[cfg(test)]

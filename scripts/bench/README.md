@@ -200,9 +200,9 @@ pin a bench process to it.
 
 **Why:** even with `nosmt` and the performance governor, the kernel can
 still preempt a bench thread for IRQ handling, RCU callbacks, or the
-periodic scheduler tick. For `gungraun` (deterministic instruction
-counts via valgrind/cachegrind) preemption doesn't affect the *result*,
-but it bloats runtime by ~2–3×. For wall-clock benches that we may pin
+periodic scheduler tick. For `gungraun`, pinning reduces interference and measurement runtime.
+Valgrind counts executed instructions precisely, but async scheduling and background work
+can still change which instructions execute. For wall-clock benches that we may pin
 later, scheduler interference is a direct source of p99 variance.
 
 The three flags together give us:
@@ -218,10 +218,12 @@ CPU index `5` is the last with `nosmt` (CPUs 0..5). Reserving the
 trailing CPU leaves 5 cores for the runner agent + system, which is
 plenty.
 
-**How it's used:** [`run-bench.sh`](./run-bench.sh) wraps `gungraun`
-(and only `gungraun` — the criterion benches are multi-threaded and
-would lose throughput) in `taskset -c 5`. The criterion benches run
-unpinned across CPUs 0–4. Override the CPU index via `WASMCLOUD_BENCH_ISOLATED_CPU=`
+**How it's used:** [`run-bench.sh`](./run-bench.sh) uses Cargo's target runner
+to wrap `gungraun` execution in `taskset -c 5`.
+Compilation stays on the non-isolated cores.
+The criterion benches are multi-threaded and would lose throughput under pinning,
+so they run unpinned across CPUs 0–4.
+Override the CPU index via `WASMCLOUD_BENCH_ISOLATED_CPU=`
 if the host was staged with a different reservation.
 
 **How it's wired:** the same `zz-bench.cfg` GRUB drop-in that appends
@@ -698,21 +700,24 @@ Apply a repository Actions policy for `bench.yml`, `bench-run.yml`,
 `bench-compare.yml`, `k6bench.yml`, `k6bench-run.yml`, `gpubench.yml`, and
 `gpubench-run.yml` that allows the `@wasmCloud/ci-maintainers` and
 `@wasmCloud/org-maintainers` teams to trigger them. It also allows
-`@automation-wasmcloud`, which publishes releases and triggers the automatic
-release benchmarks. The policy lives in GitHub settings, not in a workflow
-file, so a dispatch from another ref cannot edit it away.
+the organization's Octo STS GitHub App installation (`octo-sts`), which publishes releases
+and triggers the automatic release benchmarks.
+The actor entry uses the installation ID with type `IntegrationInstallation`;
+the global app ID with type `App` does not authorize these release events.
+The policy lives in GitHub settings, not in a workflow file,
+so a dispatch from another ref cannot edit it away.
 
-A repository admin with an authenticated `gh` CLI and `jq` applies or updates
-the policy with:
+An organization owner with repository admin access, an authenticated `gh` CLI,
+and Node.js applies or updates the policy from the repository root with:
 
 ```sh
-./scripts/bench/restrict-dispatch.sh
+node .github/scripts/bench-restrict-dispatch.mjs
 ```
 
 The script prints the stored policy. Check that `enforcement` is `active`, the
 seven workflow paths are included, and the allowed actors match the two teams
-and release account. Changes to those GitHub teams then take effect without
-editing workflow YAML.
+and the Octo STS installation.
+Changes to those GitHub teams then take effect without editing workflow YAML.
 
 ## 8. AWS bootstrap (S3 + CloudFront + IAM)
 
@@ -782,11 +787,26 @@ against its baseline rather than read its absolute numbers, use **bench-compare*
 | Bench               | Harness       | Measures                           | Notes                                                                                                                                                          |
 | ------------------- | ------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `http_invoke`       | criterion     | wall-clock (ns / req/s)            | wash-runtime HTTP path; cold + hot invocations                                                                                                                 |
-| `gungraun`          | gungraun      | CPU instruction count (cachegrind) | deterministic regression detection; not subject to shared-runner timing noise. `gungraun` is the renamed/refreshed `iai-callgrind` (rename landed upstream at 0.17.0) |
+| `gungraun`          | gungraun      | CPU instruction count (cachegrind) | instruction profiles with repeated process samples; hot request batches are normalized per request. `gungraun` is the renamed/refreshed `iai-callgrind` (rename landed upstream at 0.17.0) |
 | `wasmtime_baseline` | criterion     | wall-clock                         | wasmtime-only baseline for context                                                                                                                             |
 | `wasmtime_serve`    | criterion     | wall-clock                         | wasmtime serve subcommand baseline                                                                                                                             |
 | `ids`               | criterion     | wall-clock (ns / IDs/s)            | runtime UUID minting (`wash_runtime::ids::now_v7`): a tight loop at 1, 2, 4 and all-cores threads, and one ID per millisecond tick, the rate most host threads mint at |
 | `gungraun_plugin`   | gungraun      | CPU instruction count (cachegrind) | host component plugin: the cross-store capability hop, and the plugin's `on-workload-bind` contribution separated from component instantiation. Both are far below what a wall-clock harness can resolve, which is why this is an instruction-count bench rather than a criterion one. Needs `--features host-component-plugins` (added by `run-bench.sh`) plus valgrind — no Apple Silicon support, so it runs on the bench host only |
+
+Instruction benchmarks use explicit process-wide instrumentation windows,
+including request work on existing Tokio worker threads and excluding setup and teardown.
+Unix test and benchmark builds require libclang (`libclang-dev` on Debian/Ubuntu)
+for the profiling bindings.
+Profiles collected with the earlier function-name toggles can omit request work
+and must not be compared with the corrected instruction counts.
+
+Rust guest fixtures use release LTO and optimize for size,
+as the component templates do.
+Guest code size affects cold compilation cost;
+use the shared inputs in comparison runs to isolate host-runtime changes.
+The switch to this profile changed every guest's bytes,
+so the trend history shows a cold-start step at that commit that comes from the guests, not the host.
+Annotate the dashboard at that commit.
 
 The repository Actions policy restricts dispatch to the maintainer teams and
 release account. The single runner serializes dispatched measurements.
@@ -848,16 +868,43 @@ workflow; supply:
 - `ref_b` — candidate ref. To compare a PR, paste the PR's head sha
   here (the PR page shows it; `gh pr view <N> --json headRefOid` also
   works).
+- `toolchain` — optional common Rust toolchain, such as `1.100.0`.
+  The run installs it with rustup, along with the wasm targets the fixtures need.
+- `fixtures_ref` — optional source ref for a single build of the HTTP guest fixtures,
+  shared by both measured refs. Supported for `http_invoke`, `service_http`, and `gungraun`.
+  The fixtures ref must include 711e2e441, where `cargo xtask build-fixtures` started accepting fixture names,
+  and both measured refs must include the xtask crate (38c90cd42);
+  older refs rebuild the guests during `cargo bench`, so the run refuses them.
+  The run builds `wash` from the fixtures ref too, since `wash build` adds its own adapter to P3 guests.
+
+Leaving these controls empty measures each ref with its own build inputs.
+Setting both holds the native compiler and guest bytes constant for a host-runtime comparison.
+This matters for cold starts: a new guest compiler can emit more functions
+and make component compilation slower even when the host runtime's compiler work is unchanged.
+The summary records the shared toolchain, fixture source commit, `wash` version, and guest SHA-256 hashes.
+Instruction comparisons also require both refs to include the corrected profiling windows from #6072.
 
 **Variance handling:**
 
-- `gungraun`: **1×** per ref. Instruction counts via valgrind are
-  deterministic, so repeats don't reduce noise.
-- Criterion benches (`http_invoke`, `wasmtime_*`, `ids`): **3× interleaved**
-  (a₁ b₁ a₂ b₂ a₃ b₃); the median of the three is what the delta is
-  computed from. ~30 min per bench.
+All benches run **3× interleaved** (a₁ b₁ a₂ b₂ a₃ b₃).
+The comparison reports the median, observed min–max range, and actual sample count for each row.
+Async instruction measurements vary with scheduling and background work too;
+a single instruction window does not establish a regression.
+The ranges are observations, not confidence intervals.
+Each comparison iteration runs one process sample, rather than nesting the ordinary runner’s repetitions.
+`WASMCLOUD_BENCH_COMPARE_ITERS` overrides the number of interleaved iterations locally.
 
-Output: a markdown delta table on the run's step summary. Comparison
+Ordinary `gungraun*` runs collect three independent process samples by default;
+`WASMCLOUD_BENCH_SAMPLES` overrides that count locally.
+Their raw profiles are retained under `target/gungraun/sample-<n>/`.
+The `gungraun` hot paths measure 32 sequential requests per sample, with setup and teardown excluded.
+They use new `*_batch32` identities and the `Ir_per_request` metric,
+so normalized results never mix with historical single-request counts.
+Cold paths and plugin measurements keep their existing identities and `Ir` metric.
+
+Output: a markdown delta table on the run's step summary,
+plus an artifact containing the measurement snapshots, per-run logs, and shared inputs.
+Comparison
 runs do **not** push to S3 or update `history.json`, and they do
 **not** post a comment back to any PR — they are ephemeral by design.
 
@@ -1123,8 +1170,11 @@ conditional writes if another publisher updates it first.
 **Row schema.** Every row carries `metric` (the measurement name) and
 `value` (the measurement). Criterion rows additionally carry the
 original sibling statistics so older renderers keep working through
-the schema bump; gungraun rows carry only `metric`/`value` because the
-callgrind summary line doesn't produce per-iteration CIs.
+the schema bump.
+Gungraun rows carry the sample median in `value`, plus `sample_count`,
+`min_value`, `max_value`, and `requests_per_sample`.
+Batched hot paths use `Ir_per_request` and `instructions/request`; other instruction rows use `Ir` and `instructions`.
+These ranges are not confidence intervals.
 
 Criterion row (`metric: "mean_ns"`):
 
@@ -1151,13 +1201,13 @@ Criterion row (`metric: "mean_ns"`):
 }
 ```
 
-gungraun row (`metric: "Ir"`):
+gungraun hot-path row (`metric: "Ir_per_request"`):
 
 ```json
 {
   "bench": "gungraun",
   "group": "http",
-  "param": "iaps_hot_invocation.p2",
+  "param": "hot_invocation_batch32.p2",
   "sha": "...", "short_sha": "...", "ref": "main",
   "run_id": "...", "run_attempt": "1",
   "timestamp": "2026-05-08T17:21:20Z",
@@ -1165,8 +1215,14 @@ gungraun row (`metric: "Ir"`):
   "host_label": "hetzner",
   "kernel": "6.8.0-100-generic",
   "cpus_online": 6,
-  "metric": "Ir",
-  "value": 12345678
+  "metric": "Ir_per_request",
+  "value": 234567.5,
+  "unit": "instructions/request",
+  "better": "lower",
+  "requests_per_sample": 32,
+  "sample_count": 3,
+  "min_value": 234100.0,
+  "max_value": 235000.0
 }
 ```
 
@@ -1359,7 +1415,7 @@ cache). For longer staleness:
 | [`run-bench.sh`](./run-bench.sh)                                                                               | CI step + local: invokes `cargo bench`, writes a run log. Stays bash because compare-bench.sh invokes it on the host for local operator runs.                                                                             |
 | [`../../.github/scripts/bench-sessions.mjs`](../../.github/scripts/bench-sessions.mjs)                         | Pre-flight helper: finds processes left in a closed login session (§2.1).                                                                                                                                                                        |
 | [`../../.github/scripts/bench-push-results.mjs`](../../.github/scripts/bench-push-results.mjs)                 | Prepares the data artifact on the bench host, then publishes it to S3 from a hosted job.                                                                                    |
-| [`compare-bench.sh`](./compare-bench.sh)                                                                       | Pair-bench script: runs one bench against two refs (interleaved for criterion, 1× for gungraun) and snapshots per-iteration data                                                                                               |
+| [`compare-bench.sh`](./compare-bench.sh)                                                                       | Pair-bench script: runs one bench against two refs with three interleaved samples per side and snapshots per-iteration data                                                                                               |
 | [`../../crates/bench-tools/`](../../crates/bench-tools/)                                                       | Rust binary that parses criterion + gungraun output and renders the JSONL trend rows, the step-summary markdown, and comparison deltas — see "Data processing" below                                                     |
 | [`build-history.sh`](./build-history.sh)                                                                       | Maintenance: rebuild `history.json` from scratch by scanning all per-run JSONL in S3                                                                                                                                      |
 | [`aws/setup-aws.sh`](./aws/setup-aws.sh)                                                                       | One-shot: bucket + OAC + CloudFront + WRITE role                                                                                                                                                                          |

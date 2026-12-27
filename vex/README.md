@@ -53,3 +53,15 @@ gh attestation verify wasmcloud.openvex.json --repo wasmCloud/wasmCloud \
 
 Naming only the workflow is not enough: a copy of `release-tag.yml` dispatched from any other
 branch signs with the same workflow path.
+
+The released copy also names each wash image by its index digest and by each platform manifest
+digest, with the same assessment as its tag.
+It is a separate OpenVEX document whose `@id` is its release asset URL and whose version is 1.
+Its document timestamps use the release commit time so reruns produce identical bytes;
+each statement retains its original assessment timestamp.
+Scanners such as Trivy match an image to a product by its manifest digest, not its tag,
+so only the released copy applies to an image scan:
+
+```sh
+trivy image --vex wasmcloud.openvex.json ghcr.io/wasmcloud/wash:X.Y.Z
+```

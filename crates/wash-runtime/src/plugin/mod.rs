@@ -59,6 +59,11 @@ pub mod wasmcloud_secrets;
 
 mod egress;
 pub use egress::PluginEgressPolicy;
+pub mod tls;
+pub use tls::{
+    IdentitySource, PluginAllowedHost, PluginTlsPolicy, TlsCatalog, TlsGrant, TlsIdentity,
+    TlsRoots, TlsTrust, TrustBundle,
+};
 
 /// NATS-native capability: core pub/sub, JetStream, and KV.
 #[cfg(feature = "wasmcloud-nats")]
@@ -109,6 +114,7 @@ pub const KNOWN_PLUGIN_IDS: &[&str] = &[
     "wasi-otel",
     "wasi-webgpu",
     "wasmcloud-blobstore-multiplexed",
+    "wasmcloud-broker",
     "wasmcloud-keyvalue-multiplexed",
     "wasmcloud-messaging",
     "wasmcloud-messaging-async-multiplexed",
@@ -139,6 +145,7 @@ mod roster_tests {
         ids.extend([
             super::wasmcloud_messaging::multiplexed::MULTIPLEXED_MESSAGING_ID,
             super::wasmcloud_messaging::multiplexed_async::MULTIPLEXED_ASYNC_MESSAGING_ID,
+            super::wasmcloud_broker::WASMCLOUD_BROKER_ID,
         ]);
         #[cfg(feature = "wasi-blobstore")]
         ids.push(super::wasi_blobstore::nats::PLUGIN_BLOBSTORE_ID);
@@ -198,14 +205,20 @@ pub use bindings::{
 /// Plugin-backed `secrets:` entries, resolved through another plugin at bind.
 mod secret_source;
 pub use secret_source::{
-    BindingName, CatalogName, HostSecretSource, PluginId, RequestingWorkload, SecretConsumer,
-    SecretKey, SecretRequest, SecretSourceError, SecretValue, WorkloadGrant, WorkloadSelector,
+    BindingName, CatalogName, HostSecretSource, PluginId, PluginSecretFrom, RequestingWorkload,
+    SecretConsumer, SecretKey, SecretRequest, SecretSourceError, SecretValue, WorkloadGrant,
+    WorkloadSelector,
 };
-pub(crate) use secret_source::{resolve_plugin_secrets, validate_plugin_config_sources};
+pub(crate) use secret_source::{
+    is_wasmcloud_secrets, resolve_plugin_secrets, resolve_workload_secrets,
+    validate_plugin_config_sources,
+};
 
 /// Shared `(implements ..)` multiplexing core
 #[cfg(feature = "wasm_component_model_implements")]
 pub mod multiplex;
+#[cfg(feature = "wasm_component_model_implements")]
+pub mod wasmcloud_broker;
 
 /// Shared bounded `stream<u8>` collection for host impls whose backend takes a
 /// complete payload.
@@ -478,6 +491,24 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
         )
     }
 
+    /// Installs the TLS trust the `tls` blocks on this plugin's `allowedHosts`
+    /// declared.
+    ///
+    /// A plugin that accepts it must connect with TLS, using the returned
+    /// [`TlsTrust::client_config`], to every destination
+    /// [`PluginTlsPolicy::for_endpoint`] returns trust for. The default refuses the
+    /// declaration, for the reason [`HostPlugin::configure_egress_policy`]
+    /// does: a plugin whose client never reads the trust would connect without
+    /// it, and possibly without TLS at all. Reached only when an entry declares
+    /// `tls`.
+    fn configure_tls_policy(&self, _policy: Arc<PluginTlsPolicy>) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "plugin '{}' cannot apply the `tls` declared on its allowedHosts entries, so its \
+             connections would not use that trust. Drop `tls` from its `host.plugins` entry",
+            self.id()
+        )
+    }
+
     /// Check the operator's declaration for this plugin at host startup.
     ///
     /// Called by [`crate::host::HostBuilder::build`] with whatever
@@ -508,7 +539,8 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
     ///
     /// Called only for keys [`HostPlugin::binding_schema`] marks
     /// [`KeyOwnership::HostCeiling`], only under
-    /// [`WorkloadConfigPolicy::Deny`], and only when both sides set the key.
+    /// [`WorkloadConfigPolicy::Deny`], and only when the workload sets the key
+    /// and the host supplies a ceiling, including a schema default.
     /// Returning `false` refuses the bind. The generic layer has no opinion
     /// about what containment means for any key.
     ///
@@ -550,6 +582,29 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
         self.supports_named_instances()
     }
 
+    /// Whether this workload's plain, unlabeled `interface` has a default
+    /// route on this plugin, so the plugin takes the import even though it
+    /// otherwise [defers unnamed instances](HostPlugin::defers_unnamed_instances).
+    ///
+    /// Asked only for an entry with no `(implements ..)` label, with the
+    /// operator's declaration for this plugin (`declared`) and the workload's
+    /// own entry (`interface`, as the manifest wrote it). The lowest plugin id
+    /// answering `true` takes the import ahead of every other plugin serving
+    /// it, the way an operator-declared label goes to its declaring plugin.
+    ///
+    /// The default is `false`, which leaves plain imports where
+    /// `defers_unnamed_instances` puts them. A multiplexer answers `true` only
+    /// for a route somebody wrote down — the operator in `declared`, or the
+    /// workload in its own entry — so where neither wrote one, the import binds
+    /// exactly as before.
+    fn routes_unnamed_instance(
+        &self,
+        _interface: &WitInterface,
+        _declared: &PluginBindingSet,
+    ) -> bool {
+        false
+    }
+
     /// Injects metrics into the plugin.
     ///
     /// A plugin holding meters starts out at
@@ -576,6 +631,13 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
     /// Whether this plugin can consume resolved plugin secrets.
     fn takes_plugin_secrets(&self) -> bool {
         true
+    }
+
+    /// Whether this plugin serves workload `pluginSecretFrom` references as
+    /// opaque `wasmcloud:secrets` handles (only the built-in `wasmcloud-secrets`
+    /// plugin).
+    fn serves_workload_secret_handles(&self) -> bool {
+        false
     }
 
     fn secret_source(&self) -> Option<Arc<dyn HostSecretSource>> {
@@ -662,7 +724,9 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
     ///
     /// # Arguments
     /// * `workload` - The fully resolved workload
-    /// * `component_id` - The ID of the specific component within the workload
+    /// * `component_id` - The ID of the specific component within the workload.
+    ///   A plugin bound only for `hostInterfaces` entries that no component
+    ///   uses is called once, with the workload's ID here instead.
     ///
     /// # Returns
     /// Ok if the callback completed successfully.

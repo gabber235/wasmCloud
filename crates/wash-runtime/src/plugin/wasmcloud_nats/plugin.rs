@@ -69,6 +69,8 @@ pub struct WasmcloudNats {
     /// Keeps every connection on its declared `servers`, with or without an
     /// egress policy.
     ignore_discovered_servers: bool,
+    /// TLS trust the `allowedHosts` grant declared, by server.
+    tls_policy: arc_swap::ArcSwapOption<crate::plugin::PluginTlsPolicy>,
     /// The host's guest-memory budget, when it told this plugin. Subscription
     /// byte budgets are per subscription and were never compared against it:
     /// seven subscriptions at the 32MiB default is 224MiB of potential backlog
@@ -79,6 +81,30 @@ pub struct WasmcloudNats {
     /// See [`subscriber::HostBacklogBudget`] for why a reservation was the
     /// wrong shape.
     host_backlog: Arc<subscriber::HostBacklogBudget>,
+    /// Account-budget obligations derived from operator declarations, separate
+    /// from the bucket names the workload is permitted to create. Narrowing a
+    /// grant cannot remove its budget requirement.
+    account_budget_requirements: std::sync::Mutex<AccountBudgetRequirements>,
+}
+
+/// Operator account-budget requirements, accumulated across validation calls.
+/// These impose constraints; they never authorize a bucket operation.
+#[derive(Debug, Default)]
+struct AccountBudgetRequirements {
+    /// The base grants `*`, so does any binding it is not overridden for.
+    base: bool,
+    /// Declared binding names.
+    declared: std::collections::BTreeSet<String>,
+    /// Declared bindings whose own layer grants `*`.
+    named: std::collections::BTreeSet<String>,
+}
+
+impl AccountBudgetRequirements {
+    /// An undeclared label is served the base layer, so it takes the base's
+    /// answer.
+    fn requires_budget(&self, binding: &str) -> bool {
+        self.named.contains(binding) || (self.base && !self.declared.contains(binding))
+    }
 }
 
 impl Default for WasmcloudNats {
@@ -97,8 +123,10 @@ impl WasmcloudNats {
             failure_sink: arc_swap::ArcSwapOption::empty(),
             egress_policy: arc_swap::ArcSwapOption::empty(),
             ignore_discovered_servers: false,
+            tls_policy: arc_swap::ArcSwapOption::empty(),
             memory_budget: None,
             host_backlog: Arc::new(subscriber::HostBacklogBudget::unbounded()),
+            account_budget_requirements: std::sync::Mutex::default(),
         }
     }
 
@@ -123,30 +151,46 @@ impl WasmcloudNats {
         self
     }
 
-    /// Waits for queued and executing Core NATS deliveries to finish.
+    /// Waits until the Core NATS deliveries of all `workload_ids`, queued and
+    /// executing, have finished.
+    ///
+    /// Workloads that message each other must be named together: a delivery to
+    /// one can cause a delivery to another that already looked idle.
     ///
     /// Callers must stop producing input and synchronize their clients first. The caller
     /// owns the timeout. This does not wait for JetStream or KV delivery loops.
-    pub async fn wait_core_idle(&self, workload_id: &str) -> anyhow::Result<()> {
-        let connections = self.connections.bindings_for(workload_id).await;
-        anyhow::ensure!(!connections.is_empty(), "no NATS workload connections");
+    ///
+    /// # Errors
+    ///
+    /// When one of the workloads has no NATS connection, or a connection or
+    /// subscription ends while waiting.
+    pub async fn wait_core_idle(&self, workload_ids: &[&str]) -> anyhow::Result<()> {
+        let mut connections = Vec::new();
+        for workload_id in workload_ids {
+            let bound = self.connections.bindings_for(workload_id).await;
+            anyhow::ensure!(
+                !bound.is_empty(),
+                "workload `{workload_id}` has no NATS connections"
+            );
+            connections.extend(bound.into_values());
+        }
         loop {
             let generations: Vec<_> = connections
-                .values()
+                .iter()
                 .map(|c| c.activity.generation())
                 .collect();
             // First settle every producer connection, then every consumer connection.
             // A message can cross connections while the first round is in progress.
             for _ in 0..2 {
-                for conn in connections.values() {
+                for conn in &connections {
                     super::synchronize(&conn.client).await?;
                 }
             }
-            for conn in connections.values() {
+            for conn in &connections {
                 conn.activity.fence().await?;
             }
             if connections
-                .values()
+                .iter()
                 .zip(generations)
                 .all(|(c, g)| c.activity.generation() == g)
             {
@@ -184,6 +228,110 @@ impl WasmcloudNats {
             .iter()
             .try_for_each(|s| policy.check_nats_server(s))?;
         policy.check_nats_servers_resolved(servers).await
+    }
+
+    /// Derives account-budget requirements before workload narrowing. A
+    /// secret-supplied grant conservatively requires a budget because startup
+    /// validation cannot inspect its value. Requirements only accumulate,
+    /// since per-bind validation may provide a subset of the host's bindings.
+    fn record_account_budget_requirements(&self, declared: &crate::plugin::PluginBindingSet) {
+        let schema = super::binding_schema();
+        let key = schema.canonical("bucket-create-allow");
+        let grants_any = |layer: &Config, pending: &std::collections::BTreeSet<String>| {
+            pending.contains(&key)
+                || super::keys::get(layer, "bucket-create-allow").is_some_and(|v| {
+                    v.expose()
+                        .split(',')
+                        .any(|n| n.trim() == super::config::ANY_BUCKET)
+                })
+        };
+        let base = grants_any(
+            declared.base(),
+            &declared.pending_secret_keys(UNNAMED_BINDING, &schema),
+        );
+        let mut grants = self
+            .account_budget_requirements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        grants.base |= base;
+        for (name, layer, pending) in declared.host_layers(&schema) {
+            grants.declared.insert(name.to_string());
+            if grants_any(&layer, &pending) {
+                grants.named.insert(name.to_string());
+            }
+        }
+    }
+
+    /// Whether the operator's declaration requires an account budget, even
+    /// after the workload narrows its permitted bucket names.
+    fn operator_requires_account_budget(&self, binding: &str) -> bool {
+        self.account_budget_requirements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requires_budget(binding)
+    }
+
+    /// A binding that can create buckets must retain the operator's budget
+    /// obligation. An effective wildcard also requires a budget when workload
+    /// configuration is allowed to supply it.
+    fn requires_account_budget(&self, binding: &str, policy: &super::config::PolicySpec) -> bool {
+        !policy.bucket_create_allow.is_empty()
+            && (policy.creates_any_bucket() || self.operator_requires_account_budget(binding))
+    }
+
+    /// The trust the grant declared for `config`'s servers, which one client
+    /// shares, so they must agree: all of them under the same `tls` block, or
+    /// none. A binding that brings its own `tls-*` keys as well is refused
+    /// rather than merged, since the two would each claim the connection.
+    fn grant_tls(
+        &self,
+        config: &NatsConfig,
+    ) -> anyhow::Result<Option<Arc<crate::plugin::TlsTrust>>> {
+        let Some(policy) = self.tls_policy.load_full() else {
+            return Ok(None);
+        };
+        let mut chosen: Option<(String, Option<Arc<crate::plugin::TlsTrust>>)> = None;
+        for server in &config.servers {
+            let redacted = crate::plugin::egress::redact_userinfo(server);
+            let addr = server
+                .parse::<async_nats::ServerAddr>()
+                .with_context(|| format!("NATS server {redacted:?} is invalid"))?;
+            // `nats://` and `tls://` are one protocol, which negotiates TLS
+            // itself; an entry for any other protocol on this port is not.
+            let schemes = &["nats", "tls"];
+            let trust = policy
+                .for_endpoint(addr.host(), addr.port(), schemes)
+                .with_context(|| format!("NATS server {redacted:?}"))?;
+            match &chosen {
+                None => chosen = Some((redacted, trust)),
+                Some((first, first_trust)) => {
+                    let same = match (first_trust, &trust) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.grant().same_material(b.grant()),
+                        _ => false,
+                    };
+                    anyhow::ensure!(
+                        same,
+                        "NATS servers {first:?} and {redacted:?} share one connection but \
+                         allowedHosts declares different `tls` for them; declare the same `tls` \
+                         block for every server of a binding"
+                    );
+                }
+            }
+        }
+        let trust = chosen.and_then(|(_, trust)| trust);
+        if let Some(trust) = &trust {
+            anyhow::ensure!(
+                !trust.grant().is_caller_identity(),
+                "wasmcloud-nats does not support `identity: {{ caller: true }}` TLS grants"
+            );
+            anyhow::ensure!(
+                config.tls.ca.is_none() && config.tls.cert.is_none() && config.tls.key.is_none(),
+                "wasmcloud:nats binding sets `tls-ca`, `tls-cert` or `tls-key` for servers whose \
+                 allowedHosts entry already declares `tls`; declare the trust in one place"
+            );
+        }
+        Ok(trust)
     }
 
     /// Opens one connection per binding name.
@@ -271,15 +419,21 @@ impl WasmcloudNats {
                 None => conn::binding_inbox_prefix(workload_id, binding),
             });
 
+            // An egress policy always excludes unchecked advertised servers.
+            let ignore_discovered_servers =
+                self.ignore_discovered_servers || self.egress_policy.load().is_some();
+            let grant_tls = super::keys::guard_connection(&merged, self.grant_tls(&config))?;
+
             // One connection per binding *name*, and the entries of a name are
             // already folded into the configuration above, so what is left to
             // catch here is a workload rebinding a name it still holds a
             // connection for under a different configuration. That connection
             // is the one live calls already route to, and rebinding cannot
             // quietly move them onto a new grant.
+            let conn_key = config.connection_key().with_grant_tls(grant_tls.as_deref());
             if self
                 .connections
-                .has_conflicting(workload_id, binding, &config.connection_key())
+                .has_conflicting(workload_id, binding, &conn_key)
                 .await
             {
                 anyhow::bail!(
@@ -291,9 +445,6 @@ impl WasmcloudNats {
                 )
             }
 
-            // An egress policy always excludes unchecked advertised servers.
-            let ignore_discovered_servers =
-                self.ignore_discovered_servers || self.egress_policy.load().is_some();
             let acquired = self
                 .connections
                 .acquire(
@@ -302,10 +453,30 @@ impl WasmcloudNats {
                     &config,
                     self.lattice_prefixes.clone(),
                     ignore_discovered_servers,
+                    grant_tls.as_deref(),
                 )
                 .await;
             let handle = super::keys::guard_connection(&merged, acquired)?;
             *opened = true;
+
+            // `*` creation is bounded only by the account, so the account has
+            // to bound it; NATS then refuses each create past its limits. The
+            // operator's `*` counts even when the workload narrowed it to
+            // names, or redeploying with new names would escape the budget.
+            if self.requires_account_budget(binding, &config.policy) {
+                let account = handle.jetstream.query_account().await.with_context(|| {
+                    format!(
+                        "wasmcloud:nats binding `{}` may create buckets under the operator's \
+                         `bucket-create-allow: *`, which needs the JetStream account's limits, \
+                         and they could not be read",
+                        describe_binding(binding)
+                    )
+                })?;
+                config
+                    .policy
+                    .check_account_budget(&account)
+                    .map_err(|e| anyhow::anyhow!("binding `{}`: {e}", describe_binding(binding)))?;
+            }
 
             debug!(
                 workload_id,
@@ -324,6 +495,11 @@ impl WasmcloudNats {
                 stream_allow = ?super::keys::get(&merged, "stream-allow"),
                 stream_delete_allow = ?super::keys::get(&merged, "stream-delete-allow"),
                 bucket_allow = ?super::keys::get(&merged, "bucket-allow"),
+                bucket_create_allow = ?super::keys::get(&merged, "bucket-create-allow"),
+                bucket_delete_allow = ?super::keys::get(&merged, "bucket-delete-allow"),
+                bucket_max_bytes = ?super::keys::get(&merged, "bucket-max-bytes"),
+                bucket_replicas = ?super::keys::get(&merged, "bucket-replicas"),
+                bucket_storage_allow = ?super::keys::get(&merged, "bucket-storage-allow"),
                 inbox_prefix = ?super::keys::get(&merged, "inbox-prefix"),
                 "wasmcloud:nats binding grant"
             );
@@ -655,19 +831,15 @@ fn binding_name(interface: &WitInterface) -> &str {
 /// lands rather than after. It is also not about NATS: "one label is one
 /// config" is a property of every plugin that serves named bindings.
 ///
-/// Shared connection settings have already been resolved. Selectors and
-/// subscriptions remain on their original entries and do not configure sockets.
+/// What remains is the read side. By the time this runs, every entry of a
+/// label already carries the same resolved map, so taking the first is taking
+/// all of them.
 fn bindings_by_name<'a>(bound: &[&'a WitInterface]) -> Vec<(&'a str, Config)> {
     let mut merged: BTreeMap<&str, Config> = BTreeMap::new();
     for interface in bound {
-        merged.entry(binding_name(interface)).or_insert_with(|| {
-            interface
-                .config
-                .iter()
-                .filter(|(key, _)| !super::keys::find(key).is_some_and(|key| key.entry))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        });
+        merged
+            .entry(binding_name(interface))
+            .or_insert_with(|| interface.config.clone());
     }
     merged.into_iter().collect()
 }
@@ -698,6 +870,20 @@ impl HostPlugin for WasmcloudNats {
         Ok(())
     }
 
+    /// A server the grant declares `tls` for is dialled with that trust and
+    /// with TLS required, so the client refuses a server that offers none.
+    fn configure_tls_policy(
+        &self,
+        policy: Arc<crate::plugin::PluginTlsPolicy>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !policy.has_caller_identity(),
+            "wasmcloud-nats does not support `identity: {{ caller: true }}` TLS grants"
+        );
+        self.tls_policy.store(Some(policy));
+        Ok(())
+    }
+
     fn binding_schema(&self) -> crate::plugin::BindingSchema {
         super::binding_schema()
     }
@@ -724,6 +910,8 @@ impl HostPlugin for WasmcloudNats {
                  it unset — the per-workload default already isolates replies"
             )
         }
+
+        self.record_account_budget_requirements(declared);
 
         // The base alone is not required to be complete: a host that sets only
         // grants leaves the servers to a workload under `allow`.
@@ -763,11 +951,42 @@ impl HostPlugin for WasmcloudNats {
                     .map(super::policy::NatsSubjectPattern::parse)
                     .all(|v| ceiling.iter().any(|c| c.contains(&v)))
             }
+            // Bucket grants are patterns too: an operator's `*` narrows to
+            // names, and a name never widens to `*`.
+            "bucket-allow" | "bucket-create-allow" | "bucket-delete-allow" => {
+                let ceiling: Vec<_> = split(ceiling)
+                    .map(super::policy::NatsSubjectPattern::parse)
+                    .collect();
+                split(value)
+                    .map(super::policy::NatsSubjectPattern::parse)
+                    .all(|v| ceiling.iter().any(|c| c.contains(&v)))
+            }
             // Plain names: subset, not pattern containment.
-            "stream-allow" | "stream-delete-allow" | "bucket-allow" => {
+            "stream-allow" | "stream-delete-allow" => {
                 let ceiling: std::collections::HashSet<&str> = split(ceiling).collect();
                 split(value).all(|v| ceiling.contains(v))
             }
+            // A subset too, but never empty: a blank value reads as unset,
+            // which is `file`, whatever the host allowed.
+            "bucket-storage-allow" => {
+                let ceiling = if ceiling.trim().is_empty() {
+                    super::config::BucketStorage::File.as_str()
+                } else {
+                    ceiling
+                };
+                let ceiling: std::collections::HashSet<&str> = split(ceiling).collect();
+                split(value).next().is_some() && split(value).all(|v| ceiling.contains(v))
+            }
+            // A size: a smaller positive number narrows, and anything narrows
+            // `unlimited`.
+            "bucket-max-bytes" => match (ceiling.trim(), value.trim().parse::<u64>()) {
+                ("unlimited", _) if value.trim() == "unlimited" => true,
+                ("unlimited", Ok(value)) => value > 0,
+                (ceiling, Ok(value)) => ceiling
+                    .parse::<u64>()
+                    .is_ok_and(|c| value > 0 && value <= c),
+                _ => false,
+            },
             // An empty workload list trivially narrows — deny-all is the
             // narrowest thing there is — and falls out of `all()` above with no
             // special case.
@@ -780,7 +999,7 @@ impl HostPlugin for WasmcloudNats {
     }
 
     fn world(&self) -> WitWorld {
-        const IMPORTS: &str = "wasmcloud:nats/types,core,jetstream,kv";
+        const IMPORTS: &str = "wasmcloud:nats/types,core,jetstream,kv,kv-admin";
         const EXPORTS: &str = "wasmcloud:nats/jetstream-handler,core-handler,kv-handler";
         WitWorld {
             imports: HashSet::from([WitInterface::from(
@@ -897,6 +1116,15 @@ impl HostPlugin for WasmcloudNats {
                     linker,
                     crate::engine::ctx::extract_active_ctx,
                 )?;
+                nats_wit::kv_admin::add_to_linker::<_, crate::engine::ctx::SharedCtx>(
+                    linker,
+                    crate::engine::ctx::extract_active_ctx,
+                )?;
+            }
+            // `kv-admin` returns `kv.bucket`, so a labeled `kv-admin` import
+            // brings in plain `kv` for that resource. Its methods act on the
+            // handle; a plain `open` with no unnamed binding fails at the call.
+            if has_plain || has_labeled {
                 nats_wit::kv::add_to_linker::<_, crate::engine::ctx::SharedCtx>(
                     linker,
                     crate::engine::ctx::extract_active_ctx,
@@ -925,6 +1153,12 @@ impl HostPlugin for WasmcloudNats {
                     crate::engine::ctx::extract_active_ctx,
                 )?;
                 labeled_nats_wit::kv::add_to_linker::<_, crate::engine::ctx::SharedCtx>(
+                    linker,
+                    &component,
+                    route,
+                    crate::engine::ctx::extract_active_ctx,
+                )?;
+                labeled_nats_wit::kv_admin::add_to_linker::<_, crate::engine::ctx::SharedCtx>(
                     linker,
                     &component,
                     route,
@@ -1227,6 +1461,38 @@ mod tests {
     use crate::plugin::{PluginBindingSet, PluginEgressPolicy, WorkloadConfigPolicy};
 
     #[tokio::test]
+    async fn tls_grant_failures_redact_secret_servers() {
+        let server = "nats://nats.internal:4222,nats://other.internal:4222";
+        for secret in [false, true] {
+            let plugin = with_grant_tls("nats.internal:4222");
+            let mut config = Config::new();
+            if secret {
+                config.insert("servers", crate::plugin::SecretValue::new(server));
+            } else {
+                config.insert("servers", server);
+            }
+            let mut opened = false;
+            let err = plugin
+                .open_bindings("test", vec![(UNNAMED_BINDING, config)], &mut opened)
+                .await
+                .unwrap_err();
+            assert!(!opened);
+            for rendered in [format!("{err:#}"), format!("{err:?}")] {
+                assert_eq!(
+                    rendered.contains("nats.internal:4222"),
+                    !secret,
+                    "{rendered}"
+                );
+                if secret {
+                    assert!(rendered.contains("the reason is withheld"), "{rendered}");
+                } else {
+                    assert!(rendered.contains("different `tls`"), "{rendered}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn connection_failures_redact_secret_servers() {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1281,6 +1547,76 @@ mod tests {
         }
     }
 
+    fn with_grant_tls(host: &str) -> WasmcloudNats {
+        crate::init_crypto();
+        let plugin = WasmcloudNats::new();
+        let policy = crate::plugin::PluginTlsPolicy::from_grants(
+            &[crate::plugin::PluginAllowedHost {
+                host: host.parse().unwrap(),
+                tls: Some(crate::plugin::TlsGrant::default()),
+            }],
+            &crate::plugin::TlsCatalog::empty().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        plugin.configure_tls_policy(Arc::new(policy)).unwrap();
+        plugin
+    }
+
+    #[test]
+    fn a_granted_server_gets_the_grant_trust() {
+        let plugin = with_grant_tls("nats.internal:4222");
+        assert!(
+            plugin
+                .grant_tls(&nats_config("tls://nats.internal:4222"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            plugin
+                .grant_tls(&nats_config("nats://other:4222"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// `nats://` and `tls://` are one protocol; a grant for another protocol on
+    /// the same port does not reach NATS.
+    #[test]
+    fn a_grant_applies_to_the_nats_schemes_only() {
+        let plugin = with_grant_tls("tls://nats.internal:4222");
+        for server in ["nats://nats.internal:4222", "tls://nats.internal:4222"] {
+            assert!(
+                plugin.grant_tls(&nats_config(server)).unwrap().is_some(),
+                "{server}"
+            );
+        }
+        let plugin = with_grant_tls("https://broker.internal:8443");
+        assert!(
+            plugin
+                .grant_tls(&nats_config("nats://broker.internal:8443"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn binding_tls_keys_beside_a_grant_are_refused() {
+        let plugin = with_grant_tls("nats.internal");
+        let mut values = Config::new();
+        values.insert("servers", "tls://nats.internal:4222");
+        values.insert("tls-ca", "/tmp/ca.pem");
+        let config = NatsConfig::from_map(&values).unwrap();
+        assert!(plugin.grant_tls(&config).is_err());
+    }
+
+    #[test]
+    fn servers_of_one_binding_must_agree_on_tls() {
+        let plugin = with_grant_tls("a.internal");
+        let config = nats_config("tls://a.internal:4222,nats://b.internal:4222");
+        assert!(plugin.grant_tls(&config).is_err());
+    }
+
     #[test]
     fn destructive_stream_ceiling_only_allows_subsets() {
         let plugin = WasmcloudNats::new();
@@ -1289,6 +1625,36 @@ mod tests {
         assert!(!plugin.narrows("stream-delete-allow", "ORDERS", "ORDERS,OTHER"));
         assert!(!plugin.narrows("stream-delete-allow", "", "ORDERS"));
         assert!(!plugin.narrows("stream-delete-allow", "ORDERS", ">"));
+    }
+
+    #[test]
+    fn bucket_admin_ceilings_only_allow_narrowing() {
+        let plugin = WasmcloudNats::new();
+        for key in ["bucket-allow", "bucket-create-allow", "bucket-delete-allow"] {
+            assert!(plugin.narrows(key, "cache,sessions", "cache"), "{key}");
+            assert!(plugin.narrows(key, "cache", ""), "{key}");
+            assert!(!plugin.narrows(key, "cache", "cache,other"), "{key}");
+            assert!(!plugin.narrows(key, "", "cache"), "{key}");
+            assert!(!plugin.narrows(key, "cache", ">"), "{key}");
+            // An operator's `*` narrows to names; a name never widens to `*`.
+            assert!(plugin.narrows(key, "*", "cache,sessions"), "{key}");
+            assert!(plugin.narrows(key, "*", "*"), "{key}");
+            assert!(!plugin.narrows(key, "cache", "*"), "{key}");
+            assert!(!plugin.narrows(key, "*", ">"), "{key}");
+        }
+        assert!(plugin.narrows("bucket-max-bytes", "1048576", "1024"));
+        assert!(plugin.narrows("bucket-max-bytes", "1048576", "1048576"));
+        assert!(!plugin.narrows("bucket-max-bytes", "1048576", "1048577"));
+        assert!(!plugin.narrows("bucket-max-bytes", "1048576", "0"));
+        assert!(!plugin.narrows("bucket-max-bytes", "1048576", "lots"));
+        assert!(!plugin.narrows("bucket-max-bytes", "1048576", "unlimited"));
+        assert!(plugin.narrows("bucket-max-bytes", "unlimited", "unlimited"));
+        assert!(plugin.narrows("bucket-max-bytes", "unlimited", "1024"));
+        assert!(!plugin.narrows("bucket-max-bytes", "unlimited", "0"));
+        assert!(plugin.narrows("bucket-storage-allow", "file,memory", "file"));
+        assert!(!plugin.narrows("bucket-storage-allow", "file", "memory"));
+        assert!(!plugin.narrows("bucket-storage-allow", "memory", ""));
+        assert!(!plugin.narrows("bucket-storage-allow", "memory", " , "));
     }
 
     #[test]
@@ -1498,8 +1864,8 @@ mod tests {
             v.sort();
             v
         };
-        assert_eq!(versions(&world.imports), vec!["0.1.3"]);
-        assert_eq!(versions(&world.exports), vec!["0.1.3"]);
+        assert_eq!(versions(&world.imports), vec!["0.1.4"]);
+        assert_eq!(versions(&world.exports), vec!["0.1.4"]);
         for iface in world.exports.iter() {
             assert!(
                 iface.interfaces.contains("kv-handler"),
@@ -1555,10 +1921,10 @@ mod tests {
     }
 
     #[test]
-    fn split_entries_share_connection_without_subscription_settings() {
+    fn split_entries_fold_into_one_binding() {
         let entries = [
             entry(
-                "wasmcloud:nats/types,core,jetstream@0.1.3",
+                "wasmcloud:nats/types,core,jetstream@0.1.4",
                 None,
                 &[
                     ("servers", "nats://localhost:4222"),
@@ -1567,7 +1933,7 @@ mod tests {
                 ],
             ),
             entry(
-                "wasmcloud:nats/jetstream-handler@0.1.3",
+                "wasmcloud:nats/jetstream-handler@0.1.4",
                 None,
                 &[("jetstream-subscriptions", "ORDERS:orders.eu.>")],
             ),
@@ -1582,19 +1948,22 @@ mod tests {
         assert_eq!(parsed.servers, vec!["nats://localhost:4222"]);
         assert_eq!(parsed.policy.subject_allow, vec!["orders.>"]);
         assert_eq!(parsed.policy.stream_allow, vec!["ORDERS"]);
-        assert!(!config.contains_key("jetstream-subscriptions"));
+        assert_eq!(
+            config.get("jetstream-subscriptions"),
+            Some("ORDERS:orders.eu.>")
+        );
     }
 
     #[test]
     fn entries_may_repeat_a_key_they_agree_on() {
         let entries = [
             entry(
-                "wasmcloud:nats/core@0.1.3",
+                "wasmcloud:nats/core@0.1.4",
                 None,
                 &[("servers", "nats://localhost:4222")],
             ),
             entry(
-                "wasmcloud:nats/core-handler@0.1.3",
+                "wasmcloud:nats/core-handler@0.1.4",
                 None,
                 &[
                     ("servers", "nats://localhost:4222"),
@@ -1613,12 +1982,12 @@ mod tests {
     #[test]
     fn a_label_naming_the_plugin_is_the_unnamed_binding() {
         let plain = entry(
-            "wasmcloud:nats/core@0.1.3",
+            "wasmcloud:nats/core@0.1.4",
             None,
             &[("servers", "nats://localhost:4222")],
         );
         let labeled = entry(
-            "wasmcloud:nats/core-handler@0.1.3",
+            "wasmcloud:nats/core-handler@0.1.4",
             Some(super::super::PLUGIN_NATS_ID),
             &[("core-subscriptions", "orders.new")],
         );
@@ -1636,7 +2005,7 @@ mod tests {
     #[test]
     fn conflicting_entries_are_refused_by_key_name() {
         let a = entry(
-            "wasmcloud:nats/core@0.1.3",
+            "wasmcloud:nats/core@0.1.4",
             None,
             &[
                 ("servers", "nats://localhost:4222"),
@@ -1644,7 +2013,7 @@ mod tests {
             ],
         );
         let b = entry(
-            "wasmcloud:nats/core-handler@0.1.3",
+            "wasmcloud:nats/core-handler@0.1.4",
             None,
             &[("subject_allow", "orders.>")],
         );
@@ -1664,7 +2033,7 @@ mod tests {
     #[test]
     fn a_binding_without_servers_is_still_refused() {
         let entries = [entry(
-            "wasmcloud:nats/jetstream-handler@0.1.3",
+            "wasmcloud:nats/jetstream-handler@0.1.4",
             None,
             &[("jetstream-subscriptions", "ORDERS:orders.>")],
         )];
@@ -1677,7 +2046,7 @@ mod tests {
     fn named_bindings_fold_separately() {
         let entries = [
             entry(
-                "wasmcloud:nats/core@0.1.3",
+                "wasmcloud:nats/core@0.1.4",
                 Some("hub"),
                 &[
                     ("servers", "nats://hub:4222"),
@@ -1685,7 +2054,7 @@ mod tests {
                 ],
             ),
             entry(
-                "wasmcloud:nats/core@0.1.3",
+                "wasmcloud:nats/core@0.1.4",
                 Some("leaf"),
                 &[
                     ("servers", "nats://leaf:4222"),
@@ -1823,6 +2192,328 @@ mod tests {
             .expect_err("a workload may never widen a grant")
             .to_string();
         assert!(err.contains("`billing.>` is outside it"), "{err}");
+    }
+
+    /// Replication is the operator's: a manifest cannot pick it, even to match.
+    #[test]
+    fn bucket_replicas_belong_to_the_operator() {
+        let declared = PluginBindingSet::new(super::super::PLUGIN_NATS_ID)
+            .with_workload_config(WorkloadConfigPolicy::Deny)
+            .with_base(Config::from_iter([
+                ("servers".to_string(), "nats://host:4222".to_string()),
+                ("bucket-replicas".to_string(), "3".to_string()),
+            ]));
+        let plugin = WasmcloudNats::new();
+        let schema = super::super::binding_schema();
+        let narrows = |key: &str, host: &str, workload: &str| plugin.narrows(key, host, workload);
+
+        let resolved = declared
+            .resolve("", &Config::new(), &schema, &narrows)
+            .expect("the operator's own declaration resolves");
+        assert_eq!(resolved["bucket-replicas"], "3");
+
+        let err = declared
+            .resolve(
+                "",
+                &Config::from_iter([("bucket-replicas".to_string(), "1".to_string())]),
+                &schema,
+                &narrows,
+            )
+            .expect_err("a manifest may not set the replica count")
+            .to_string();
+        assert!(err.contains("`bucket-replicas`"), "{err}");
+    }
+
+    #[test]
+    fn explicit_file_storage_fits_the_hosts_default_under_deny() {
+        let declared = PluginBindingSet::new(super::super::PLUGIN_NATS_ID)
+            .with_workload_config(WorkloadConfigPolicy::Deny)
+            .with_base(Config::from_iter([
+                ("servers".to_string(), "nats://host:4222".to_string()),
+                ("bucket-allow".to_string(), "cache".to_string()),
+                ("bucket-create-allow".to_string(), "cache".to_string()),
+                ("bucket-max-bytes".to_string(), "1048576".to_string()),
+            ]));
+        let plugin = WasmcloudNats::new();
+        let schema = super::super::binding_schema();
+        let narrows = |key: &str, host: &str, workload: &str| plugin.narrows(key, host, workload);
+
+        for spelling in ["bucket-storage-allow", "BUCKET_STORAGE_ALLOW"] {
+            let manifest =
+                |value: &str| Config::from_iter([(spelling.to_string(), value.to_string())]);
+            let resolved = declared
+                .resolve("", &manifest("file"), &schema, &narrows)
+                .expect("explicit file storage fits the host's file-only default");
+            assert_eq!(
+                NatsConfig::from_map(&resolved)
+                    .unwrap()
+                    .policy
+                    .bucket_storage_allow,
+                [super::super::config::BucketStorage::File]
+            );
+            assert!(
+                declared
+                    .resolve("", &manifest("memory"), &schema, &narrows)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn blank_host_storage_keeps_the_file_default_narrowable() {
+        let plugin = WasmcloudNats::new();
+        let schema = super::super::binding_schema();
+        let narrows = |key: &str, host: &str, workload: &str| plugin.narrows(key, host, workload);
+
+        for value in ["", "   "] {
+            let declared = PluginBindingSet::new(super::super::PLUGIN_NATS_ID)
+                .with_workload_config(WorkloadConfigPolicy::Deny)
+                .with_base(Config::from_iter([
+                    ("servers".to_string(), "nats://host:4222".to_string()),
+                    ("bucket-storage-allow".to_string(), value.to_string()),
+                ]));
+            for storage in [None, Some("file")] {
+                let manifest = storage.map_or_else(Config::new, |storage| {
+                    Config::from_iter([("bucket-storage-allow".to_string(), storage.to_string())])
+                });
+                let resolved = declared
+                    .resolve("", &manifest, &schema, &narrows)
+                    .expect("file matches the host's effective storage default");
+                assert_eq!(
+                    NatsConfig::from_map(&resolved)
+                        .unwrap()
+                        .policy
+                        .bucket_storage_allow,
+                    [super::super::config::BucketStorage::File]
+                );
+            }
+            assert!(
+                declared
+                    .resolve(
+                        "",
+                        &Config::from_iter([(
+                            "bucket-storage-allow".to_string(),
+                            "memory".to_string()
+                        )]),
+                        &schema,
+                        &narrows
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_storage_bundle_sets_the_effective_host_ceiling() {
+        let declared = PluginBindingSet::new(super::super::PLUGIN_NATS_ID)
+            .with_workload_config(WorkloadConfigPolicy::Deny)
+            .with_default_bundle(
+                "servers",
+                [
+                    ("servers", "nats://host:4222"),
+                    ("bucket-storage-allow", "memory"),
+                ],
+            );
+        let plugin = WasmcloudNats::new();
+        let schema = super::super::binding_schema();
+        let narrows = |key: &str, host: &str, workload: &str| plugin.narrows(key, host, workload);
+
+        for storage in [None, Some("memory")] {
+            let manifest = storage.map_or_else(Config::new, |storage| {
+                Config::from_iter([("bucket-storage-allow".to_string(), storage.to_string())])
+            });
+            let resolved = declared.resolve("", &manifest, &schema, &narrows).unwrap();
+            assert_eq!(
+                NatsConfig::from_map(&resolved)
+                    .unwrap()
+                    .policy
+                    .bucket_storage_allow,
+                [super::super::config::BucketStorage::Memory]
+            );
+        }
+        assert!(
+            declared
+                .resolve(
+                    "",
+                    &Config::from_iter([("bucket-storage-allow".to_string(), "file".to_string())]),
+                    &schema,
+                    &narrows
+                )
+                .is_err()
+        );
+    }
+
+    /// A blank storage list reads as unset, which is `file`, so accepting it
+    /// would hand a memory-only grant file storage.
+    #[test]
+    fn a_blank_storage_list_cannot_widen_the_operators() {
+        let declared = PluginBindingSet::new(super::super::PLUGIN_NATS_ID)
+            .with_workload_config(WorkloadConfigPolicy::Deny)
+            .with_base(Config::from_iter([
+                ("servers".to_string(), "nats://host:4222".to_string()),
+                ("bucket-storage-allow".to_string(), "memory".to_string()),
+            ]));
+        let plugin = WasmcloudNats::new();
+        let schema = super::super::binding_schema();
+        let narrows = |key: &str, host: &str, workload: &str| plugin.narrows(key, host, workload);
+        let manifest = |value: &str| {
+            Config::from_iter([("bucket-storage-allow".to_string(), value.to_string())])
+        };
+
+        for value in ["", " , ", "file"] {
+            let err = declared
+                .resolve("", &manifest(value), &schema, &narrows)
+                .expect_err("a workload cannot widen a memory-only grant to file")
+                .to_string();
+            assert!(err.contains("`bucket-storage-allow"), "{err}");
+        }
+
+        let resolved = declared
+            .resolve("", &Config::new(), &schema, &narrows)
+            .expect("the operator's own grant resolves");
+        let config = NatsConfig::from_map(&resolved).unwrap();
+        assert_eq!(
+            config.policy.bucket_storage_allow,
+            [super::super::config::BucketStorage::Memory]
+        );
+    }
+
+    /// The operator's `*` is remembered per binding, so narrowing it to names
+    /// at bind still requires the account budget. A secret-supplied grant may
+    /// be `*`, so it counts too.
+    #[test]
+    fn operator_account_budget_requirements_are_recorded_per_binding() {
+        let layer = |create: &str| {
+            Config::from_iter([
+                ("servers".to_string(), "nats://host:4222".to_string()),
+                ("bucket-allow".to_string(), "*".to_string()),
+                ("bucket-create-allow".to_string(), create.to_string()),
+                ("bucket-max-bytes".to_string(), "1048576".to_string()),
+            ])
+        };
+        let secret = crate::plugin::PluginSecretRef {
+            source: "grants".into(),
+            plugin: "vault".into(),
+            key: "create".into(),
+            grant: crate::plugin::WorkloadGrant::All,
+        };
+        let plugin = WasmcloudNats::new();
+        plugin
+            .validate_bindings(
+                &PluginBindingSet::new(super::super::PLUGIN_NATS_ID)
+                    .with_base(layer("*"))
+                    .with_binding("named", layer("cache"))
+                    .with_binding("wild", layer("cache,*"))
+                    .with_binding("secret", Config::new())
+                    .with_binding_secrets(
+                        "secret",
+                        std::collections::HashMap::from([(
+                            "bucket-create-allow".to_string(),
+                            secret,
+                        )]),
+                    ),
+            )
+            .unwrap();
+        assert!(plugin.operator_requires_account_budget(UNNAMED_BINDING));
+        assert!(plugin.operator_requires_account_budget("wild"));
+        assert!(plugin.operator_requires_account_budget("secret"));
+        assert!(!plugin.operator_requires_account_budget("named"));
+        // An undeclared label is served the base, and so its `*`.
+        assert!(plugin.operator_requires_account_budget("undeclared"));
+
+        // A later, partial validation only adds.
+        plugin
+            .validate_bindings(
+                &PluginBindingSet::new(super::super::PLUGIN_NATS_ID)
+                    .with_binding("named", layer("cache")),
+            )
+            .unwrap();
+        assert!(plugin.operator_requires_account_budget("wild"));
+
+        // Without a base `*`, only bindings that grant it are covered.
+        let names = WasmcloudNats::new();
+        names
+            .validate_bindings(
+                &PluginBindingSet::new(super::super::PLUGIN_NATS_ID)
+                    .with_base(layer("cache"))
+                    .with_binding("wild", layer("*")),
+            )
+            .unwrap();
+        assert!(names.operator_requires_account_budget("wild"));
+        assert!(!names.operator_requires_account_budget(UNNAMED_BINDING));
+        assert!(!names.operator_requires_account_budget("undeclared"));
+
+        // An entry-level secret grant reaches the base and every binding.
+        let entry_secret = WasmcloudNats::new();
+        let mut base = layer("cache");
+        base.remove("bucket-create-allow");
+        entry_secret
+            .validate_bindings(
+                &PluginBindingSet::new(super::super::PLUGIN_NATS_ID)
+                    .with_base(base)
+                    .with_base_secrets(std::collections::HashMap::from([(
+                        "bucket-create-allow".to_string(),
+                        crate::plugin::PluginSecretRef {
+                            source: "grants".into(),
+                            plugin: "vault".into(),
+                            key: "create".into(),
+                            grant: crate::plugin::WorkloadGrant::All,
+                        },
+                    )]))
+                    .with_binding("inherits", Config::new()),
+            )
+            .unwrap();
+        assert!(entry_secret.operator_requires_account_budget(UNNAMED_BINDING));
+        assert!(entry_secret.operator_requires_account_budget("inherits"));
+        assert!(entry_secret.operator_requires_account_budget("undeclared"));
+    }
+
+    #[test]
+    fn bucket_creation_narrowing_preserves_account_budget_requirements() -> anyhow::Result<()> {
+        for (operator, workload, allowed, requires_budget) in [
+            ("*", None, true, true),
+            ("*", Some("cache"), true, true),
+            ("*", Some(""), true, false),
+            ("cache", None, true, false),
+            ("cache", Some("cache"), true, false),
+            ("cache", Some("*"), false, false),
+        ] {
+            let declared = PluginBindingSet::new(super::super::PLUGIN_NATS_ID)
+                .with_workload_config(WorkloadConfigPolicy::Deny)
+                .with_base(binding(&[
+                    ("servers", "nats://host:4222"),
+                    ("bucket-allow", "*"),
+                    ("bucket-create-allow", operator),
+                    ("bucket-max-bytes", "1048576"),
+                ]));
+            let plugin = WasmcloudNats::new();
+            plugin.validate_bindings(&declared)?;
+            let manifest = workload
+                .map(|value| binding(&[("bucket-create-allow", value)]))
+                .unwrap_or_default();
+            let resolved = declared.resolve(
+                UNNAMED_BINDING,
+                &manifest,
+                &super::super::binding_schema(),
+                &|key, host, workload| plugin.narrows(key, host, workload),
+            );
+            assert_eq!(resolved.is_ok(), allowed, "{operator} -> {workload:?}");
+            if !allowed {
+                continue;
+            }
+            let config = NatsConfig::from_map(&resolved?)?;
+            assert_eq!(
+                plugin.requires_account_budget(UNNAMED_BINDING, &config.policy),
+                requires_budget,
+                "{operator} -> {workload:?}"
+            );
+            assert_eq!(config.policy.bucket_max_bytes, Some(1048576));
+            assert_eq!(
+                config.policy.bucket_storage_allow,
+                [super::super::config::BucketStorage::File]
+            );
+        }
+        Ok(())
     }
 
     /// A grant the operator never declared cannot be narrowed into: an

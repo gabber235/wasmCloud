@@ -61,6 +61,8 @@ async fn test_p3_http_handler_serves_request() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-http-handler".to_string(),
             annotations: HashMap::new(),
@@ -115,6 +117,8 @@ async fn test_p3_http_blobstore() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-http-blobstore".to_string(),
             annotations: HashMap::new(),
@@ -172,6 +176,8 @@ async fn test_p3_http_concurrent_requests() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-http-concurrent".to_string(),
             annotations: HashMap::new(),
@@ -240,6 +246,8 @@ async fn test_p3_service_runs() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-service".to_string(),
             annotations: HashMap::new(),
@@ -248,6 +256,7 @@ async fn test_p3_service_runs() -> Result<()> {
                 bytes: bytes::Bytes::from_static(CLI_SERVICE_P3_WASM),
                 local_resources: LocalResources::default(),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: vec![],
@@ -276,22 +285,14 @@ fn inter_component_host_interfaces(host_header: &str) -> Vec<WitInterface> {
             namespace: "wasi".to_string(),
             package: "http".to_string(),
             interfaces: ["incoming-handler".to_string()].into_iter().collect(),
-            version: None,
             config: {
                 let mut config = wash_runtime::wit::Config::new();
                 config.insert("host".to_string(), host_header.to_string());
                 config
             },
-            name: None,
+            ..Default::default()
         },
-        WitInterface {
-            namespace: "wasi".to_string(),
-            package: "logging".to_string(),
-            interfaces: ["logging".to_string()].into_iter().collect(),
-            version: Some(semver::Version::parse("0.1.0-draft").unwrap()),
-            config: Default::default(),
-            name: None,
-        },
+        WitInterface::from("wasi:logging/logging@0.1.0-draft"),
     ]
 }
 
@@ -303,6 +304,8 @@ async fn test_p3_caller_p2_middleware_p2_callee() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-p2-p2-link".to_string(),
             annotations: HashMap::new(),
@@ -383,6 +386,8 @@ async fn test_p2_caller_p2_middleware_p3_callee() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p2-p2-p3-link".to_string(),
             annotations: HashMap::new(),
@@ -459,6 +464,8 @@ async fn test_p3_caller_p2_middleware_p3_callee() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-p2-p3-link".to_string(),
             annotations: HashMap::new(),
@@ -537,6 +544,8 @@ async fn test_all_p3_workload() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "all-p3".to_string(),
             annotations: HashMap::new(),
@@ -545,6 +554,7 @@ async fn test_all_p3_workload() -> Result<()> {
                 bytes: bytes::Bytes::from_static(CLI_SERVICE_P3_WASM),
                 local_resources: LocalResources::default(),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![Component {
                 name: "http-blobstore-p3.wasm".to_string(),
@@ -596,6 +606,8 @@ async fn test_p2_regression_with_p3_enabled() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p2-regression".to_string(),
             annotations: HashMap::new(),

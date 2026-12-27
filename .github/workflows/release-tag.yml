@@ -23,8 +23,8 @@ name: release-tag
 #      attached (no rebuild on tag).
 #   5. Signs and pushes the immutable `vX.Y.Z` git tag at the merge commit.
 #      That tag triggers the remaining tag-listening workflows (charts
-#      release, runtime-operator go-module-tag, wash homebrew + winget
-#      updates).
+#      release, runtime-operator go-module-tag, wash-runtime crates.io
+#      publish, wash homebrew + winget updates).
 #
 # Why workflow_run on release-train:
 #   - Avoids running on every closed PR repo-wide.
@@ -108,7 +108,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up gitsign
-        uses: chainguard-dev/actions/setup-gitsign@a25ce483d875a46f4c837e85e32e0fda602693f5 # v1.8.1
+        uses: chainguard-dev/actions/setup-gitsign@66cc166db82dbe7322a81f751e1208ec9ce7d96b # v1.8.5
 
       - name: Configure git
         run: |
@@ -236,13 +236,16 @@ jobs:
         env:
           MERGE_SHA: ${{ steps.ver.outputs.sha }}
           IMAGE_TAG: ${{ steps.ver.outputs.image_tag }}
-        # Build-once-promote: each image was pushed by its canary workflow as
-        # `sha-<full-sha>` and validated by the corresponding canary tests.
-        # This step only reads the registry, so the SBOM checks below run
-        # against the exact digests before anything is published.
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        # Resolve authenticated digest artifacts from successful canary runs
+        # on the release SHA, then check any existing release tags against them.
         run: |
           echo "STAGE=resolve-images" >> "${GITHUB_ENV}"
-          node .github/scripts/release-images.mjs resolve
+          # Recovery must use the current workflow's policy even for old releases.
+          git show "${WORKFLOW_SHA}:.github/scripts/release-images.mjs" > "${RUNNER_TEMP}/release-images.mjs"
+          node "${RUNNER_TEMP}/release-images.mjs" resolve
 
       - name: Download canary-binaries artifacts from wash.yml run
         id: bins
@@ -301,6 +304,7 @@ jobs:
         uses: $/.github/actions/setup-syft
 
       - name: Generate and check release SBOMs
+        id: sboms
         env:
           PLAN: ${{ steps.images.outputs.plan }}
           TAG: ${{ steps.ver.outputs.tag }}
@@ -309,13 +313,19 @@ jobs:
           echo "STAGE=generate-sboms" >> "${GITHUB_ENV}"
           node .github/scripts/release-sboms.mjs generate
 
+      # Scanners match an image to VEX products by digest, so the published
+      # copy also names each wash image by the digests scanned above.
       - name: Check and stage release VEX
+        env:
+          PLAN: ${{ steps.images.outputs.plan }}
+          PLATFORMS: ${{ steps.sboms.outputs.platforms }}
+          MERGE_SHA: ${{ steps.ver.outputs.sha }}
         run: |
           set -euo pipefail
           echo "STAGE=check-vex" >> "${GITHUB_ENV}"
           node .github/scripts/check-vex.mjs --release
           mkdir -p ./artifacts/vex
-          cp vex/wasmcloud.openvex.json ./artifacts/vex/wasmcloud.openvex.json
+          node .github/scripts/release-vex.mjs --publish ./artifacts/vex/wasmcloud.openvex.json
 
       - name: Promote canary container images to release tag
         id: promote
@@ -325,7 +335,7 @@ jobs:
         # preserves the multi-arch manifest.
         run: |
           echo "STAGE=promote-images" >> "${GITHUB_ENV}"
-          node .github/scripts/release-images.mjs promote
+          node "${RUNNER_TEMP}/release-images.mjs" promote
 
       # actions/attest-build-provenance takes a single subject per invocation,
       # so unroll one step per image. Each attestation links the released
@@ -569,7 +579,7 @@ jobs:
         # shell equivalent has to re-implement idempotent re-run handling,
         # glob fail-on-empty, and prerelease detection — ~25 lines of bash
         # on a release-critical step.
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: ${{ steps.ver.outputs.tag }}
           tag_name: ${{ steps.ver.outputs.tag }}
@@ -584,7 +594,7 @@ jobs:
       # Package-manager publishing (homebrew + winget) is best-effort: the
       # release is already shipped above (tag pushed, images promoted, GH
       # release created). A failure here should not fail the run state or
-      # suppress the success Slack — re-run the step or republish manually.
+      # block the rest of the job. Re-run the step or republish manually.
       # The wasmcloud-release-dispatch trust policies live in the receiving
       # repositories and grant only this workflow on main.
       - name: Get a Homebrew dispatch token from octo-sts
@@ -679,39 +689,6 @@ jobs:
           installers-regex: '\.zip$'
           release-tag: ${{ steps.ver.outputs.tag }}
           token: ${{ secrets.WASMCLOUD_BOT_PAT }}
-
-      - name: Notify Slack — release published
-        if: success()
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_RELEASE_WEBHOOK_URL }}
-          TAG: ${{ steps.ver.outputs.tag }}
-          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-        run: |
-          if [[ -z "${SLACK_WEBHOOK_URL}" ]]; then
-            echo "SLACK_RELEASE_WEBHOOK_URL not set — skipping notification"
-            exit 0
-          fi
-          TEXT=":rocket: release ${TAG} promoted from canary digest and tagged: ${REPO_URL}/releases/tag/${TAG}"
-          curl -sSf -X POST -H 'Content-Type: application/json' \
-            --data "$(jq -nc --arg text "${TEXT}" '{text: $text}')" \
-            "${SLACK_WEBHOOK_URL}"
-
-      - name: Notify Slack — release-tag failed
-        if: failure()
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_RELEASE_WEBHOOK_URL }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          TAG: ${{ steps.ver.outputs.tag }}
-          STAGE: ${{ env.STAGE }}
-        run: |
-          if [[ -z "${SLACK_WEBHOOK_URL}" ]]; then
-            echo "SLACK_RELEASE_WEBHOOK_URL not set — skipping notification"
-            exit 0
-          fi
-          TEXT=":x: release-tag failed for ${TAG:-?} at stage \`${STAGE:-unknown}\` — Run: ${RUN_URL}"
-          curl -sSf -X POST -H 'Content-Type: application/json' \
-            --data "$(jq -nc --arg text "${TEXT}" '{text: $text}')" \
-            "${SLACK_WEBHOOK_URL}"
 
   gate:
     if: github.repository == 'wasmCloud/wasmCloud'
@@ -808,18 +785,3 @@ jobs:
           fi
           echo "pinned ${REF} to ${SHA}"
           echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
-      # promote is skipped when the gate fails, so its Slack step never runs.
-      - name: Notify Slack — release-tag gate failed
-        if: failure()
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_RELEASE_WEBHOOK_URL }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          if [[ -z "${SLACK_WEBHOOK_URL}" ]]; then
-            echo "SLACK_RELEASE_WEBHOOK_URL not set — skipping notification"
-            exit 0
-          fi
-          TEXT=":x: release-tag could not pin the release commit, so nothing was promoted — Run: ${RUN_URL}"
-          curl -sSf -X POST -H 'Content-Type: application/json' \
-            --data "$(jq -nc --arg text "${TEXT}" '{text: $text}')" \
-            "${SLACK_WEBHOOK_URL}"

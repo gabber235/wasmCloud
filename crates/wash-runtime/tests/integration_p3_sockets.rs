@@ -82,6 +82,8 @@ async fn test_p3_tcp_and_udp_loopback() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-socket-tcp".to_string(),
             annotations: HashMap::new(),
@@ -90,6 +92,7 @@ async fn test_p3_tcp_and_udp_loopback() -> Result<()> {
                 bytes: bytes::Bytes::from_static(SOCKET_TEST_P3_WASM),
                 local_resources: Default::default(),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: vec!["wasmcloud:test-p3/completion@0.1.0".into()],
@@ -121,6 +124,8 @@ async fn test_p3_socket_component_initialization() -> Result<()> {
     let engine = engine_with_p3();
 
     let workload = Workload {
+        owner: None,
+        plugin_secrets: Vec::new(),
         namespace: "test".to_string(),
         name: "p3-socket-init".to_string(),
         annotations: HashMap::new(),
@@ -139,7 +144,7 @@ async fn test_p3_socket_component_initialization() -> Result<()> {
         volumes: vec![],
     };
 
-    let result = engine.initialize_workload("socket-test-id", workload);
+    let result = engine.initialize_workload("socket-test-id", workload).await;
     assert!(
         result.is_ok(),
         "P3 socket component should initialize: {:?}",

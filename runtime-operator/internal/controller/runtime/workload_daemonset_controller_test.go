@@ -9,9 +9,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
@@ -73,13 +75,25 @@ func testDaemonSet(replicas int32) *runtimev1alpha1.WorkloadDaemonSet {
 func newDaemonSetReconciler(t *testing.T, objs ...client.Object) *WorkloadDaemonSetReconciler {
 	t.Helper()
 	s := newScaleTestScheme(t)
+	c := daemonSetClientBuilder(t, s, objs...).Build()
+	return &WorkloadDaemonSetReconciler{
+		Client:            finalizingTestClient{c},
+		APIReader:         c,
+		Scheme:            s,
+		OperatorNamespace: testNamespace,
+		AllowSharedHosts:  true,
+	}
+}
 
+// daemonSetClientBuilder is the fake client the DaemonSet tests share, with
+// the owner index the reconciler lists its Workloads by.
+func daemonSetClientBuilder(t *testing.T, s *runtime.Scheme, objs ...client.Object) *fake.ClientBuilder {
+	t.Helper()
 	daemonSetGvk, err := gvkForType(&runtimev1alpha1.WorkloadDaemonSet{}, s)
 	if err != nil {
 		t.Fatalf("gvk: %v", err)
 	}
-
-	c := fake.NewClientBuilder().
+	return fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(objs...).
 		WithStatusSubresource(&runtimev1alpha1.WorkloadDaemonSet{}).
@@ -89,16 +103,7 @@ func newDaemonSetReconciler(t *testing.T, objs ...client.Object) *WorkloadDaemon
 					return []string{ownerUID}
 				}
 				return nil
-			}).
-		Build()
-
-	return &WorkloadDaemonSetReconciler{
-		Client:            c,
-		APIReader:         c,
-		Scheme:            s,
-		OperatorNamespace: testNamespace,
-		AllowSharedHosts:  true,
-	}
+			})
 }
 
 // workloadsByHost lists the DaemonSet's live Workloads keyed by pinned HostID.
@@ -187,7 +192,7 @@ type staleCacheClient struct {
 
 func (c staleCacheClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if _, ok := obj.(*runtimev1alpha1.Workload); ok {
-		return apierrors.NewNotFound(schema.GroupResource{Group: "runtime.wasmcloud.dev", Resource: "workloads"}, key.Name)
+		return apierrors.NewNotFound(schema.GroupResource{Group: "runtime.wasmcloud.dev", Resource: workloadResource}, key.Name)
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
 }
@@ -335,15 +340,19 @@ func TestDaemonSetSchedule_TerminatingOrphanHoldsItsSlot(t *testing.T) {
 	schedule(t, r, ds)
 }
 
+// errUncachedRead is what failingReader returns, so tests can tell its reads
+// from other failures.
+var errUncachedRead = errors.New("unexpected uncached read")
+
 // failingReader rejects every read past the cache.
 type failingReader struct{}
 
 func (failingReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
-	return errors.New("unexpected uncached read")
+	return errUncachedRead
 }
 
 func (failingReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
-	return errors.New("unexpected uncached read")
+	return errUncachedRead
 }
 
 // predecessorInstance is what a deleted DaemonSet of the same name leaves until
@@ -589,7 +598,7 @@ type conflictingPatchClient struct {
 }
 
 func (c conflictingPatchClient) Patch(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
-	return apierrors.NewConflict(schema.GroupResource{Group: "runtime.wasmcloud.dev", Resource: "workloads"}, obj.GetName(), errors.New("stale"))
+	return apierrors.NewConflict(schema.GroupResource{Group: "runtime.wasmcloud.dev", Resource: workloadResource}, obj.GetName(), errors.New("stale"))
 }
 
 // An orphan that changed since the cached read may have a new owner, so the
@@ -810,6 +819,35 @@ func TestDaemonSetsForHost_OnlyMatchingDaemonSets(t *testing.T) {
 	if len(requests) != 1 || requests[0].Name != testDaemonSetName {
 		t.Fatalf("expected only %s enqueued, got %v", testDaemonSetName, requests)
 	}
+}
+
+// A host that does not advertise a feature the template uses gets no
+// instances until a heartbeat advertises it, and that heartbeat requeues.
+func TestDaemonSetSchedule_SkipsHostLackingRequiredFeature(t *testing.T) {
+	ds := testDaemonSet(1)
+	ds.Spec.Template.Spec.PluginSecretFrom = []runtimev1alpha1.PluginSecretReference{{Name: testPluginSecretDB}}
+	upgraded := defaultGroupHost(dsHostA)
+	advertiseFeature(upgraded, runtimev1alpha1.HostFeaturePluginSecretRefs)
+	older := defaultGroupHost(dsHostB)
+	r := newDaemonSetReconciler(t, ds, upgraded, older)
+	schedule(t, r, ds)
+
+	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1})
+	if ds.Status.DesiredHosts != 1 {
+		t.Fatalf("expected DesiredHosts=1 with one capable host, got %d", ds.Status.DesiredHosts)
+	}
+
+	before := older.DeepCopy()
+	advertiseFeature(older, runtimev1alpha1.HostFeaturePluginSecretRefs)
+	if !hostPlacementChanged.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: older}) {
+		t.Fatal("a host newly advertising a feature must requeue its DaemonSets")
+	}
+	if err := r.Update(context.Background(), older); err != nil {
+		t.Fatalf("update host status: %v", err)
+	}
+	schedule(t, r, ds)
+
+	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1, dsHostB: 1})
 }
 
 func TestDaemonSetSchedule_NewHostGetsInstances(t *testing.T) {

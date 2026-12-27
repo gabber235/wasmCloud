@@ -34,6 +34,65 @@ pub struct Workload {
     pub components: Vec<Component>,
     pub host_interfaces: Vec<WitInterface>,
     pub volumes: Vec<Volume>,
+    /// The controller the workload belongs to. `None` matches no grant that
+    /// names an owner; a secret grant by name alone still matches `name`.
+    pub owner: Option<WorkloadOwner>,
+    /// Plugin-backed `secrets:` entries whose values this workload receives
+    /// through its `wasmcloud:secrets` imports. Names only: the host authorizes
+    /// and resolves them when it binds the workload.
+    pub plugin_secrets: Vec<crate::plugin::PluginSecretFrom>,
+}
+
+/// The controller a workload belongs to in its namespace, as its control
+/// plane verified it: for example the `WorkloadDeployment` named `billing`,
+/// and its UID. Egress credential, broker and kind-qualified secret grants
+/// match its namespace and this, so no workload takes them by its own name or
+/// annotations. Kinds keep names apart, and the UID tells an object from one
+/// recreated under its name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorkloadOwner {
+    kind: Arc<str>,
+    name: Arc<str>,
+    uid: Arc<str>,
+}
+
+impl WorkloadOwner {
+    /// # Errors
+    ///
+    /// If any part is empty, or the kind or name holds a `/`.
+    pub fn new(kind: &str, name: &str, uid: &str) -> anyhow::Result<Self> {
+        if kind.is_empty() || name.is_empty() || uid.is_empty() {
+            anyhow::bail!(
+                "a workload owner needs a kind, a name and a uid, not {kind:?}/{name:?} (uid {uid:?})"
+            );
+        }
+        if kind.contains('/') || name.contains('/') {
+            anyhow::bail!("a workload owner's kind and name cannot hold '/': {kind:?}/{name:?}");
+        }
+        Ok(Self {
+            kind: kind.into(),
+            name: name.into(),
+            uid: uid.into(),
+        })
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+}
+
+impl std::fmt::Display for WorkloadOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.kind, self.name)
+    }
 }
 
 /// The current state of a workload in its lifecycle.
@@ -59,6 +118,14 @@ pub struct Service {
     pub digest: Option<String>,
     pub local_resources: LocalResources,
     pub max_restarts: u64,
+    /// Ports this service listens on inside the workload's virtual network, and
+    /// which of them the host exposes on a real address.
+    ///
+    /// Empty by default: the service's listeners are reachable only by the
+    /// workload's own components. An entry with `publish` asks the host to bind
+    /// a real port and splice accepted connections into it, which needs a host
+    /// that allows publishing.
+    pub ports: Vec<crate::host::declared_port::DeclaredPort>,
 }
 
 /// A WebAssembly component that can be executed as part of a workload.
@@ -129,6 +196,9 @@ pub struct LocalResources {
     /// land here with an unintentionally-empty list. Strings from the
     /// wire (proto / wash YAML) are parsed at conversion time, so the
     /// request hot path matches against the typed enum directly.
+    /// An exact HTTP(S) loopback URL also grants that endpoint over `wasi:http`
+    /// when the host enables loopback. Wildcards do not grant this exception,
+    /// and it does not grant raw socket access to the host.
     pub allowed_hosts: Arc<[AllowedHost]>,
     /// Which names the component may resolve through
     /// `wasi:sockets/ip-name-lookup` (`resolve-addresses`), beyond the hosts
@@ -141,9 +211,12 @@ pub struct LocalResources {
     /// resolve path matches against the typed enum directly.
     pub allowed_ip_name_lookups: Arc<[AllowedIpName]>,
     /// Ports on the machine's own loopback this component may reach through
-    /// `host.wasmcloud.internal`.
+    /// `host.wasmcloud.internal`. HTTP and gRPC additionally require
+    /// `allowed_hosts` to permit the request's scheme, host, and port.
+    /// Neither grant stands in for the other.
     ///
-    /// **Empty = deny every host-loopback connection**, and a non-empty list is
+    /// **Empty = deny host-loopback access through the reserved name**. Exact
+    /// HTTP loopback URL grants in `allowed_hosts` are independent. A non-empty list is
     /// still inert unless the host itself was started with
     /// `--allow-host-loopback`: neither a workload author nor an operator can
     /// open this door alone. See [`crate::host::allowed_loopback`] for the
@@ -210,7 +283,8 @@ pub struct HostHeartbeat {
     pub friendly_name: String,
     pub version: String,
     pub labels: HashMap<String, String>,
-    pub started_at: chrono::DateTime<chrono::Utc>,
+    /// The wall-clock instant when this host started.
+    pub started_at: std::time::SystemTime,
     pub os_arch: String,
     pub os_name: String,
     pub os_kernel: String,
@@ -230,7 +304,33 @@ pub struct HostHeartbeat {
     /// `wash host --environment`. Empty when no environment was
     /// configured.
     pub environment: String,
+    /// Start-request features this host acts on, which an older host would
+    /// ignore; see [`HOST_FEATURES`].
+    pub features: Vec<String>,
+    /// Real TCP ports held by host component plugins and the host's own
+    /// listeners, so a scheduler does not place a workload publishing one of
+    /// them here. Workload ports are left out: the scheduler tracks those.
+    pub reserved_ports: Vec<u16>,
 }
+
+/// A start request whose workload names plugin-backed secrets
+/// ([`crate::plugin::PluginSecretFrom`]).
+pub const FEATURE_PLUGIN_SECRET_REFS: &str = "plugin-secret-refs";
+
+/// A start request whose identity limits the peer trust domains its ingress
+/// accepts. An older host refuses the start for an unknown field.
+pub const FEATURE_IDENTITY_PEER_TRUST_DOMAINS: &str = "identity-peer-trust-domains";
+
+/// A start request whose service declares `ports`. An older host refuses the
+/// start for an unknown field.
+pub const FEATURE_SERVICE_PORTS: &str = "service-ports";
+
+/// The features a host of this build may advertise in its heartbeat labels.
+pub const HOST_FEATURES: &[&str] = &[
+    FEATURE_PLUGIN_SECRET_REFS,
+    FEATURE_IDENTITY_PEER_TRUST_DOMAINS,
+    FEATURE_SERVICE_PORTS,
+];
 
 /// Status information about a workload including its ID, state, and any messages.
 #[derive(Debug, Clone, PartialEq)]
@@ -275,4 +375,40 @@ pub struct WorkloadStopRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkloadStopResponse {
     pub workload_status: WorkloadStatus,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkloadOwner;
+
+    #[test]
+    fn an_owner_names_its_kind_name_and_uid() {
+        let owner = WorkloadOwner::new("WorkloadDeployment", "billing", "uid-1").unwrap();
+        assert_eq!(owner.to_string(), "WorkloadDeployment/billing");
+        assert_eq!(
+            (owner.kind(), owner.name(), owner.uid()),
+            ("WorkloadDeployment", "billing", "uid-1")
+        );
+        for (kind, name, uid) in [
+            ("", "billing", "uid-1"),
+            ("WorkloadDeployment", "", "uid-1"),
+            ("WorkloadDeployment", "billing", ""),
+            ("WorkloadDeployment/x", "billing", "uid-1"),
+            ("WorkloadDeployment", "a/billing", "uid-1"),
+        ] {
+            assert!(
+                WorkloadOwner::new(kind, name, uid).is_err(),
+                "{kind}/{name} {uid}"
+            );
+        }
+    }
+
+    #[test]
+    fn kinds_and_uids_tell_owners_apart() {
+        let deployment = WorkloadOwner::new("WorkloadDeployment", "billing", "uid-1").unwrap();
+        let workload = WorkloadOwner::new("Workload", "billing", "uid-1").unwrap();
+        let recreated = WorkloadOwner::new("WorkloadDeployment", "billing", "uid-2").unwrap();
+        assert_ne!(deployment, workload);
+        assert_ne!(deployment, recreated);
+    }
 }

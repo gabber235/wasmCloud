@@ -24,7 +24,7 @@ use tokio::time::timeout;
 use wash_runtime::{
     engine::Engine,
     host::{HostApi, HostBuilder},
-    plugin::wasmcloud_nats::{PLUGIN_NATS_ID, WasmcloudNats},
+    plugin::wasmcloud_nats::{PLUGIN_NATS_ID, WasmcloudNats, synchronize},
     plugin::{PluginBindingSet, PluginBindings, WorkloadConfigPolicy},
     types::{Component, LocalResources, Workload, WorkloadStartRequest, WorkloadState},
     wit::WitInterface,
@@ -43,8 +43,14 @@ async fn expect_refused(host: &impl HostApi, request: WorkloadStartRequest) -> R
 
 /// A P3 guest exporting the JetStream and core handlers.
 const NATS_HANDLER_WASM: &[u8] = include_bytes!("wasm/nats_async_handler_p3.wasm");
-/// Imports `wasmcloud:nats/core@0.1.3` twice, under `hub` and `leaf`.
+/// Imports `wasmcloud:nats/core@0.1.4` twice, under `hub` and `leaf`.
 const NATS_BRIDGE_WASM: &[u8] = include_bytes!("wasm/nats_implements_p3.wasm");
+/// Imports `wasmcloud:nats/kv-admin@0.1.4` under `tenant`, and nothing plainly
+/// but the `kv` its `bucket` resource comes from.
+const NATS_KV_ADMIN_LABELED_WASM: &[u8] = include_bytes!("wasm/nats_kv_admin_labeled_p3.wasm");
+/// Built against the published `wasmcloud:nats@0.1.3`: opens a granted bucket
+/// and records a `key-not-found` and a `denied` error in it.
+const NATS_LEGACY_V013_WASM: &[u8] = include_bytes!("wasm/nats_legacy_v013_p3.wasm");
 
 const STREAM: &str = "TESTS";
 const COUNTS_BUCKET: &str = "test-counts";
@@ -115,6 +121,65 @@ async fn start_nats_version(version: &str, with_kv: bool) -> Result<Harness> {
     })
 }
 
+/// JetStream accounts: `BOUNDED` limits streams and storage, `PERSTREAM` also
+/// caps each memory stream at 64 KiB, and `OPEN` has no limits. Each has one
+/// user whose name and password are the account's, in lower case.
+const ACCOUNTS_CONF: &str = r#"
+listen: 0.0.0.0:4222
+jetstream { store_dir: "/tmp/js" }
+accounts {
+  BOUNDED {
+    jetstream { max_mem: 8M, max_file: 8M, max_streams: 2, max_consumers: 100 }
+    users: [{ user: bounded, password: bounded }]
+  }
+  PERSTREAM {
+    jetstream { max_mem: 8M, max_file: 8M, max_streams: 5, max_consumers: 100, mem_max_stream_bytes: 64K }
+    users: [{ user: perstream, password: perstream }]
+  }
+  OPEN {
+    jetstream: enabled
+    users: [{ user: open, password: open }]
+  }
+}
+"#;
+
+/// A server running [`ACCOUNTS_CONF`]; the harness client is `bounded`.
+async fn start_nats_with_accounts() -> Result<Harness> {
+    let container = GenericImage::new("nats", "2.12.15-alpine")
+        .with_exposed_port(4222.tcp())
+        .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
+        .with_copy_to("/etc/nats/accounts.conf", ACCOUNTS_CONF.as_bytes().to_vec())
+        .with_cmd(["-c", "/etc/nats/accounts.conf"])
+        .start()
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to start NATS container: {e}"))?;
+    let port = container
+        .get_host_port_ipv4(4222)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to get NATS port: {e}"))?;
+    let url = format!("nats://127.0.0.1:{port}");
+    // The wait strategy can return before the listener accepts.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let client = loop {
+        match async_nats::ConnectOptions::with_user_and_password("bounded".into(), "bounded".into())
+            .connect(&url)
+            .await
+        {
+            Ok(client) => break client,
+            Err(e) if tokio::time::Instant::now() > deadline => {
+                anyhow::bail!("NATS never became reachable at {url}: {e}")
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    };
+    Ok(Harness {
+        nats_url: url,
+        js: async_nats::jetstream::new(client.clone()),
+        client,
+        _container: container,
+    })
+}
+
 /// Connects once the server is actually accepting, or gives up at `budget`.
 async fn connect_with_retry(url: &str, budget: Duration) -> Result<async_nats::Client> {
     connect_with_retry_using(url, budget, async_nats::ConnectOptions::new).await
@@ -156,12 +221,12 @@ fn nats_interface(config: &[(&str, &str)]) -> WitInterface {
         ]
         .into_iter()
         .collect(),
-        version: Some(semver::Version::new(0, 1, 3)),
+        version: Some(semver::Version::new(0, 1, 4)),
         config: config
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
-        name: None,
+        ..Default::default()
     }
 }
 
@@ -176,17 +241,18 @@ fn nats_async_interface(config: &[(&str, &str)]) -> WitInterface {
             "core".to_string(),
             "jetstream".to_string(),
             "kv".to_string(),
+            "kv-admin".to_string(),
             "jetstream-handler".to_string(),
             "core-handler".to_string(),
         ]
         .into_iter()
         .collect(),
-        version: Some(semver::Version::new(0, 1, 3)),
+        version: Some(semver::Version::new(0, 1, 4)),
         config: config
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
-        name: None,
+        ..Default::default()
     }
 }
 
@@ -215,6 +281,8 @@ fn workload_request_with_limits(
     WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: format!("nats-{workload_id}"),
             annotations: HashMap::new(),
@@ -257,13 +325,25 @@ async fn start_host() -> Result<impl HostApi> {
 
 /// A host that declares its own bindings, the way `wash host` does.
 async fn start_host_with(declared: PluginBindingSet) -> Result<impl HostApi> {
+    start_host_around(
+        Arc::new(WasmcloudNats::new().with_lattice_prefixes(vec![
+            "runtime.host.".to_string(),
+            "runtime.operator.".to_string(),
+        ])),
+        declared,
+    )
+    .await
+}
+
+/// As [`start_host_with`], around a plugin the test keeps a handle on.
+async fn start_host_around(
+    nats: Arc<WasmcloudNats>,
+    declared: PluginBindingSet,
+) -> Result<impl HostApi> {
     let engine = Engine::builder().build()?;
     let host = HostBuilder::new()
         .with_engine(engine)
-        .with_plugin(Arc::new(WasmcloudNats::new().with_lattice_prefixes(vec![
-            "runtime.host.".to_string(),
-            "runtime.operator.".to_string(),
-        ])))?
+        .with_plugin(nats)?
         .with_plugin_bindings(PluginBindings::new().with_plugin(declared))
         .build()?;
     host.start().await.context("failed to start host")
@@ -1082,15 +1162,13 @@ async fn start_bare_nats() -> Result<(String, async_nats::Client, ContainerAsync
 /// A binding of the async package under an `(implements ..)` name.
 fn named_nats_interface(name: &str, interfaces: &[&str], config: &[(&str, &str)]) -> WitInterface {
     WitInterface {
-        namespace: "wasmcloud".to_string(),
-        package: "nats".to_string(),
         interfaces: interfaces.iter().map(|i| (*i).to_string()).collect(),
-        version: Some(semver::Version::new(0, 1, 3)),
         config: config
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         name: Some(name.to_string()),
+        ..WitInterface::from("wasmcloud:nats@0.1.4")
     }
 }
 
@@ -1103,6 +1181,8 @@ fn bridge_workload_request(
     WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: format!("nats-{workload_id}"),
             annotations: HashMap::new(),
@@ -2352,6 +2432,755 @@ async fn destructive_stream_calls_require_a_host_owned_ceiling() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn kv_admin_bucket_lifecycle_from_a_guest() -> Result<()> {
+    let h = start_nats().await?;
+    let host = start_host_with(
+        PluginBindingSet::new(PLUGIN_NATS_ID)
+            .with_workload_config(WorkloadConfigPolicy::Deny)
+            .with_base(declared(&[
+                ("servers", &h.nats_url),
+                ("subject-allow", "test.>"),
+                ("bucket-allow", "guest-made,guest-readonly,guest-kept"),
+                ("bucket-create-allow", "guest-made,guest-kept"),
+                ("bucket-delete-allow", "guest-made"),
+                ("bucket-max-bytes", "1048576"),
+                ("bucket-storage-allow", "memory"),
+            ])),
+    )
+    .await?;
+    // A manifest may not widen the host's create grant.
+    let message = expect_refused(
+        &host,
+        workload_request(
+            "wl-kv-admin-widen",
+            nats_async_interface(&[
+                ("bucket-create-allow", "guest-made,guest-readonly"),
+                ("core-subscriptions", "test.api"),
+            ]),
+        ),
+    )
+    .await?;
+    assert!(
+        message.contains("`bucket-create-allow: guest-made,guest-readonly` is not within"),
+        "{message}"
+    );
+
+    h.js.create_key_value(async_nats::jetstream::kv::Config {
+        bucket: "guest-readonly".into(),
+        ..Default::default()
+    })
+    .await?;
+    host.workload_start(workload_request(
+        "wl-kv-admin",
+        nats_async_interface(&[("core-subscriptions", "test.api")]),
+    ))
+    .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Outside `bucket-create-allow`, and over `bucket-max-bytes`.
+    assert_eq!(
+        api_probe(&h, "kv-admin:create:guest-readonly:0:-").await?,
+        "denied:not-granted:bucket:guest-readonly"
+    );
+    assert!(
+        api_probe(&h, "kv-admin:create:guest-made:2097152:-")
+            .await?
+            .starts_with("limit-exceeded:")
+    );
+
+    // Created with a marker TTL and written through the returned handle; the
+    // probe's 1s lease would fail on a bucket without message TTLs.
+    assert_eq!(
+        api_probe(&h, "kv-admin:create:guest-made:0:1500").await?,
+        "created"
+    );
+    let made = h.js.get_key_value("guest-made").await?;
+    assert_eq!(made.get("k").await?, Some(bytes::Bytes::from_static(b"v")));
+    let info = made.stream.cached_info().config.clone();
+    assert!(info.allow_message_ttl);
+    assert_eq!(info.subject_delete_marker_ttl, Some(Duration::from_secs(2)));
+    assert_eq!(info.max_bytes, 1_048_576);
+    assert_eq!(
+        api_probe(&h, "kv-admin:config:guest-made").await?,
+        "history=3,max-bytes=1048576,marker=2000,storage=memory"
+    );
+
+    // Idempotent on the same config; a different one is refused, untouched.
+    assert_eq!(
+        api_probe(&h, "kv-admin:create:guest-made:0:1500").await?,
+        "created"
+    );
+    assert_eq!(
+        api_probe(&h, "kv-admin:create:guest-made:4096:1500").await?,
+        "conflict:history=3,max-bytes=1048576,marker=2000,storage=memory"
+    );
+
+    // Create without delete: `guest-kept` stays.
+    assert_eq!(
+        api_probe(&h, "kv-admin:create:guest-kept:4096:-").await?,
+        "created"
+    );
+    assert_eq!(
+        api_probe(&h, "kv-admin:delete:guest-kept").await?,
+        "denied:not-granted:bucket:guest-kept"
+    );
+    assert!(h.js.get_key_value("guest-kept").await.is_ok());
+
+    assert_eq!(api_probe(&h, "kv-admin:delete:guest-made").await?, "ok");
+    assert!(h.js.get_key_value("guest-made").await.is_err());
+    assert!(
+        api_probe(&h, "kv-admin:delete:guest-made")
+            .await?
+            .starts_with("not-found:")
+    );
+    host.workload_stop(wash_runtime::types::WorkloadStopRequest {
+        workload_id: "wl-kv-admin".into(),
+    })
+    .await?;
+    Ok(())
+}
+
+/// Three JetStream nodes on one Docker network, reachable from the test
+/// through the first. `--no_advertise` keeps clients off the other nodes'
+/// container addresses.
+async fn start_nats_cluster() -> Result<(String, Vec<ContainerAsync<GenericImage>>)> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init()
+        .ok();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let network = format!("kvr-{id}");
+    let names: Vec<String> = (1..=3).map(|n| format!("kvr-{id}-n{n}")).collect();
+    let routes = names
+        .iter()
+        .map(|n| format!("nats://{n}:6222"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut nodes = Vec::new();
+    for name in &names {
+        nodes.push(
+            GenericImage::new("nats", "2.12.15-alpine")
+                .with_exposed_port(4222.tcp())
+                .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
+                .with_network(network.clone())
+                .with_container_name(name.clone())
+                .with_cmd([
+                    "-js",
+                    "--server_name",
+                    name,
+                    "--cluster_name",
+                    "kvr",
+                    "--cluster",
+                    "nats://0.0.0.0:6222",
+                    "--routes",
+                    &routes,
+                    "--no_advertise",
+                ])
+                .start()
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to start NATS node {name}: {e}"))?,
+        );
+    }
+    let port = nodes
+        .first()
+        .context("the cluster has nodes")?
+        .get_host_port_ipv4(4222)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to get NATS port: {e}"))?;
+    Ok((format!("nats://127.0.0.1:{port}"), nodes))
+}
+
+/// The operator's `bucket-replicas` gives a guest-created bucket that many
+/// copies across the cluster.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn kv_admin_buckets_take_the_hosts_replica_count() -> Result<()> {
+    let (nats_url, _nodes) = start_nats_cluster().await?;
+    let client = connect_with_retry(&nats_url, Duration::from_secs(30)).await?;
+    let js = async_nats::jetstream::new(client.clone());
+    // The JetStream API answers once the cluster has elected a meta leader.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while js.query_account().await.is_err() {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the JetStream cluster never elected a leader"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // One host per `bucket-replicas` value the operator declares.
+    let start = |replicas: &'static str| {
+        let nats_url = nats_url.clone();
+        async move {
+            let host = start_host_with(
+                PluginBindingSet::new(PLUGIN_NATS_ID)
+                    .with_workload_config(WorkloadConfigPolicy::Deny)
+                    .with_base(declared(&[
+                        ("servers", &nats_url),
+                        ("subject-allow", "test.>"),
+                        ("bucket-allow", "replicated"),
+                        ("bucket-create-allow", "replicated"),
+                        ("bucket-max-bytes", "unlimited"),
+                        ("bucket-storage-allow", "memory"),
+                        ("bucket-replicas", replicas),
+                    ])),
+            )
+            .await?;
+            host.workload_start(workload_request(
+                "wl-kv-replicas",
+                nats_async_interface(&[("core-subscriptions", "test.api")]),
+            ))
+            .await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            anyhow::Ok(host)
+        }
+    };
+    let stop = |host| async move {
+        HostApi::workload_stop(
+            &host,
+            wash_runtime::types::WorkloadStopRequest {
+                workload_id: "wl-kv-replicas".into(),
+            },
+        )
+        .await
+    };
+    let probe = |spec: &'static str| {
+        let client = client.clone();
+        async move {
+            let reply = timeout(
+                Duration::from_secs(20),
+                client.request("test.api", spec.into()),
+            )
+            .await??;
+            anyhow::Ok(String::from_utf8(reply.payload.to_vec())?)
+        }
+    };
+
+    let host = start("3").await?;
+    assert_eq!(probe("kv-admin:create:replicated:0:-").await?, "created");
+    let mut stream = js.get_key_value("replicated").await?.stream;
+    let info = stream.info().await?;
+    assert_eq!(info.config.num_replicas, 3);
+    // The leader plus two followers, each on its own node.
+    let cluster = info
+        .cluster
+        .clone()
+        .context("a clustered stream reports its peers")?;
+    assert_eq!(cluster.replicas.len(), 2, "{cluster:?}");
+    assert_eq!(probe("kv-admin:create:replicated:0:-").await?, "created");
+    stop(host).await?;
+
+    // The operator lowers `bucket-replicas`: a workload's startup create
+    // still opens the bucket, which keeps the three copies it was made with.
+    let host = start("1").await?;
+    assert_eq!(probe("kv-admin:create:replicated:0:-").await?, "created");
+    assert_eq!(stream.info().await?.config.num_replicas, 3);
+    stop(host).await?;
+    Ok(())
+}
+
+/// `kv-admin` under a label, with no plain binding at all. Its `bucket`
+/// resource is the plain `kv` interface's, so that has to link anyway.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn kv_admin_under_a_label_creates_and_writes_without_a_plain_binding() -> Result<()> {
+    let h = start_nats().await?;
+    let host = start_host().await?;
+    let mut request = bridge_workload_request(
+        "wl-tenant",
+        vec![named_nats_interface(
+            "tenant",
+            &["types", "kv-admin", "core-handler"],
+            &[
+                ("servers", &h.nats_url),
+                ("subject-allow", "tenant.create"),
+                ("bucket-allow", "tenant-made"),
+                ("bucket-create-allow", "tenant-made"),
+                ("bucket-max-bytes", "1048576"),
+                ("bucket-storage-allow", "memory"),
+                ("core-subscriptions", "tenant.create"),
+            ],
+        )],
+    );
+    request
+        .workload
+        .components
+        .first_mut()
+        .context("the request has a component")?
+        .bytes = bytes::Bytes::from_static(NATS_KV_ADMIN_LABELED_WASM);
+    let response = host.workload_start(request).await?;
+    anyhow::ensure!(
+        response.workload_status.workload_state != WorkloadState::Error,
+        "the labeled kv-admin workload failed to start: {}",
+        response.workload_status.message
+    );
+
+    assert_eq!(
+        trigger_until_status(&h, "tenant.create", "tenant-made", "tenant-made").await?,
+        Some(bytes::Bytes::from_static(b"created"))
+    );
+    host.workload_stop(wash_runtime::types::WorkloadStopRequest {
+        workload_id: "wl-tenant".into(),
+    })
+    .await?;
+    Ok(())
+}
+
+/// Publishes `body` to `subject` until `bucket` holds a `status` key, since
+/// core NATS drops a message published before the subscription attaches.
+async fn trigger_until_status(
+    h: &Harness,
+    subject: &str,
+    body: &str,
+    bucket: &str,
+) -> Result<Option<bytes::Bytes>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        h.client
+            .publish(subject.to_string(), body.to_string().into())
+            .await?;
+        h.client.flush().await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Ok(kv) = h.js.get_key_value(bucket).await
+            && let Some(status) = kv.get("status").await?
+        {
+            return Ok(Some(status));
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Ok(None);
+        }
+    }
+}
+
+/// Labeled kv-admin under `workloadConfig: deny`: the label gets the grant the
+/// operator declared for it, a manifest may only narrow it, and the narrowed
+/// size is what a create takes.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn kv_admin_under_a_label_is_held_to_the_labels_declared_grant() -> Result<()> {
+    let h = start_nats().await?;
+    let host = start_host_with(
+        PluginBindingSet::new(PLUGIN_NATS_ID)
+            .with_workload_config(WorkloadConfigPolicy::Deny)
+            .with_binding(
+                "tenant",
+                declared(&[
+                    ("servers", &h.nats_url),
+                    ("subject-allow", "tenant.create"),
+                    ("bucket-allow", "tenant-made,tenant-other"),
+                    ("bucket-create-allow", "tenant-made"),
+                    ("bucket-max-bytes", "1048576"),
+                    ("bucket-storage-allow", "memory"),
+                ]),
+            ),
+    )
+    .await?;
+    let request = |id: &str, config: &[(&str, &str)]| -> Result<WorkloadStartRequest> {
+        let mut request = bridge_workload_request(
+            id,
+            vec![named_nats_interface(
+                "tenant",
+                &["types", "kv-admin", "core-handler"],
+                config,
+            )],
+        );
+        request
+            .workload
+            .components
+            .first_mut()
+            .context("the request has a component")?
+            .bytes = bytes::Bytes::from_static(NATS_KV_ADMIN_LABELED_WASM);
+        Ok(request)
+    };
+
+    // The label's create grant may not be widened from the manifest.
+    let message = expect_refused(
+        &host,
+        request(
+            "wl-tenant-widen",
+            &[
+                ("bucket-create-allow", "tenant-made,tenant-other"),
+                ("core-subscriptions", "tenant.create"),
+            ],
+        )?,
+    )
+    .await?;
+    assert!(
+        message.contains("`bucket-create-allow: tenant-made,tenant-other` is not within"),
+        "{message}"
+    );
+
+    // Narrowing the size is allowed, and a `max-bytes: 0` create takes it.
+    let response = host
+        .workload_start(request(
+            "wl-tenant",
+            &[
+                ("bucket-max-bytes", "524288"),
+                ("core-subscriptions", "tenant.create"),
+            ],
+        )?)
+        .await?;
+    anyhow::ensure!(
+        response.workload_status.workload_state != WorkloadState::Error,
+        "the labeled kv-admin workload failed to start: {}",
+        response.workload_status.message
+    );
+
+    // `tenant-other` is readable but not creatable under this label.
+    h.client
+        .publish("tenant.create", "tenant-other".into())
+        .await?;
+    assert_eq!(
+        trigger_until_status(&h, "tenant.create", "tenant-made", "tenant-made").await?,
+        Some(bytes::Bytes::from_static(b"created"))
+    );
+    assert!(h.js.get_key_value("tenant-other").await.is_err());
+    let made = h.js.get_key_value("tenant-made").await?;
+    assert_eq!(made.stream.cached_info().config.max_bytes, 524_288);
+
+    host.workload_stop(wash_runtime::types::WorkloadStopRequest {
+        workload_id: "wl-tenant".into(),
+    })
+    .await?;
+    Ok(())
+}
+
+/// `bucket-create-allow: *` is bounded by the JetStream account: a binding to
+/// an account without limits is refused at bind, and in a bounded account the
+/// server refuses the create past its stream limit as `limit-exceeded`.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn kv_admin_any_name_creation_is_bounded_by_the_account() -> Result<()> {
+    let h = start_nats_with_accounts().await?;
+    let host = start_host().await?;
+    let grant = |user: &'static str| {
+        nats_async_interface(&[
+            ("servers", &h.nats_url),
+            ("username", user),
+            ("password", user),
+            ("subject-allow", "test.>"),
+            ("bucket-allow", "*"),
+            ("bucket-create-allow", "*"),
+            ("bucket-max-bytes", "1048576"),
+            ("bucket-storage-allow", "memory"),
+            ("core-subscriptions", "test.api"),
+        ])
+    };
+
+    let message = expect_refused(&host, workload_request("wl-any-open", grant("open"))).await?;
+    assert!(
+        message.contains("no max streams, max memory storage limit"),
+        "{message}"
+    );
+
+    host.workload_start(workload_request("wl-any-bounded", grant("bounded")))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Any name, up to the account's two streams.
+    for name in ["dyn-a", "dyn-b"] {
+        assert_eq!(
+            api_probe(&h, format!("kv-admin:create:{name}:0:-")).await?,
+            "created",
+            "{name}"
+        );
+    }
+    let refused = api_probe(&h, "kv-admin:create:dyn-c:0:-").await?;
+    assert!(refused.starts_with("limit-exceeded:"), "{refused}");
+    assert!(h.js.get_key_value("dyn-c").await.is_err());
+    h.js.get_key_value("dyn-a")
+        .await?
+        .put("sentinel", "kept".into())
+        .await?;
+    host.workload_stop(wash_runtime::types::WorkloadStopRequest {
+        workload_id: "wl-any-bounded".into(),
+    })
+    .await?;
+
+    // A restart can ensure its existing bucket even with no free stream slots.
+    host.workload_start(workload_request("wl-any-restarted", grant("bounded")))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(api_probe(&h, "kv-admin:create:dyn-a:0:-").await?, "created");
+    let before =
+        h.js.get_key_value("dyn-a")
+            .await?
+            .stream
+            .cached_info()
+            .config
+            .clone();
+    assert!(
+        api_probe(&h, "kv-admin:create:dyn-a:4096:-")
+            .await?
+            .starts_with("conflict:")
+    );
+    let after =
+        h.js.get_key_value("dyn-a")
+            .await?
+            .stream
+            .cached_info()
+            .config
+            .clone();
+    assert_eq!(before.max_bytes, after.max_bytes);
+    assert_eq!(before.num_replicas, after.num_replicas);
+    assert_eq!(
+        h.js.get_key_value("dyn-a").await?.get("sentinel").await?,
+        Some(bytes::Bytes::from_static(b"kept"))
+    );
+    assert_eq!(h.js.query_account().await?.streams, 2);
+    host.workload_stop(wash_runtime::types::WorkloadStopRequest {
+        workload_id: "wl-any-restarted".into(),
+    })
+    .await?;
+    Ok(())
+}
+
+/// Two hosts share the broker's account quota, including non-KV streams.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn kv_admin_two_hosts_share_an_account_budget() -> Result<()> {
+    let h = start_nats_with_accounts().await?;
+    h.js.create_stream(async_nats::jetstream::stream::Config {
+        name: "unrelated".into(),
+        subjects: vec!["other.events".into()],
+        max_bytes: 1048576,
+        ..Default::default()
+    })
+    .await?;
+    let left = start_host().await?;
+    let right = start_host().await?;
+    for (host, id, subject) in [
+        (&left, "wl-left", "test.left"),
+        (&right, "wl-right", "test.right"),
+    ] {
+        let response = host
+            .workload_start(workload_request(
+                id,
+                nats_async_interface(&[
+                    ("servers", &h.nats_url),
+                    ("username", "bounded"),
+                    ("password", "bounded"),
+                    ("subject-allow", subject),
+                    ("bucket-allow", "*"),
+                    ("bucket-create-allow", "*"),
+                    ("bucket-max-bytes", "1048576"),
+                    ("bucket-storage-allow", "memory"),
+                    ("core-subscriptions", subject),
+                ]),
+            ))
+            .await?;
+        anyhow::ensure!(
+            response.workload_status.workload_state != WorkloadState::Error,
+            "{id} failed to start: {}",
+            response.workload_status.message
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let created = timeout(
+        Duration::from_secs(20),
+        h.client
+            .request("test.left", "kv-admin:create:existing:0:-".into()),
+    )
+    .await??;
+    assert_eq!(created.payload.as_ref(), b"created");
+    // Both hosts bound before the quota filled. Neither has its own allowance
+    // or reserved slot; each new create sees the account's current limits.
+    let (left_result, right_result) = timeout(Duration::from_secs(20), async {
+        tokio::try_join!(
+            h.client
+                .request("test.left", "kv-admin:create:left:0:-".into()),
+            h.client
+                .request("test.right", "kv-admin:create:right:0:-".into()),
+        )
+    })
+    .await??;
+    let results = [
+        String::from_utf8(left_result.payload.to_vec())?,
+        String::from_utf8(right_result.payload.to_vec())?,
+    ];
+    assert!(
+        results.iter().all(|r| r.starts_with("limit-exceeded:")),
+        "{results:?}"
+    );
+    assert_eq!(h.js.query_account().await?.streams, 2);
+    for (host, id) in [(&left, "wl-left"), (&right, "wl-right")] {
+        host.workload_stop(wash_runtime::types::WorkloadStopRequest {
+            workload_id: id.into(),
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// The operator's `*` needs a bounded account even when the workload narrows
+/// it: otherwise redeploying with new names would create buckets without
+/// limit.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn kv_admin_a_narrowed_operator_wildcard_still_needs_a_bounded_account() -> Result<()> {
+    let h = start_nats_with_accounts().await?;
+    let operator = |user: &str| {
+        PluginBindingSet::new(PLUGIN_NATS_ID)
+            .with_workload_config(WorkloadConfigPolicy::Deny)
+            .with_base(declared(&[
+                ("servers", &h.nats_url),
+                ("username", user),
+                ("password", user),
+                ("subject-allow", "test.>"),
+                ("bucket-allow", "*"),
+                ("bucket-create-allow", "*"),
+                ("bucket-max-bytes", "1048576"),
+                ("bucket-storage-allow", "memory"),
+            ]))
+    };
+    let manifest = |create: Option<&'static str>| {
+        let mut config = vec![("core-subscriptions", "test.api")];
+        config.extend(create.map(|c| ("bucket-create-allow", c)));
+        nats_async_interface(&config)
+    };
+
+    let open = start_host_with(operator("open")).await?;
+    for (id, create) in [("wl-open-inherit", None), ("wl-open-narrow", Some("dyn-a"))] {
+        let message = expect_refused(&open, workload_request(id, manifest(create))).await?;
+        assert!(message.contains("no max streams"), "{create:?}: {message}");
+    }
+    // An undeclared label is served the operator's base `*` too.
+    let mut labeled = bridge_workload_request(
+        "wl-open-label",
+        vec![named_nats_interface(
+            "tenant",
+            &["types", "kv-admin", "core-handler"],
+            &[
+                ("bucket-create-allow", "tenant-made"),
+                ("core-subscriptions", "test.create"),
+            ],
+        )],
+    );
+    labeled
+        .workload
+        .components
+        .first_mut()
+        .context("the request has a component")?
+        .bytes = bytes::Bytes::from_static(NATS_KV_ADMIN_LABELED_WASM);
+    let message = expect_refused(&open, labeled).await?;
+    assert!(message.contains("no max streams"), "labeled: {message}");
+
+    let bounded = start_host_with(operator("bounded")).await?;
+    bounded
+        .workload_start(workload_request("wl-bounded", manifest(Some("dyn-a"))))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let probe = |spec: &'static str| {
+        let client = h.client.clone();
+        async move {
+            let response = timeout(
+                Duration::from_secs(20),
+                client.request("test.api", spec.into()),
+            )
+            .await??;
+            anyhow::Ok(String::from_utf8(response.payload.to_vec())?)
+        }
+    };
+    assert_eq!(probe("kv-admin:create:dyn-a:0:-").await?, "created");
+    // The narrowed grant holds.
+    assert!(
+        probe("kv-admin:create:dyn-b:0:-")
+            .await?
+            .starts_with("denied:not-granted:bucket:dyn-b")
+    );
+    Ok(())
+}
+
+/// A bucket over the account's per-stream byte limit is refused by the
+/// server as `limit-exceeded`.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn kv_admin_a_bucket_over_the_accounts_per_stream_limit_is_limit_exceeded() -> Result<()> {
+    let h = start_nats_with_accounts().await?;
+    let host = start_host().await?;
+    let client =
+        async_nats::ConnectOptions::with_user_and_password("perstream".into(), "perstream".into())
+            .connect(&h.nats_url)
+            .await?;
+    host.workload_start(workload_request(
+        "wl-perstream",
+        nats_async_interface(&[
+            ("servers", &h.nats_url),
+            ("username", "perstream"),
+            ("password", "perstream"),
+            ("subject-allow", "test.>"),
+            ("bucket-allow", "big"),
+            ("bucket-create-allow", "big"),
+            ("bucket-max-bytes", "1048576"),
+            ("bucket-storage-allow", "memory"),
+            ("core-subscriptions", "test.api"),
+        ]),
+    ))
+    .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // `max-bytes: 0` takes the 1 MiB ceiling, over the 64 KiB per stream.
+    let response = timeout(
+        Duration::from_secs(20),
+        client.request("test.api", "kv-admin:create:big:0:-".into()),
+    )
+    .await??;
+    let refused = String::from_utf8(response.payload.to_vec())?;
+    assert!(refused.starts_with("limit-exceeded:"), "{refused}");
+    Ok(())
+}
+
+/// A component built against the published `wasmcloud:nats@0.1.3` still links
+/// and runs on this host, and its errors (`key-not-found`, `denied`) arrive as
+/// the cases it was compiled with.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn a_component_built_against_0_1_3_still_runs() -> Result<()> {
+    let h = start_nats().await?;
+    let host = start_host().await?;
+    h.js.create_key_value(async_nats::jetstream::kv::Config {
+        bucket: "legacy".into(),
+        ..Default::default()
+    })
+    .await?;
+    let mut interface = nats_interface(&[
+        ("servers", &h.nats_url),
+        ("subject-allow", "legacy.check"),
+        ("bucket-allow", "legacy"),
+        ("core-subscriptions", "legacy.check"),
+    ]);
+    interface.interfaces = ["types", "kv", "core-handler"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    interface.version = Some(semver::Version::new(0, 1, 3));
+    let mut request = bridge_workload_request("wl-legacy", vec![interface]);
+    request
+        .workload
+        .components
+        .first_mut()
+        .context("the request has a component")?
+        .bytes = bytes::Bytes::from_static(NATS_LEGACY_V013_WASM);
+    let response = host.workload_start(request).await?;
+    anyhow::ensure!(
+        response.workload_status.workload_state != WorkloadState::Error,
+        "the 0.1.3 component failed to start: {}",
+        response.workload_status.message
+    );
+
+    assert_eq!(
+        trigger_until_status(&h, "legacy.check", "legacy", "legacy").await?,
+        Some(bytes::Bytes::from_static(
+            b"key-not-found|denied:legacy-denied"
+        ))
+    );
+    host.workload_stop(wash_runtime::types::WorkloadStopRequest {
+        workload_id: "wl-legacy".into(),
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
 async fn kv_ttl_and_conditional_delete() -> Result<()> {
     let h = start_nats().await?;
     let host = start_host().await?;
@@ -2496,6 +3325,50 @@ async fn filtered_purge_refuses_servers_with_unsafe_purge_replay() -> Result<()>
         workload_id: "wl-old-purge".into(),
     })
     .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn kv_admin_create_refuses_servers_without_support() -> Result<()> {
+    // 2.9 cannot create a bucket at all; 2.10 can, but without marker TTLs.
+    for (version, plain) in [("2.9.17-alpine", false), ("2.10.29-alpine", true)] {
+        let h = start_nats_version(version, false).await?;
+        let host = start_host().await?;
+        host.workload_start(workload_request(
+            "wl-old-kv-admin",
+            nats_async_interface(&[
+                ("servers", &h.nats_url),
+                ("subject-allow", "test.>"),
+                ("bucket-allow", "old-ttl,old-plain"),
+                ("bucket-create-allow", "old-ttl,old-plain"),
+                ("bucket-max-bytes", "1048576"),
+                ("bucket-storage-allow", "memory"),
+                ("core-subscriptions", "test.api"),
+            ]),
+        ))
+        .await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let marker = api_probe(&h, "kv-admin:create:old-ttl:0:1500").await?;
+        assert!(
+            marker.starts_with("unsupported-by-server:"),
+            "{version}: {marker}"
+        );
+        assert!(h.js.get_key_value("old-ttl").await.is_err(), "{version}");
+        let created = api_probe(&h, "kv-admin:create:old-plain:0:-").await?;
+        if plain {
+            assert_eq!(created, "created", "{version}");
+        } else {
+            assert!(
+                created.starts_with("unsupported-by-server:"),
+                "{version}: {created}"
+            );
+        }
+        host.workload_stop(wash_runtime::types::WorkloadStopRequest {
+            workload_id: "wl-old-kv-admin".into(),
+        })
+        .await?;
+    }
     Ok(())
 }
 
@@ -2846,6 +3719,71 @@ async fn a_recreated_kv_bucket_replays_early_writes_during_consumer_recovery() -
     .await?;
     proxy.abort();
     let _ = proxy.await;
+    Ok(())
+}
+
+/// Waiting on two workloads together covers a delivery one of them causes in
+/// the other, so everything the chain publishes is there once the wait returns.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn waiting_for_idle_follows_messages_between_workloads() -> Result<()> {
+    const MESSAGES: usize = 20;
+
+    let harness = start_nats().await?;
+    let nats = Arc::new(WasmcloudNats::new());
+    let host = start_host_around(
+        Arc::clone(&nats),
+        PluginBindingSet::new(PLUGIN_NATS_ID).with_workload_config(WorkloadConfigPolicy::Allow),
+    )
+    .await?;
+    for (workload, subscription) in [("wl-first", "chain.first"), ("wl-second", "chain.second")] {
+        let response = host
+            .workload_start(workload_request(
+                workload,
+                nats_async_interface(&[
+                    ("servers", &harness.nats_url),
+                    ("subject-allow", "chain.>,test.results"),
+                    ("core-subscriptions", subscription),
+                ]),
+            ))
+            .await?;
+        anyhow::ensure!(
+            response.workload_status.workload_state == WorkloadState::Running,
+            "{:?}",
+            response.workload_status
+        );
+    }
+
+    let mut results = harness.client.subscribe("test.results").await?;
+    // The handler answers on `reply-to`, so the first workload's answer is the
+    // second one's delivery, and only the second reports a result.
+    for n in 0..MESSAGES {
+        harness
+            .client
+            .publish_with_reply("chain.first", "chain.second", n.to_string().into())
+            .await?;
+    }
+    synchronize(&harness.client).await?;
+    timeout(
+        Duration::from_secs(30),
+        nats.wait_core_idle(&["wl-first", "wl-second"]),
+    )
+    .await
+    .context("the workloads never became idle")??;
+    synchronize(&harness.client).await?;
+
+    let mut received = 0;
+    while let Some(Some(result)) = futures::FutureExt::now_or_never(results.next()) {
+        assert!(
+            result.payload.starts_with(b"echo:echo:"),
+            "{:?}",
+            result.payload
+        );
+        received += 1;
+    }
+    assert_eq!(received, MESSAGES);
+
+    assert!(nats.wait_core_idle(&["wl-first", "absent"]).await.is_err());
     Ok(())
 }
 

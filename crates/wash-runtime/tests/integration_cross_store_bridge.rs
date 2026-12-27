@@ -31,6 +31,8 @@ fn bridge_workload(host: &str) -> WorkloadStartRequest {
     WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host.to_string(),
             annotations: HashMap::new(),
@@ -39,6 +41,7 @@ fn bridge_workload(host: &str) -> WorkloadStartRequest {
                 bytes: bytes::Bytes::from_static(BRIDGE_SERVICE_WASM),
                 local_resources: LocalResources::default(),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             // The backend is a stateless component linked to the service by its
             // `wasmcloud:bridge/ops` export; the host instantiates it fresh per

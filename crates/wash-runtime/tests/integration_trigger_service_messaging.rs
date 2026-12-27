@@ -65,6 +65,8 @@ fn service_request(
     WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: name.to_string(),
             annotations: HashMap::new(),
@@ -73,6 +75,7 @@ fn service_request(
                 bytes: bytes::Bytes::from_static(wasm),
                 local_resources: LocalResources::default(),
                 max_restarts,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: vec![],
@@ -235,10 +238,11 @@ async fn test_trigger_service_stop_drops_messaging_subscription() -> Result<()> 
 /// it within `max_restarts` and re-registers the messaging handler, so delivery
 /// resumes on a FRESH instance (its per-instance count reset to 1, not 2).
 ///
-/// A trap leaves the shared instance unenterable for every later message, so
-/// [`MessagingTask`] reports it and then faults the driver out of
-/// `run_concurrent`, letting the workload supervisor re-instantiate and
-/// re-register. An ordinary handler `Err(string)` outcome does NOT fault the
+/// A trap leaves the shared instance unenterable for every later message. It
+/// faults the driver out of `run_concurrent`, and the driver answers the
+/// delivery in flight with the fault through its lent reply, since
+/// [`MessagingTask`] never runs again. The workload supervisor then
+/// re-instantiates and re-registers. An ordinary handler `Err(string)` outcome does NOT fault the
 /// driver — the co-drive test above proves consecutive deliveries keep the
 /// instance.
 ///
@@ -302,7 +306,7 @@ fn messaging_handler_interface(subscriptions: Option<&str>) -> WitInterface {
         interfaces: ["handler".to_string()].into_iter().collect(),
         version: Some(semver::Version::new(0, 3, 0)),
         config,
-        name: None,
+        ..Default::default()
     }
 }
 
@@ -316,6 +320,8 @@ fn msg_counter_e2e_request(
     WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host.to_string(),
             annotations: HashMap::new(),
@@ -324,6 +330,7 @@ fn msg_counter_e2e_request(
                 bytes: bytes::Bytes::from_static(MSG_COUNTER_WASM),
                 local_resources: LocalResources::default(),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces,

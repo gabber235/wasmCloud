@@ -151,7 +151,7 @@ async fn acquire(
         loop {
             match plugin
                 .connections
-                .acquire(workload_id, binding, config, vec![], true)
+                .acquire(workload_id, binding, config, vec![], true, None)
                 .await
             {
                 Ok(conn) => break conn,
@@ -1020,6 +1020,564 @@ async fn a_bucket_writes_to_the_server_it_was_opened_on() -> anyhow::Result<()> 
             .await
             .is_err()
     );
+    plugin.connections.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (NATS) or NATS_URL"]
+async fn kv_admin_creates_reads_and_deletes_buckets_under_their_grants() -> anyhow::Result<()> {
+    use kv_admin::CreateBucketError as CreateErr;
+    use labeled_kv::{HostBucket as BucketDrop, HostBucketWithStore as Bucket};
+    use labeled_kv_admin::HostWithStore as Admin;
+    let fx = fixture().await?;
+    let name = fx.scope.bucket.clone();
+    let admin_config = NatsConfig::from_map(&crate::wit::Config::from([
+        ("servers", fx.server.url.clone()),
+        ("bucket-allow", name.clone()),
+        ("bucket-create-allow", name.clone()),
+        ("bucket-delete-allow", name.clone()),
+        ("bucket-max-bytes", "1048576".into()),
+        ("bucket-storage-allow", "file,memory".into()),
+    ]))?;
+    let admin = acquire(&fx.plugin, "workload", "admin", &admin_config).await?;
+    // The same grant without memory storage, which is opt-in.
+    let file_only = acquire(
+        &fx.plugin,
+        "workload",
+        "file-only",
+        &NatsConfig::from_map(&crate::wit::Config::from([
+            ("servers", fx.server.url.clone()),
+            ("bucket-allow", name.clone()),
+            ("bucket-create-allow", name.clone()),
+            ("bucket-max-bytes", "1048576".into()),
+        ]))?,
+    )
+    .await?;
+    // `bucket-create-allow` without `bucket-allow` grants nothing.
+    let create_only = acquire(
+        &fx.plugin,
+        "workload",
+        "create-only",
+        &NatsConfig::from_map(&crate::wit::Config::from([
+            ("servers", fx.server.url.clone()),
+            ("bucket-create-allow", name.clone()),
+            ("bucket-max-bytes", "1048576".into()),
+        ]))?,
+    )
+    .await?;
+    // The same grant after the operator raised, then lowered, the ceiling.
+    let ceiling = |id: &'static str, bytes: &'static str| {
+        let config = NatsConfig::from_map(&crate::wit::Config::from([
+            ("servers", fx.server.url.clone()),
+            ("bucket-allow", name.clone()),
+            ("bucket-create-allow", name.clone()),
+            ("bucket-max-bytes", bytes.into()),
+            ("bucket-storage-allow", "memory".into()),
+        ]));
+        let plugin = fx.plugin.clone();
+        async move { acquire(&plugin, "workload", id, &config?).await }
+    };
+    let raised = ceiling("raised", "2097152").await?;
+    let lowered = ceiling("lowered", "524288").await?;
+    // `bucket-allow` alone: may read the config, may not create or delete.
+    let reader = fx.conn.clone();
+    let config = |max_bytes| kv_admin::BucketConfig {
+        bucket: name.clone(),
+        history: 3,
+        max_age_ms: 0,
+        max_bytes,
+        max_value_size: 0,
+        storage: kv_admin::StorageType::Memory,
+        limit_marker_ttl_ms: Some(1_500),
+    };
+    let mut store = new_store("workload", Some(&fx.plugin))?;
+    let ran = tokio::time::timeout(
+        Duration::from_secs(60),
+        store.run_concurrent(async |store_accessor| {
+            let host_accessor = store_accessor.with_getter::<SharedCtx>(extract_active_ctx);
+            let accessor = &host_accessor;
+            let create_err = |r: Result<_, CreateErr>| match r {
+                Err(CreateErr::Nats(e)) => Err(e),
+                Err(CreateErr::ConfigConflict(c)) => panic!("unexpected conflict: {c:?}"),
+                Ok(handle) => Ok(handle),
+            };
+
+            for conn in [reader.clone(), create_only.clone()] {
+                let denial = expect_denied(create_err(
+                    <SharedCtx as Admin<_>>::create_bucket(accessor, conn, config(0)).await?,
+                ));
+                assert!(matches!(denial.reason, types::DenialReason::NotGranted));
+                assert!(matches!(denial.target, types::DeniedResource::Bucket));
+                assert_eq!(denial.name, name);
+            }
+
+            assert!(matches!(
+                <SharedCtx as Admin<_>>::create_bucket(accessor, admin.clone(), config(2 << 20))
+                    .await?,
+                Err(CreateErr::Nats(types::NatsError::LimitExceeded(_)))
+            ));
+            match create_err(
+                <SharedCtx as Admin<_>>::create_bucket(accessor, file_only.clone(), config(0))
+                    .await?,
+            ) {
+                Err(types::NatsError::LimitExceeded(m)) => {
+                    assert!(m.contains("bucket-storage-allow"), "{m}")
+                }
+                other => panic!("expected memory storage to be refused, got {other:?}"),
+            }
+
+            let bucket = <SharedCtx as Admin<_>>::create_bucket(accessor, admin.clone(), config(0))
+                .await?
+                .unwrap();
+            // Same config again opens the existing bucket.
+            let again = <SharedCtx as Admin<_>>::create_bucket(accessor, admin.clone(), config(0))
+                .await?
+                .unwrap();
+            // A different one is refused with what the bucket really has.
+            match <SharedCtx as Admin<_>>::create_bucket(accessor, admin.clone(), config(4096))
+                .await?
+            {
+                Err(CreateErr::ConfigConflict(existing)) => {
+                    assert_eq!(existing.bucket, name);
+                    assert_eq!(existing.max_bytes, 1 << 20);
+                    assert_eq!(existing.history, 3);
+                    assert_eq!(existing.limit_marker_ttl_ms, Some(2_000));
+                }
+                other => panic!("expected a config conflict, got {other:?}"),
+            }
+
+            // `max-bytes: 0` left the size to the host: a raised ceiling still
+            // opens the 1 MiB bucket, a lowered one it no longer fits under
+            // does not.
+            let reopened =
+                <SharedCtx as Admin<_>>::create_bucket(accessor, raised.clone(), config(0))
+                    .await?
+                    .unwrap();
+            match <SharedCtx as Admin<_>>::create_bucket(accessor, lowered.clone(), config(0))
+                .await?
+            {
+                Err(CreateErr::ConfigConflict(existing)) => {
+                    assert_eq!(existing.max_bytes, 1 << 20)
+                }
+                other => panic!("expected a config conflict, got {other:?}"),
+            }
+            // Asking for its exact size is over the lowered ceiling, but the
+            // bucket exists, so that is a conflict too, not a limit.
+            match <SharedCtx as Admin<_>>::create_bucket(accessor, lowered.clone(), config(1 << 20))
+                .await?
+            {
+                Err(CreateErr::ConfigConflict(existing)) => {
+                    assert_eq!(existing.max_bytes, 1 << 20)
+                }
+                other => panic!("expected a config conflict, got {other:?}"),
+            }
+
+            let read =
+                <SharedCtx as Admin<_>>::get_bucket_config(accessor, reader.clone(), name.clone())
+                    .await?
+                    .unwrap();
+            assert_eq!(read.bucket, name);
+            assert_eq!(read.history, 3);
+            assert_eq!(read.max_age_ms, 0);
+            // 0 took the host's `bucket-max-bytes`.
+            assert_eq!(read.max_bytes, 1 << 20);
+            assert_eq!(read.max_value_size, 0);
+            assert!(matches!(read.storage, kv_admin::StorageType::Memory));
+            // Rounded up to whole seconds.
+            assert_eq!(read.limit_marker_ttl_ms, Some(2_000));
+
+            // The marker TTL is what lets per-key TTL work on the new bucket.
+            <SharedCtx as Bucket<_>>::create_with_ttl(
+                accessor,
+                admin.clone(),
+                borrow(&bucket),
+                "lease".into(),
+                b"held".to_vec(),
+                1_000,
+            )
+            .await?
+            .unwrap();
+
+            expect_denied(
+                <SharedCtx as Admin<_>>::delete_bucket(accessor, reader.clone(), name.clone())
+                    .await?,
+            );
+            <SharedCtx as Admin<_>>::delete_bucket(accessor, admin.clone(), name.clone())
+                .await?
+                .unwrap();
+            expect_not_found(
+                <SharedCtx as Admin<_>>::delete_bucket(accessor, admin.clone(), name.clone())
+                    .await?,
+            );
+            expect_not_found(
+                <SharedCtx as Admin<_>>::get_bucket_config(accessor, reader.clone(), name.clone())
+                    .await?,
+            );
+            for handle in [bucket, again, reopened] {
+                sync_call!(store_accessor, |active| BucketDrop::drop(
+                    &mut active,
+                    admin.clone(),
+                    handle
+                ))?;
+            }
+            Ok::<_, wasmtime::Error>(())
+        }),
+    )
+    .await?;
+    finished(ran)?;
+    fx.plugin.connections.shutdown().await;
+    Ok(())
+}
+
+/// No size ceiling, file storage, and every limit a guest can set, read back
+/// from the server; then the inputs only the server refuses.
+#[tokio::test]
+#[ignore = "requires Docker (NATS) or NATS_URL"]
+async fn kv_admin_applies_every_requested_limit() -> anyhow::Result<()> {
+    use kv_admin::CreateBucketError as CreateErr;
+    use labeled_kv::HostBucket as BucketDrop;
+    use labeled_kv_admin::HostWithStore as Admin;
+    let fx = fixture().await?;
+    let file = format!("{}-file", fx.scope.bucket);
+    let replicated = format!("{}-r3", fx.scope.bucket);
+    let open = |extra: &[(&'static str, String)]| {
+        let mut map = crate::wit::Config::from([
+            ("servers", fx.server.url.clone()),
+            ("bucket-allow", ">".to_string()),
+            (
+                "bucket-create-allow",
+                format!("{file},{replicated},not.valid"),
+            ),
+            ("bucket-delete-allow", ">".to_string()),
+            ("bucket-max-bytes", "unlimited".to_string()),
+        ]);
+        for (k, v) in extra {
+            map.insert(k.to_string(), v.clone());
+        }
+        NatsConfig::from_map(&map)
+    };
+    let unbounded = acquire(&fx.plugin, "workload", "unbounded", &open(&[])?).await?;
+    let three = acquire(
+        &fx.plugin,
+        "workload",
+        "three",
+        &open(&[("bucket-replicas", "3".into())])?,
+    )
+    .await?;
+    assert!(fx.conn.policy.bucket_replicas().is_none());
+    let request = |bucket: &str| kv_admin::BucketConfig {
+        bucket: bucket.to_string(),
+        history: 0,
+        max_age_ms: 90_000,
+        max_bytes: 0,
+        max_value_size: 1024,
+        storage: kv_admin::StorageType::File,
+        limit_marker_ttl_ms: None,
+    };
+    let js = async_nats::jetstream::new(fx.server.client().await?);
+    let mut store = new_store("workload", Some(&fx.plugin))?;
+    let ran = tokio::time::timeout(
+        Duration::from_secs(60),
+        store.run_concurrent(async |store_accessor| {
+            let host_accessor = store_accessor.with_getter::<SharedCtx>(extract_active_ctx);
+            let accessor = &host_accessor;
+
+            let handle =
+                <SharedCtx as Admin<_>>::create_bucket(accessor, unbounded.clone(), request(&file))
+                    .await?
+                    .unwrap();
+            let read = <SharedCtx as Admin<_>>::get_bucket_config(
+                accessor,
+                unbounded.clone(),
+                file.clone(),
+            )
+            .await?
+            .unwrap();
+            assert_eq!(read.history, 1, "history 0 means 1");
+            assert_eq!(read.max_age_ms, 90_000);
+            assert_eq!(read.max_bytes, 0, "no ceiling and 0 requested is unlimited");
+            assert_eq!(read.max_value_size, 1024);
+            assert!(matches!(read.storage, kv_admin::StorageType::File));
+            assert_eq!(read.limit_marker_ttl_ms, None);
+            sync_call!(store_accessor, |active| BucketDrop::drop(
+                &mut active,
+                unbounded.clone(),
+                handle
+            ))?;
+            <SharedCtx as Admin<_>>::delete_bucket(accessor, unbounded.clone(), file.clone())
+                .await?
+                .unwrap();
+
+            // Granted, but not a name a bucket can have.
+            match <SharedCtx as Admin<_>>::create_bucket(
+                accessor,
+                unbounded.clone(),
+                request("not.valid"),
+            )
+            .await?
+            {
+                Err(CreateErr::Nats(types::NatsError::Jetstream(m))) => {
+                    assert!(m.contains("not.valid"), "{m}")
+                }
+                other => panic!("expected an invalid-name refusal, got {other:?}"),
+            }
+
+            // The host's replica count reaches the server: a single node
+            // refuses it, a cluster keeps three copies.
+            match <SharedCtx as Admin<_>>::create_bucket(
+                accessor,
+                three.clone(),
+                request(&replicated),
+            )
+            .await?
+            {
+                Err(CreateErr::Nats(types::NatsError::Jetstream(m))) => {
+                    assert!(m.to_lowercase().contains("replicas"), "{m}")
+                }
+                Ok(handle) => {
+                    let stream = js.get_key_value(&replicated).await?.stream;
+                    assert_eq!(stream.cached_info().config.num_replicas, 3);
+                    sync_call!(store_accessor, |active| BucketDrop::drop(
+                        &mut active,
+                        three.clone(),
+                        handle
+                    ))?;
+                    let _ = js.delete_key_value(&replicated).await;
+                }
+                other => panic!("expected the replica count to reach the server, got {other:?}"),
+            }
+            Ok::<_, wasmtime::Error>(())
+        }),
+    )
+    .await?;
+    finished(ran)?;
+    fx.plugin.connections.shutdown().await;
+    Ok(())
+}
+
+/// Events naming one bucket, as `(level, message)`.
+#[derive(Clone, Default)]
+struct BucketEvents {
+    bucket: String,
+    seen: Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BucketEvents {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        #[derive(Default)]
+        struct Fields {
+            bucket: Option<String>,
+            message: String,
+        }
+        impl tracing::field::Visit for Fields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "bucket" {
+                    self.bucket = Some(value.to_string());
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                match field.name() {
+                    "message" => self.message = format!("{value:?}"),
+                    "bucket" => self.bucket = Some(format!("{value:?}").trim_matches('"').into()),
+                    _ => {}
+                }
+            }
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if fields.bucket.as_deref() == Some(self.bucket.as_str()) {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields.message));
+        }
+    }
+}
+
+/// A successful create cannot tell a new bucket from a matching live one, so
+/// consecutive ensures each log the same debug event and neither claims a
+/// create; a refused one logs nothing.
+#[tokio::test]
+#[ignore = "requires Docker (NATS) or NATS_URL"]
+async fn kv_admin_logs_an_ensure_without_claiming_a_create() -> anyhow::Result<()> {
+    use kv_admin::CreateBucketError as CreateErr;
+    use labeled_kv::HostBucket as BucketDrop;
+    use labeled_kv_admin::HostWithStore as Admin;
+    use tracing::Level;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    const CHILD: &str = "WASH_TEST_KV_ADMIN_CREATE_LOG";
+
+    // Callsite interest is process-global. Capture events without parallel tests
+    // registering the same callsites under a different default subscriber.
+    if std::env::var_os(CHILD).is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::kv_admin_logs_an_ensure_without_claiming_a_create");
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &test, "--include-ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "kv-admin create log capture failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    let fx = fixture().await?;
+    let name = fx.scope.bucket.clone();
+    let admin = acquire(
+        &fx.plugin,
+        "workload",
+        "admin",
+        &NatsConfig::from_map(&crate::wit::Config::from([
+            ("servers", fx.server.url.clone()),
+            ("bucket-allow", name.clone()),
+            ("bucket-create-allow", name.clone()),
+            ("bucket-delete-allow", name.clone()),
+            ("bucket-max-bytes", "1048576".into()),
+            ("bucket-storage-allow", "memory".into()),
+        ]))?,
+    )
+    .await?;
+    let config = |max_bytes| kv_admin::BucketConfig {
+        bucket: name.clone(),
+        history: 1,
+        max_age_ms: 0,
+        max_bytes,
+        max_value_size: 0,
+        storage: kv_admin::StorageType::Memory,
+        limit_marker_ttl_ms: None,
+    };
+    let events = BucketEvents {
+        bucket: name.clone(),
+        ..Default::default()
+    };
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
+    let mut store = new_store("workload", Some(&fx.plugin))?;
+    let ran = tokio::time::timeout(
+        Duration::from_secs(60),
+        store.run_concurrent(async |store_accessor| {
+            let host_accessor = store_accessor.with_getter::<SharedCtx>(extract_active_ctx);
+            let accessor = &host_accessor;
+            let created =
+                <SharedCtx as Admin<_>>::create_bucket(accessor, admin.clone(), config(0))
+                    .await?
+                    .unwrap();
+            let ensured =
+                <SharedCtx as Admin<_>>::create_bucket(accessor, admin.clone(), config(0))
+                    .await?
+                    .unwrap();
+            assert!(matches!(
+                <SharedCtx as Admin<_>>::create_bucket(accessor, admin.clone(), config(4096))
+                    .await?,
+                Err(CreateErr::ConfigConflict(_))
+            ));
+            for handle in [created, ensured] {
+                sync_call!(store_accessor, |active| BucketDrop::drop(
+                    &mut active,
+                    admin.clone(),
+                    handle
+                ))?;
+            }
+            <SharedCtx as Admin<_>>::delete_bucket(accessor, admin.clone(), name.clone())
+                .await?
+                .unwrap();
+            Ok::<_, wasmtime::Error>(())
+        }),
+    )
+    .await?;
+    finished(ran)?;
+    assert_eq!(
+        *events.seen.lock().unwrap(),
+        [
+            (Level::DEBUG, "wasmcloud:nats ensured KV bucket".to_string()),
+            (Level::DEBUG, "wasmcloud:nats ensured KV bucket".to_string()),
+            (Level::INFO, "wasmcloud:nats deleted KV bucket".to_string()),
+        ]
+    );
+    fx.plugin.connections.shutdown().await;
+    Ok(())
+}
+
+/// Credentials that may create a bucket but not read stream info still
+/// create it, and ensure it again.
+#[tokio::test]
+#[ignore = "requires Docker (NATS)"]
+async fn kv_admin_creates_without_stream_info_permission() -> anyhow::Result<()> {
+    use labeled_kv::HostBucket as BucketDrop;
+    use labeled_kv_admin::HostWithStore as Admin;
+    let name = format!("CONTRACT-{}", uuid::Uuid::new_v4().simple());
+    let server = NatsServer::with_config(&format!(
+        r#"
+listen: 0.0.0.0:4222
+jetstream {{ store_dir: "/tmp/js" }}
+authorization {{
+  users: [{{
+    user: creator, password: creator,
+    permissions: {{
+      publish: {{ allow: ["$JS.API.INFO", "$JS.API.STREAM.CREATE.KV_{name}"], deny: ["$JS.API.STREAM.INFO.>"] }},
+      subscribe: {{ allow: [">"] }}
+    }}
+  }}]
+}}
+"#
+    ))
+    .await?;
+    let plugin = Arc::new(WasmcloudNats::new());
+    let creator = acquire(
+        &plugin,
+        "workload",
+        "creator",
+        &NatsConfig::from_map(&crate::wit::Config::from([
+            ("servers", server.url.clone()),
+            ("username", "creator".into()),
+            ("password", "creator".into()),
+            ("bucket-allow", name.clone()),
+            ("bucket-create-allow", name.clone()),
+            ("bucket-max-bytes", "1048576".into()),
+            ("bucket-storage-allow", "memory".into()),
+            ("request-timeout-ms", "1000".into()),
+        ]))?,
+    )
+    .await?;
+    let config = kv_admin::BucketConfig {
+        bucket: name.clone(),
+        history: 1,
+        max_age_ms: 0,
+        max_bytes: 0,
+        max_value_size: 0,
+        storage: kv_admin::StorageType::Memory,
+        limit_marker_ttl_ms: None,
+    };
+    let mut store = new_store("workload", Some(&plugin))?;
+    let ran = tokio::time::timeout(
+        Duration::from_secs(60),
+        store.run_concurrent(async |store_accessor| {
+            let host_accessor = store_accessor.with_getter::<SharedCtx>(extract_active_ctx);
+            let accessor = &host_accessor;
+            for _ in 0..2 {
+                let handle = <SharedCtx as Admin<_>>::create_bucket(
+                    accessor,
+                    creator.clone(),
+                    config.clone(),
+                )
+                .await?
+                .unwrap_or_else(|e| panic!("create without stream info failed: {e:?}"));
+                sync_call!(store_accessor, |active| BucketDrop::drop(
+                    &mut active,
+                    creator.clone(),
+                    handle
+                ))?;
+            }
+            Ok::<_, wasmtime::Error>(())
+        }),
+    )
+    .await?;
+    finished(ran)?;
     plugin.connections.shutdown().await;
     Ok(())
 }

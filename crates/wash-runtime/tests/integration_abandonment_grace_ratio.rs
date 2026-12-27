@@ -64,6 +64,8 @@ async fn a_disconnect_does_not_trap_a_healthy_guest_when_the_deadline_outlives_t
     host.workload_start(WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "healthy".to_string(),
             annotations: HashMap::new(),
@@ -74,6 +76,7 @@ async fn a_disconnect_does_not_trap_a_healthy_guest_when_the_deadline_outlives_t
                 // A restart is the failure this test looks for; allow it so it
                 // reads as a count restarting at one rather than a dead host.
                 max_restarts: 2,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: http_only_host_interfaces("healthy"),

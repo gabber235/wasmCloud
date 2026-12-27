@@ -77,6 +77,8 @@ async fn wasi_blobstore_handlers_emit_namespaced_spans() -> Result<()> {
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "span-name-workload".to_string(),
             annotations: HashMap::new(),
@@ -111,7 +113,7 @@ async fn wasi_blobstore_handlers_emit_namespaced_spans() -> Result<()> {
                         config.insert("host", "foo");
                         config
                     },
-                    name: None,
+                    ..Default::default()
                 },
                 WitInterface {
                     namespace: "wasi".to_string(),
@@ -126,8 +128,7 @@ async fn wasi_blobstore_handlers_emit_namespaced_spans() -> Result<()> {
                     version: Some(
                         semver::Version::parse("0.2.0-draft").expect("valid semver version"),
                     ),
-                    config: Default::default(),
-                    name: None,
+                    ..Default::default()
                 },
             ],
             volumes: vec![],

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -52,6 +53,18 @@ func (w *WashHostClient) Start(ctx context.Context, req *runtimev2.WorkloadStart
 	return &resp, nil
 }
 
+// RenewIdentity replaces only a lease the host authenticates and accepts.
+func (w *WashHostClient) RenewIdentity(ctx context.Context, req *runtimev2.WorkloadIdentityRenewRequest) error {
+	var resp runtimev2.WorkloadIdentityRenewResponse
+	if err := RoundTrip(ctx, w.Bus, w.subject("workload.identity.renew"), req, &resp); err != nil {
+		return err
+	}
+	if resp.Error != "" {
+		return fmt.Errorf("host refused identity renewal: %s", resp.Error)
+	}
+	return nil
+}
+
 func (w *WashHostClient) Status(ctx context.Context, req *runtimev2.WorkloadStatusRequest) (*runtimev2.WorkloadStatusResponse, error) {
 	var resp runtimev2.WorkloadStatusResponse
 	if err := RoundTrip(ctx, w.Bus, w.subject("workload.status"), req, &resp); err != nil {
@@ -60,10 +73,21 @@ func (w *WashHostClient) Status(ctx context.Context, req *runtimev2.WorkloadStat
 	return &resp, nil
 }
 
+// Stop requires confirmation for the requested workload. An explicit rejection
+// returns both its response and an error; transport failures return no response.
 func (w *WashHostClient) Stop(ctx context.Context, req *runtimev2.WorkloadStopRequest) (*runtimev2.WorkloadStopResponse, error) {
 	var resp runtimev2.WorkloadStopResponse
 	if err := RoundTrip(ctx, w.Bus, w.subject("workload.stop"), req, &resp); err != nil {
 		return nil, err
+	}
+	status := resp.GetWorkloadStatus()
+	if status.GetWorkloadId() != req.GetWorkloadId() ||
+		(status.GetWorkloadState() != runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING &&
+			status.GetWorkloadState() != runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND) {
+		// Keep the response so callers can distinguish an explicit rejection
+		// from a host that did not answer the RPC.
+		return &resp, fmt.Errorf("host %s did not confirm stop for workload %s: %s",
+			w.HostID, req.GetWorkloadId(), describeStatus(status))
 	}
 	return &resp, nil
 }

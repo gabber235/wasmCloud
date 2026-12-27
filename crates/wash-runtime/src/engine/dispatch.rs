@@ -316,13 +316,13 @@ pub(crate) struct GuestTask {
 
 impl GuestTask {
     /// Serve `job` on `instance`, its reply lent from the store's `replies`
-    /// and answered with `faulted` if the store faults first.
+    /// and answered naming `store` if the store ends first.
     pub(crate) fn new(
         instance: Instance,
         job: GuestJob,
         placement: Placement,
         replies: &Arc<LentReplies>,
-        faulted: &'static str,
+        store: &'static str,
     ) -> Self {
         let GuestJob {
             span,
@@ -335,7 +335,7 @@ impl GuestTask {
             instance,
             span,
             call,
-            reply: replies.lend(reply, move |err| Err(anyhow::anyhow!("{faulted}: {err:#}"))),
+            reply: replies.lend(reply, move |end| Err(anyhow::anyhow!(end.describe(store)))),
             attributes,
             control,
             placement,

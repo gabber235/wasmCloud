@@ -35,6 +35,8 @@ jobs:
               - 'runtime-operator/config/crd/bases/**'
               - '.github/workflows/charts.yml'
               - '.github/scripts/check-termination-grace.mjs'
+              - '.github/scripts/chart-*.test.mjs'
+              - '.github/scripts/lib/helm.mjs'
               - 'crates/wash-runtime/src/washlet/mod.rs'
               - 'runtime-gateway/proxy.go'
               - 'Makefile'
@@ -57,6 +59,8 @@ jobs:
         run: make helm-render
       - name: Verify every pod outlives its own shutdown
         run: node .github/scripts/check-termination-grace.mjs
+      - name: Test runtime chart rendering
+        run: node --test .github/scripts/chart-*.test.mjs
 
   # Runs `helm lint` + yamllint on the chart. The chart `version` is
   # release-driven (see .github/ct.yaml), so this does not enforce a version bump.
@@ -162,7 +166,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: bridgecrewio/checkov-action@45edc9d8856b664db2ec251f5f8632361f0a67aa # v12.3139.0
+      - uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # v12.3150.0
         with:
           directory: charts/runtime-operator
           framework: helm

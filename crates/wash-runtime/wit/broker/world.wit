@@ -1,0 +1,7 @@
+package wasmcloud:broker-host;
+
+world broker {
+    import wasmcloud:credential-broker/http-client@0.1.0;
+    import wasmcloud:crypto/signer@0.1.0;
+    import wasmcloud:crypto/verifier@0.1.0;
+}

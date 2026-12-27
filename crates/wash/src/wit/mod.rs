@@ -7,22 +7,20 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use tracing::{debug, instrument, warn};
+use tracing::{debug, info, instrument, warn};
 use url::Url;
 use wasm_pkg_client::{
     ContentDigest, CustomConfig, PackageRef, Registry, RegistryMapping, RegistryMetadata,
     caching::{CachingClient, FileCache},
     oci::{BasicCredentials, OciRegistryConfig},
 };
-use wasm_pkg_core::{
-    lock::LockFile,
-    wit::{OutputType, WIT_DEPS_DIR},
-};
+use wasm_pkg_core::{lock::LockFile, wit::OutputType};
 
 mod errors;
 mod retry;
@@ -232,6 +230,8 @@ pub struct WkgFetcher {
     wkg_client_config: wasm_pkg_client::Config,
     cache: FileCache,
     cache_dir: PathBuf,
+    /// How long a call waits for the shared cache lock before it gives up on it.
+    lock_wait: Duration,
 }
 
 #[derive(Deserialize)]
@@ -254,7 +254,71 @@ async fn cached_blob_matches_digest(path: &Path, digest: &str) -> Result<bool> {
             path.display()
         )
     })?;
-    Ok(format!("{:x}", Sha256::digest(contents)) == expected)
+    Ok(blob_matches_digest(&contents, digest))
+}
+
+fn blob_matches_digest(contents: &[u8], digest: &str) -> bool {
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(|expected| format!("{:x}", Sha256::digest(contents)) == expected)
+}
+
+/// Every file in the cache directory, with, on Windows, the streams that hold the
+/// names with a colon.
+async fn cache_entries(cache_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut entries = tokio::fs::read_dir(cache_dir)
+        .await
+        .with_context(|| format!("failed to read WIT package cache [{}]", cache_dir.display()))?;
+    let mut paths = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        if !entry.file_type().await?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        #[cfg(windows)]
+        let streams = windows_cache_streams(&path)?;
+        paths.push(path);
+        #[cfg(windows)]
+        paths.extend(streams);
+    }
+    Ok(paths)
+}
+
+/// Copies into `private` each release record of the `shared` cache that parses, and
+/// each blob they name whose content matches its digest.
+async fn copy_verified_cache_entries(shared: &Path, private: &Path) -> Result<()> {
+    // What cannot be read from the shared cache is fetched again
+    let entries = cache_entries(shared).await.unwrap_or_else(|error| {
+        warn!("could not read the shared WIT package cache: {error:#}");
+        Vec::new()
+    });
+    let mut digests = BTreeSet::new();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Ok(contents) = tokio::fs::read(&path).await else {
+            continue;
+        };
+        let Ok(release) = serde_json::from_slice::<CachedRelease>(&contents) else {
+            continue;
+        };
+        tokio::fs::write(private.join(name), &contents).await?;
+        digests.insert(release.content_digest.to_string());
+    }
+    for digest in digests {
+        // Read once and write those bytes, so a blob that changes after the check is not copied
+        let Ok(contents) = tokio::fs::read(shared.join(&digest)).await else {
+            continue;
+        };
+        if blob_matches_digest(&contents, &digest) {
+            tokio::fs::write(private.join(&digest), contents).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn discard_cache_entry(path: &Path) -> Result<()> {
@@ -265,6 +329,146 @@ async fn discard_cache_entry(path: &Path) -> Result<()> {
             path.display()
         )
     })
+}
+
+/// Held by the wash process that is checking or filling the package cache.
+const CACHE_LOCK_FILE: &str = ".wash-cache.lock";
+/// Past this wait a call stops waiting for the lock, as one held by a stopped process.
+const CACHE_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// How often a waiting call tries the lock again.
+const CACHE_LOCK_POLL: Duration = Duration::from_millis(100);
+
+/// The cache one call uses until dropped: the shared cache under its lock; else a private
+/// copy of its verified entries, or the shared one unlocked if this process cannot write it.
+struct CacheLock {
+    dir: PathBuf,
+    cache: FileCache,
+    _lock: Option<std::fs::File>,
+    _private: Option<tempfile::TempDir>,
+}
+
+/// Locks `path` exclusively, waiting up to `wait` while another wash process holds it.
+async fn lock_exclusively(path: &Path, wait: Duration) -> std::io::Result<std::fs::File> {
+    let locking = async {
+        let path_owned = path.to_path_buf();
+        let mut file = blocking(move || open_lock_file(&path_owned)).await??;
+        let mut logged = false;
+        loop {
+            // On some NFS mounts even a non-blocking `flock` blocks, so it runs off the runtime.
+            let (returned, tried) = blocking(move || {
+                let tried = file.try_lock();
+                (file, tried)
+            })
+            .await?;
+            file = returned;
+            match tried {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) if !logged => {
+                    logged = true;
+                    info!(
+                        path = %path.display(),
+                        "waiting for another wash process to release the WIT package cache lock"
+                    );
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+            // Polling, not a blocking `lock`, so a wait that times out leaves no thread behind
+            tokio::time::sleep(CACHE_LOCK_POLL).await;
+        }
+    };
+    tokio::time::timeout(wait, locking)
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the lock was not free within {wait:?}"),
+            ))
+        })
+}
+
+/// Opens the lock file at `path`, and makes it if it is missing.
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // A shared cache's lock path may be a symlink or a FIFO planted by another user.
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = match options.write(true).create_new(true).open(path) {
+        Ok(file) => {
+            // Every user of a shared cache must be able to open it, whatever our umask
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
+            }
+            Ok(file)
+        }
+        // A lock file this user cannot write can still be locked through a read-only handle
+        Err(created) => options
+            .create_new(false)
+            .open(path)
+            .or_else(|error| {
+                options
+                    .write(false)
+                    .read(true)
+                    .open(path)
+                    .map_err(|_| error)
+            })
+            .map_err(|error| match created.kind() {
+                std::io::ErrorKind::AlreadyExists => error,
+                _ => created,
+            }),
+    }?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cache lock must be a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Whether a failed write probe means this process may not write the cache at all,
+/// rather than that it could not write for now, as on a full disk.
+fn cannot_write(probe: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        probe.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Probes whether `cache_dir` is writable within `wait`, off the async runtime.
+async fn probe_cache_write(cache_dir: &Path, wait: Duration) -> std::io::Result<()> {
+    let dir = cache_dir.to_path_buf();
+    probe_within(wait, move || tempfile::tempfile_in(&dir).map(|_| ())).await
+}
+
+/// Runs a filesystem probe on the blocking pool within `wait`.
+async fn probe_within<T: Send + 'static>(
+    wait: Duration,
+    probe: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::time::timeout(wait, async { blocking(probe).await? })
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the cache write probe did not finish within {wait:?}"),
+            ))
+        })
+}
+
+/// Runs `f` on the blocking pool.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(std::io::Error::other)
 }
 
 #[cfg(windows)]
@@ -472,6 +676,7 @@ impl WkgFetcher {
             wkg_client_config,
             cache,
             cache_dir,
+            lock_wait: CACHE_LOCK_WAIT,
         }
     }
 
@@ -612,62 +817,92 @@ impl WkgFetcher {
         Ok(())
     }
 
-    /// A caching client for this fetcher's registry configuration
-    fn client(&self) -> CachingClient<FileCache> {
+    /// A caching client over `cache` for this fetcher's registry configuration
+    fn client(&self, cache: &FileCache) -> CachingClient<FileCache> {
         CachingClient::new(
             Some(wasm_pkg_client::Client::new(self.wkg_client_config.clone())),
-            self.cache.clone(),
+            cache.clone(),
         )
     }
 
-    async fn discard_invalid_cache_entries(&self) -> Result<()> {
-        let cache_dir = &self.cache_dir;
-        let mut entries = tokio::fs::read_dir(cache_dir).await.with_context(|| {
-            format!("failed to read WIT package cache [{}]", cache_dir.display())
-        })?;
+    /// The cache for one call. Where the shared cache cannot be locked but can be
+    /// written, a private cache keeps this call and other processes apart.
+    async fn lock_cache(&self) -> Result<CacheLock> {
+        let path = self.cache_dir.join(CACHE_LOCK_FILE);
+        let shared = |lock| CacheLock {
+            dir: self.cache_dir.clone(),
+            cache: self.cache.clone(),
+            _lock: lock,
+            _private: None,
+        };
+        let error = match lock_exclusively(&path, self.lock_wait).await {
+            Ok(file) => return Ok(shared(Some(file))),
+            Err(error) => error,
+        };
+        let probe = probe_cache_write(&self.cache_dir, self.lock_wait).await;
+        if probe.as_ref().is_err_and(cannot_write) {
+            warn!(path = %path.display(), %error, "cannot lock the WIT package cache, which this process cannot write either; using it unlocked");
+            return Ok(shared(None));
+        }
+
+        let probe_timed_out = probe
+            .as_ref()
+            .is_err_and(|probe| probe.kind() == std::io::ErrorKind::TimedOut);
+        warn!(path = %path.display(), %error, "cannot lock the WIT package cache; using a private cache for this call");
+        let private = tempfile::Builder::new()
+            .prefix("wash-wit-cache-")
+            .tempdir()
+            .context("failed to create a private WIT package cache")?;
+        let cache = FileCache::new(private.path())
+            .await
+            .context("failed to create a private WIT package cache")?;
+        if probe_timed_out {
+            warn!(
+                path = %self.cache_dir.display(),
+                "shared WIT package cache write probe timed out; starting with an empty private cache"
+            );
+        } else {
+            copy_verified_cache_entries(&self.cache_dir, private.path())
+                .await
+                .context("failed to fill a private WIT package cache")?;
+        }
+        Ok(CacheLock {
+            dir: private.path().to_path_buf(),
+            cache,
+            _lock: None,
+            _private: Some(private),
+        })
+    }
+
+    async fn discard_invalid_cache_entries(cache_dir: &Path) -> Result<()> {
         let mut referenced = Vec::new();
         let mut checked = HashSet::new();
 
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if !entry.file_type().await?.is_file() {
+        for path in cache_entries(cache_dir).await? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
-            }
-
-            let paths = vec![path.clone()];
-            #[cfg(windows)]
-            let paths = {
-                let mut paths = paths;
-                paths.extend(windows_cache_streams(&path)?);
-                paths
             };
 
-            for path in paths {
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-
-                let valid = if name.starts_with("sha256:") {
-                    checked.insert(path.clone());
-                    cached_blob_matches_digest(&path, name).await?
-                } else if path
-                    .extension()
-                    .is_some_and(|extension| extension == "json")
-                {
-                    match serde_json::from_slice::<CachedRelease>(&tokio::fs::read(&path).await?) {
-                        Ok(release) => {
-                            referenced.push(release.content_digest);
-                            true
-                        }
-                        Err(_) => false,
+            let valid = if name.starts_with("sha256:") {
+                checked.insert(path.clone());
+                cached_blob_matches_digest(&path, name).await?
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                match serde_json::from_slice::<CachedRelease>(&tokio::fs::read(&path).await?) {
+                    Ok(release) => {
+                        referenced.push(release.content_digest);
+                        true
                     }
-                } else {
-                    true
-                };
-
-                if !valid {
-                    discard_cache_entry(&path).await?;
+                    Err(_) => false,
                 }
+            } else {
+                true
+            };
+
+            if !valid {
+                discard_cache_entry(&path).await?;
             }
         }
 
@@ -808,16 +1043,19 @@ impl WkgFetcher {
         self.warn_of_unused_namespace_sources(&manifest);
         let mut attempt = 1;
         loop {
-            self.discard_invalid_cache_entries().await?;
-            match wasm_pkg_core::wit::fetch_dependencies(
+            let cache = self.lock_cache().await?;
+            Self::discard_invalid_cache_entries(&cache.dir).await?;
+            let fetched = wasm_pkg_core::wit::fetch_dependencies(
                 &manifest,
                 wit_dir,
                 lock,
-                self.client(),
+                self.client(&cache.cache),
                 OutputType::Wit,
             )
-            .await
-            {
+            .await;
+            // Other wash processes may use the cache while this one waits to retry
+            drop(cache);
+            match fetched {
                 Ok(()) => return Ok(()),
                 Err(error)
                     if attempt < WIT_FETCH_MAX_ATTEMPTS
@@ -845,8 +1083,12 @@ impl WkgFetcher {
         let manifest = self.resolution_manifest(wit_dir)?;
         let mut attempt = 1;
         loop {
-            self.discard_invalid_cache_entries().await?;
-            match wasm_pkg_core::wit::build_package(&manifest, wit_dir, lock, self.client()).await {
+            let cache = self.lock_cache().await?;
+            Self::discard_invalid_cache_entries(&cache.dir).await?;
+            let client = self.client(&cache.cache);
+            let built = wasm_pkg_core::wit::build_package(&manifest, wit_dir, lock, client).await;
+            drop(cache);
+            match built {
                 Ok(package) => return Ok(package),
                 Err(error)
                     if attempt < WIT_FETCH_MAX_ATTEMPTS
@@ -879,7 +1121,7 @@ impl WkgFetcher {
         }
 
         let overrides = self.wkg_config.overrides.clone().unwrap_or_default();
-        let client = self.client();
+        let client = self.client(&self.cache);
 
         let mut problems = Vec::new();
         for (package, requirements) in required {
@@ -959,7 +1201,8 @@ impl WkgFetcher {
         let local = package_override
             .as_ref()
             .is_some_and(|package_override| package_override.path.is_some());
-        let client = self.client();
+        let cache = self.lock_cache().await?;
+        let client = self.client(&cache.cache);
 
         // The lock file goes in so that a version it already pins is the one selected here, the
         // same way the fetch that follows selects it
@@ -1084,22 +1327,8 @@ fn named_packages(path: &Path) -> Result<Vec<PackageRef>> {
 /// the packages it depends on. The first place found wins. Only directories and `.wit` files are
 /// parsed, so other files in the source are never read.
 fn namespace_source_packages(source: &Path, namespace: &str) -> BTreeMap<PackageRef, PathBuf> {
-    let mut candidates = vec![source.to_path_buf()];
-    for dir in [source.to_path_buf(), source.join(WIT_DEPS_DIR)] {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir() || path.extension().is_some_and(|ext| ext == "wit"))
-            .collect();
-        paths.sort();
-        candidates.extend(paths);
-    }
-
     let mut packages = BTreeMap::new();
-    for candidate in candidates {
+    for candidate in crate::project_paths::namespace_candidates(source) {
         match wasm_pkg_core::wit::get_packages(&candidate) {
             Ok((spec, _)) if spec.package.namespace().to_string() == namespace => {
                 packages.entry(spec.package).or_insert(candidate);
@@ -1457,6 +1686,104 @@ mod tests {
     use super::*;
     use std::{collections::HashMap, time::Duration};
 
+    #[tokio::test]
+    async fn cache_lock_is_regular_and_contention_times_out() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(CACHE_LOCK_FILE);
+        let held = lock_exclusively(&path, Duration::from_secs(1)).await?;
+        assert!(held.metadata()?.is_file());
+        let error = lock_exclusively(&path, Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        drop(held);
+        lock_exclusively(&path, Duration::from_secs(1)).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_lock_rejects_a_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        assert!(
+            lock_exclusively(temp.path(), Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_lock_can_use_a_read_only_regular_file() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(CACHE_LOCK_FILE);
+        std::fs::write(&path, b"")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))?;
+        lock_exclusively(&path, Duration::from_secs(1)).await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_lock_rejects_symlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("target");
+        let path = temp.path().join(CACHE_LOCK_FILE);
+        std::fs::write(&target, b"keep")?;
+        std::os::unix::fs::symlink(&target, &path)?;
+        assert!(
+            lock_exclusively(&path, Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(target)?, b"keep");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_lock_rejects_a_fifo_without_waiting_for_a_peer() -> Result<()> {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(CACHE_LOCK_FILE);
+        let created = std::process::Command::new("mkfifo").arg(&path).status()?;
+        anyhow::ensure!(created.success(), "failed to create FIFO");
+        let locking = tokio::spawn({
+            let path = path.clone();
+            async move { lock_exclusively(&path, Duration::from_secs(1)).await }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), locking).await;
+        // Release any blocked FIFO open even if the regression makes this test fail.
+        let _peer = open(&path, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty())?;
+        let error = result??.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_write_probe_times_out_when_the_probe_blocks() -> Result<()> {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let error = probe_within(Duration::from_millis(20), move || {
+            let _ = blocked.recv();
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        drop(release);
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_write_probe_succeeds_for_a_writable_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        probe_cache_write(temp.path(), Duration::from_secs(1)).await?;
+        Ok(())
+    }
+
     /// A `WkgFetcher` backed by a cache under `dir` and empty configs, for exercising the
     /// config-application methods.
     async fn test_fetcher(dir: &Path) -> WkgFetcher {
@@ -1466,13 +1793,13 @@ mod tests {
             wkg_client_config: wasm_pkg_client::Config::default(),
             cache,
             cache_dir: dir.to_path_buf(),
+            lock_wait: CACHE_LOCK_WAIT,
         }
     }
 
     #[tokio::test]
     async fn wit_fetch_discards_incomplete_cache_entries() {
         let temp = tempfile::tempdir().unwrap();
-        let fetcher = test_fetcher(temp.path()).await;
         let valid_digest = temp
             .path()
             .join("sha256:ec654fac9599f62e79e2706abef23dfb7c07c08185aa86db4d8695f0b718d1b3");
@@ -1507,7 +1834,9 @@ mod tests {
         .await
         .unwrap();
 
-        fetcher.discard_invalid_cache_entries().await.unwrap();
+        WkgFetcher::discard_invalid_cache_entries(temp.path())
+            .await
+            .unwrap();
 
         assert!(valid_digest.exists());
         assert!(valid_release.exists());
@@ -1520,15 +1849,32 @@ mod tests {
     #[tokio::test]
     async fn wit_fetch_discards_unreferenced_incomplete_blobs() {
         let temp = tempfile::tempdir().unwrap();
-        let fetcher = test_fetcher(temp.path()).await;
         let orphan_digest = temp
             .path()
             .join("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         tokio::fs::write(&orphan_digest, b"partial").await.unwrap();
 
-        fetcher.discard_invalid_cache_entries().await.unwrap();
+        WkgFetcher::discard_invalid_cache_entries(temp.path())
+            .await
+            .unwrap();
 
         assert!(!orphan_digest.exists());
+    }
+
+    #[test]
+    fn only_a_denied_or_read_only_write_means_the_cache_cannot_be_written() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
+            assert!(cannot_write(&Error::from(kind)), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::StorageFull,
+            ErrorKind::QuotaExceeded,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+        ] {
+            assert!(!cannot_write(&Error::from(kind)), "{kind:?}");
+        }
     }
 
     #[test]

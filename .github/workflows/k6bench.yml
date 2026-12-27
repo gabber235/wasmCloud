@@ -75,6 +75,7 @@ jobs:
   # bench.yml's matrix job, including its pull-request ref spellings.
   matrix:
     name: build matrix
+    if: github.repository == 'wasmCloud/wasmCloud'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

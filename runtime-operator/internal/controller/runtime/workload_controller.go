@@ -7,28 +7,34 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/wasmbus"
+	"go.wasmcloud.dev/runtime-operator/v2/pkg/workloadidentity"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 	runtimev2 "go.wasmcloud.dev/runtime-operator/v2/pkg/rpc/wasmcloud/runtime/v2"
@@ -56,14 +62,49 @@ const (
 	// workloadReplicaSetLegacyAnnotation is an older spelling of
 	// workloadReplicaSetNameAnnotation that the host still reads.
 	workloadReplicaSetLegacyAnnotation = "runtime.wasmcloud.dev/workload-replicaset"
+	workloadKind                       = "Workload"
+	workloadReplicaSetKind             = "WorkloadReplicaSet"
+	workloadDeploymentKind             = "WorkloadDeployment"
+	// hostAcceptsOwnerLabel is set by hosts that read Workload.owner. Older
+	// hosts refuse a start request with a field they do not know.
+	hostAcceptsOwnerLabel = "runtime.wasmcloud.dev/accepts-workload-owner"
+	// hostVerifiesIdentityLeasesLabel is reported from the host's verifier configuration.
+	hostVerifiesIdentityLeasesLabel = "runtime.wasmcloud.dev/verifies-identity-leases"
+	// reasonOwnerChanged refuses a placement whose owner differs from the one
+	// recorded in status.owner.
+	reasonOwnerChanged = "OwnerChanged"
+	// reasonOwnerUnverified holds a placement whose controller cannot be shown
+	// to have made the Workload. It is retried, since a deployment names a new
+	// set only after creating it.
+	reasonOwnerUnverified = "OwnerUnverified"
 )
 
 // WorkloadReconciler reconciles a Workload object
 type WorkloadReconciler struct {
+	// IdentityLeases signs grants from operator-controlled identity policies.
+	IdentityLeases *workloadidentity.Signer
+	APIReader      client.Reader
+	objectSlots    hostSlots
+	busyWaits      busyBackoff
+	statusBatches  *statusBatches
 	client.Client
 	ReadyRequeueInterval time.Duration
-	Bus                  wasmbus.Bus
-	Recorder             events.EventRecorder
+	Concurrency          int
+	CleanupConcurrency   int
+	HostConcurrency      int
+	liveSlots            hostSlots
+	cleanupSlots         hostSlots
+	startSlots           hostSlots
+	liveWake             chan event.GenericEvent
+	cleanupWake          chan event.GenericEvent
+	startWake            chan event.GenericEvent
+	replayWake           chan event.GenericEvent
+	cleanupStalls        stalledHosts
+	// stopLocks serializes a pending stop's replay with a start of the same
+	// workload on the same host, keyed by the record's name.
+	stopLocks hostSlots
+	Bus       wasmbus.Bus
+	Recorder  events.EventRecorder
 	// OperatorNamespace is the namespace every Host CRD lives in. The
 	// scheduler always lists Hosts in this namespace; tenant boundaries
 	// are enforced via the Host.Environment field, not via Host.Namespace.
@@ -73,9 +114,18 @@ type WorkloadReconciler struct {
 	// Spec.Environment). When false, cross-tenant scheduling is rejected
 	// and a Warning Event is recorded on the Workload.
 	AllowSharedHosts bool
+	// PublishedPortRanges lists the real ports each namespace's Workloads
+	// may publish. A namespace it does not list may publish none.
+	PublishedPortRanges PublishedPortRanges
+	// siblingPlacements spreads a ReplicaSet's replicas across hosts.
+	siblingPlacements siblingPlacements
 	// EvictionLimiter paces stopping workloads placed outside the
 	// Environment they may run in. Nil stops them all as they are found.
 	EvictionLimiter *rate.Limiter
+	// RetiredHosts identifies hosts whose Pods are terminating. Their stop
+	// records remain replayable even when their heartbeats cannot register
+	// them for placement again.
+	RetiredHosts *RetiredHosts
 	// stalledHosts, pinnedWaits and startWaits are this process's memory only.
 	// A restart or a new leader starts them empty: each stalled host gets one
 	// fresh stop attempt, each pinned wait still under way is recorded once
@@ -150,9 +200,14 @@ func (s *stalledHosts) answered(hostID string) {
 }
 
 func (s *stalledHosts) stalled(hostID string) bool {
+	return s.remaining(hostID) > 0
+}
+
+// remaining is how long hostID's stall lasts, zero when it is not stalled.
+func (s *stalledHosts) remaining(hostID string) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return time.Now().Before(s.stalls[hostID].until)
+	return max(0, time.Until(s.stalls[hostID].until))
 }
 
 // NewEvictionLimiter allows ten evictions a second, the rate at which a
@@ -183,6 +238,10 @@ func (r *WorkloadReconciler) reconcileHostSelection(ctx context.Context, workloa
 
 	if !workload.Status.AllTrue(runtimev1alpha1.WorkloadConditionConfig) {
 		return condition.ErrStatusUnknown(fmt.Errorf("waiting for config"))
+	}
+
+	if err := r.denyPublishedPort(workload); err != nil {
+		return err
 	}
 
 	condition.ForceStatusUpdate(ctx)
@@ -272,18 +331,131 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 		return nil, err
 	}
 
-	// Shuffle the host list
 	rand.Shuffle(len(hostList.Items), func(i, j int) {
 		hostList.Items[i], hostList.Items[j] = hostList.Items[j], hostList.Items[i]
 	})
+	filter := newHostFilter(r.IdentityLeases, workload.Namespace, &workload.Spec, environmentFilter)
+	lacking := 0
+	var missingFeatures []string
+	candidates := make([]*runtimev1alpha1.Host, 0, len(hostList.Items))
 	for i := range hostList.Items {
 		host := &hostList.Items[i]
-		if isSchedulable(host) {
-			return host, nil
+		fits, missing := filter.fits(host)
+		if len(missing) > 0 {
+			lacking++
+			for _, feature := range missing {
+				if !slices.Contains(missingFeatures, feature) {
+					missingFeatures = append(missingFeatures, feature)
+				}
+			}
+			continue
+		}
+		if fits {
+			candidates = append(candidates, host)
 		}
 	}
+	candidates, clashes, err := r.withoutPublishedPortClashes(ctx, workload, candidates)
+	if err != nil {
+		return nil, err
+	}
+	// The candidates were shuffled. Sorted, the message stays the same from
+	// one pass to the next, so a stuck Workload does not rewrite its
+	// condition, and requeue, on every pass.
+	slices.Sort(clashes)
+	if len(candidates) == 0 {
+		lackingNote := ""
+		if lacking > 0 {
+			lackingNote = fmt.Sprintf("%d matching host(s) do not advertise %s", lacking, strings.Join(missingFeatures, ", "))
+		}
+		// A port clash is reported ahead of missing features: the clashing
+		// hosts are the ones that could take this Workload, and a rollout
+		// reads this reason to free them.
+		if len(clashes) > 0 {
+			if lackingNote != "" {
+				lackingNote = "; " + lackingNote
+			}
+			return nil, condition.ErrWithReason(reasonPublishedPortsInUse, fmt.Errorf(
+				"no suitable host found: every otherwise suitable host already publishes a port this Workload publishes (%s)%s",
+				strings.Join(clashes, "; "), lackingNote))
+		}
+		if lackingNote != "" {
+			return nil, fmt.Errorf("no suitable host found: %s", lackingNote)
+		}
+		return nil, fmt.Errorf("no suitable host found")
+	}
 
-	return nil, fmt.Errorf("no suitable host found")
+	return r.chooseHost(ctx, workload, candidates)
+}
+
+// startSpec prepares a workload for a compatible host after recording its verified owner.
+func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev2.Workload, error) {
+	spec, err := r.materializeWorkload(ctx, workload)
+	if err != nil {
+		return nil, err
+	}
+	if !supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
+		return nil, r.incompatibleHost(ctx, workload, "workload identity capabilities")
+	}
+	if err := r.checkHostFeatures(ctx, workload, host); err != nil {
+		return nil, err
+	}
+	var names ownerAnnotations
+	spec.Owner, names, err = r.placementOwnerForHost(ctx, workload, host)
+	if err != nil {
+		return nil, err
+	}
+	spec.Annotations = annotationsForOwner(workload.Annotations, names)
+	if spec.Identity != nil && r.IdentityLeases != nil {
+		if spec.Owner == nil {
+			return nil, errors.New("signed identity leases require a host that accepts verified workload owners")
+		}
+		spec.Identity, err = r.mintIdentityLease(ctx, workload, spec.Owner)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return spec, nil
+}
+
+// An automatic assignment may already have dispatched a start whose reply was lost.
+// capability names what the host lacks, for the status message.
+func (r *WorkloadReconciler) incompatibleHost(ctx context.Context, workload *runtimev1alpha1.Workload, capability string) error {
+	hostID := workload.Status.HostID
+	if workload.Spec.HostID != "" {
+		return condition.ErrStatusUnknown(fmt.Errorf("pinned host %s does not report the required %s", hostID, capability))
+	}
+	if workload.UID == "" {
+		return fmt.Errorf("cannot clear a placement lacking %s without its workload UID", capability)
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, workloadEvictionStopTimeout)
+	defer cancel()
+	resp, err := NewWashHostClient(r.Bus, hostID).Stop(stopCtx, &runtimev2.WorkloadStopRequest{WorkloadId: string(workload.UID)})
+	if err != nil {
+		return err
+	}
+	if resp.GetWorkloadStatus().GetWorkloadState() != runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND {
+		return condition.ErrStatusUnknown(fmt.Errorf("waiting for workload to finish stopping on host %s, which lacks %s", hostID, capability))
+	}
+	workload.Status.HostID = ""
+	workload.Status.Environment = ""
+	r.startWaits.Delete(workload.UID)
+	r.forgetPlacement(workload)
+	condition.RequireOptimisticLock(ctx)
+	condition.ForceStatusUpdate(ctx)
+	condition.ForceRequeue(ctx)
+	return condition.ErrStatusUnknown(fmt.Errorf("selecting a host with %s after clearing host %s", capability, hostID))
+}
+
+// supportsIdentity is whether host enforces spec's identityRef, if it has one.
+// A host that predates identity drops the field and would start the workload
+// without its approved-digest check. Signed placement also requires verified
+// owner support and a configured lease verifier.
+func supportsIdentity(host *runtimev1alpha1.Host, spec *runtimev1alpha1.WorkloadSpec, signed bool) bool {
+	if spec.IdentityRef == nil {
+		return true
+	}
+	return host != nil && host.Status.WorkloadIdentity && (!signed ||
+		(host.Labels[hostVerifiesIdentityLeasesLabel] == strconv.FormatBool(true) && host.Labels[hostAcceptsOwnerLabel] == strconv.FormatBool(true)))
 }
 
 // denyHost records that host's Environment is outside the one the workload may
@@ -346,15 +518,25 @@ func (r *WorkloadReconciler) evictOutsideEnvironment(ctx context.Context, worklo
 		// spend its timeout to give up on it again.
 		ctrl.LoggerFrom(ctx).Info("dropping a workload from a failed host that did not answer a stop",
 			"hostID", hostID, "workloadID", string(workload.GetUID()))
+		// A failed host can recover still running it: keep the stop pending.
+		if err := r.recordPendingStop(ctx, workload); err != nil {
+			return err
+		}
 	default:
 		answered, err := r.stopOnHost(ctx, workload, workloadEvictionStopTimeout, hostFailed)
-		if err != nil || !answered {
-			r.stalledHosts.failed(hostID)
-		} else {
+		if answered {
 			r.stalledHosts.answered(hostID)
+		} else if stopShowsHostStalled(ctx, err) {
+			r.stalledHosts.failed(hostID)
 		}
 		if err != nil {
 			return err
+		}
+		if !answered {
+			// stopOnHost gave up on a failed host; keep the stop pending.
+			if err := r.recordPendingStop(ctx, workload); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -368,6 +550,7 @@ func (r *WorkloadReconciler) evictOutsideEnvironment(ctx context.Context, worklo
 	workload.Status.HostID = ""
 	workload.Status.WorkloadID = ""
 	workload.Status.Environment = ""
+	r.forgetPlacement(workload)
 	// The loop stops at this condition's change, so the ones after it would
 	// otherwise still say the workload is placed, synced and ready.
 	for _, ct := range []condition.ConditionType{
@@ -380,6 +563,26 @@ func (r *WorkloadReconciler) evictOutsideEnvironment(ctx context.Context, worklo
 	condition.ForceStatusUpdate(ctx)
 	condition.RequireOptimisticLock(ctx)
 	return condition.ErrStatusUnknown(reason)
+}
+
+// denyPublishedPort refuses to place a Workload that publishes a port outside
+// the ranges the operator allows its namespace, so a tenant cannot take a
+// port another tenant serves on.
+func (r *WorkloadReconciler) denyPublishedPort(workload *runtimev1alpha1.Workload) error {
+	port, denied := r.PublishedPortRanges.disallowed(workload.Namespace, &workload.Spec)
+	if !denied {
+		return nil
+	}
+	allowed := r.PublishedPortRanges.describe(workload.Namespace)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(workload, nil, corev1.EventTypeWarning,
+			string(reasonPublishedPortNotAllowed), "Reject",
+			"Port %d is outside the published ports namespace %q may use (%s)",
+			port, workload.Namespace, allowed)
+	}
+	return condition.ErrWithReason(reasonPublishedPortNotAllowed, fmt.Errorf(
+		"port %d is outside the published ports namespace %q may use (%s); the operator's publishedPortRanges grants them",
+		port, workload.Namespace, allowed))
 }
 
 // denyEnvironment records that the workload's own spec.environment is refused,
@@ -421,6 +624,96 @@ func hostEnvironmentFilter(allowSharedHosts bool, namespace string, spec *runtim
 		return namespace, nil
 	}
 	return "", nil
+}
+
+// hostFilter is the test host selection applies to every host it lists for
+// a Workload, apart from published ports other Workloads hold. A rollout
+// uses the same test before it frees a host for a new revision.
+type hostFilter struct {
+	spec        *runtimev1alpha1.WorkloadSpec
+	selector    labels.Selector
+	environment string
+	features    []string
+	signed      bool
+}
+
+// newHostFilter is the filter for a Workload with spec in namespace that may
+// be placed in environment ("" for any), under leases (nil when the
+// operator signs none).
+func newHostFilter(leases *workloadidentity.Signer, namespace string, spec *runtimev1alpha1.WorkloadSpec, environment string) hostFilter {
+	return hostFilter{
+		spec:        spec,
+		selector:    labels.SelectorFromSet(spec.HostSelector),
+		environment: environment,
+		features:    requiredHostFeatures(leases, namespace, spec),
+		signed:      leases != nil,
+	}
+}
+
+// fits reports whether host can take the Workload, and the features it
+// lacks when that is the only reason it cannot.
+func (f hostFilter) fits(host *runtimev1alpha1.Host) (bool, []string) {
+	if !isSchedulable(host) || !supportsIdentity(host, f.spec, f.signed) ||
+		!f.selector.Matches(labels.Set(host.Labels)) ||
+		(f.environment != "" && host.Environment != f.environment) {
+		return false, nil
+	}
+	if missing := missingHostFeatures(host, f.features); len(missing) > 0 {
+		return false, missing
+	}
+	return true, nil
+}
+
+// requiredHostFeatures lists the host features a start request for spec in
+// namespace uses, which a host that does not advertise them would ignore or
+// refuse. leases is nil when the operator signs none.
+func requiredHostFeatures(leases *workloadidentity.Signer, namespace string, spec *runtimev1alpha1.WorkloadSpec) []string {
+	var features []string
+	if len(spec.PluginSecretFrom) > 0 {
+		features = append(features, runtimev1alpha1.HostFeaturePluginSecretRefs)
+	}
+	if spec.IdentityRef != nil && leases.LimitsPeerTrustDomains(namespace, spec.IdentityRef.Name) {
+		features = append(features, runtimev1alpha1.HostFeatureIdentityPeerTrustDomains)
+	}
+	if spec.Service != nil && len(spec.Service.Ports) > 0 {
+		features = append(features, runtimev1alpha1.HostFeatureServicePorts)
+	}
+	return features
+}
+
+// missingHostFeatures returns the features host does not advertise.
+func missingHostFeatures(host *runtimev1alpha1.Host, features []string) []string {
+	var missing []string
+	for _, feature := range features {
+		if !host.HasFeature(feature) {
+			missing = append(missing, feature)
+		}
+	}
+	return missing
+}
+
+// pluginSecretRefs carries a Workload's PluginSecretFrom onto the wire as
+// names only: the host authorizes and resolves them.
+func pluginSecretRefs(secretFrom []runtimev1alpha1.PluginSecretReference) ([]*runtimev2.PluginSecretRef, error) {
+	if len(secretFrom) == 0 {
+		return nil, nil
+	}
+	refs := make([]*runtimev2.PluginSecretRef, 0, len(secretFrom))
+	for _, from := range secretFrom {
+		ref := &runtimev2.PluginSecretRef{Name: from.Name}
+		if len(from.Keys) > 0 {
+			ref.Keys = make(map[string]string, len(from.Keys))
+		}
+		for _, key := range from.Keys {
+			configKey := key.ConfigKey()
+			if _, dup := ref.Keys[configKey]; dup {
+				return nil, fmt.Errorf("pluginSecretFrom %q delivers secret key %q twice", from.Name, configKey)
+			}
+			ref.Keys[configKey] = key.Key
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
 }
 
 // isSchedulable reports whether new workloads may be placed on host. A Host
@@ -485,6 +778,17 @@ func (r *WorkloadReconciler) workloadsForHost(ctx context.Context, obj client.Ob
 		if err != nil || (filter != "" && filter != host.Environment) {
 			continue
 		}
+		// Placement would refuse this host for an identity workload.
+		if !supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
+			continue
+		}
+		// Host selection would also skip a host lacking a feature the Workload
+		// uses. A Workload already assigned to this host is still woken, so
+		// placement can give the host up.
+		if workload.Status.HostID == "" &&
+			len(missingHostFeatures(host, requiredHostFeatures(r.IdentityLeases, workload.Namespace, &workload.Spec))) > 0 {
+			continue
+		}
 		requests = append(requests, reconcile.Request{
 			NamespacedName: types.NamespacedName{Namespace: workload.Namespace, Name: workload.Name},
 		})
@@ -539,6 +843,31 @@ func (r *WorkloadReconciler) lookupHostByID(ctx context.Context, hostID string) 
 		return nil, nil
 	}
 	return &hosts.Items[0], nil
+}
+
+// translateServicePorts converts spec-level service ports onto the wire.
+//
+// Protocol defaults to TCP when unset, as the runtime does. An absent Publish
+// stays 0, which the runtime reads as "declared but not published": proto3 has
+// no optional scalar to say absent.
+func translateServicePorts(ports []runtimev1alpha1.ServicePort) []*runtimev2.Port {
+	if len(ports) == 0 {
+		return nil
+	}
+	out := make([]*runtimev2.Port, 0, len(ports))
+	for _, p := range ports {
+		protocol := p.Protocol
+		if protocol == "" {
+			protocol = "TCP"
+		}
+		out = append(out, &runtimev2.Port{
+			Name:     p.Name,
+			Port:     uint32(p.Port),
+			Protocol: protocol,
+			Publish:  uint32(p.Publish),
+		})
+	}
+	return out
 }
 
 // materializeLocalResources converts a spec-level LocalResources into the
@@ -610,6 +939,41 @@ func injectServiceDNSAliases(hostInterfaces []*runtimev2.WitInterface, svcName, 
 	}
 }
 
+// releaseChosenHost sends a Workload back to host selection, unless it is
+// pinned. The optimistic lock keeps a stale read from undoing a later choice.
+func (r *WorkloadReconciler) releaseChosenHost(ctx context.Context, workload *runtimev1alpha1.Workload) {
+	if workload.Spec.HostID != "" {
+		return
+	}
+	workload.Status.HostID = ""
+	workload.Status.Environment = ""
+	r.forgetPlacement(workload)
+	condition.ForceStatusUpdate(ctx)
+	condition.RequireOptimisticLock(ctx)
+}
+
+// checkHostFeatures refuses a host that does not act on a feature the
+// Workload's start request uses, since it would start the Workload without
+// it. A pinned host not registered yet is waited for; a chosen host is
+// stopped and given up so another can be selected.
+func (r *WorkloadReconciler) checkHostFeatures(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) error {
+	features := requiredHostFeatures(r.IdentityLeases, workload.Namespace, &workload.Spec)
+	if len(features) == 0 {
+		return nil
+	}
+	if host == nil {
+		return condition.ErrStatusUnknown(fmt.Errorf("waiting for pinned host %s to report its features", workload.Status.HostID))
+	}
+	missing := missingHostFeatures(host, features)
+	if len(missing) == 0 {
+		return nil
+	}
+	if workload.Spec.HostID == "" {
+		return r.incompatibleHost(ctx, workload, "host features "+strings.Join(missing, ", "))
+	}
+	return fmt.Errorf("host %s does not advertise %s, which this Workload uses", host.HostID, strings.Join(missing, ", "))
+}
+
 func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *runtimev1alpha1.Workload) error {
 	if workload.Status.HostID == "" {
 		return condition.ErrStatusUnknown(fmt.Errorf("waiting for Host Selection"))
@@ -617,6 +981,18 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	// don't replace
 	if workload.Status.WorkloadID != "" {
 		return nil
+	}
+	// Host selection can finish during a live pass. Only the start controller
+	// may send the RPC; its watch sees the persisted assignment afterward.
+	if r.startWake != nil && ctx.Value(startWorkerKey{}) != true {
+		return condition.ErrStatusUnknown(fmt.Errorf("waiting to start on host %s", workload.Status.HostID))
+	}
+
+	// The cache can advance between budget admission and this pipeline's
+	// read. A reassignment needs its own host's slot before any start is sent.
+	if hostID, ok := ctx.Value(startBudgetKey{}).(string); ok && hostID != workload.Status.HostID {
+		condition.ForceRequeue(ctx)
+		return condition.ErrStatusUnknown(fmt.Errorf("host assignment changed after start admission; retrying"))
 	}
 
 	// The host may have gone, or started deleting, after it was chosen. Its
@@ -629,12 +1005,7 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	goingAway := host != nil && !host.DeletionTimestamp.IsZero()
 	if goingAway || (host == nil && workload.Spec.HostID == "") {
 		hostID := workload.Status.HostID
-		if workload.Spec.HostID == "" {
-			workload.Status.HostID = ""
-			workload.Status.Environment = ""
-			condition.ForceStatusUpdate(ctx)
-			condition.RequireOptimisticLock(ctx)
-		}
+		r.releaseChosenHost(ctx, workload)
 		return condition.ErrStatusUnknown(fmt.Errorf("host %s is gone or being deleted", hostID))
 	}
 	if wait, ok := r.startWaits.Load(workload.UID); ok && wait.(startWait).holds(workload) {
@@ -642,11 +1013,36 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 		return condition.ErrNoop()
 	}
 
-	spec, err := r.materializeWorkload(ctx, workload)
-	if err != nil {
+	// Cleanup may have completed while a stale live object was still cached.
+	// Owner references and annotations can also change without a generation bump.
+	// Check durable intent immediately before dispatching a new start. The
+	// shared object budget keeps finalization from overlapping this operation.
+	if r.APIReader != nil {
+		current := &runtimev1alpha1.Workload{}
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(workload), current); err != nil {
+			return err
+		}
+		if current.UID != workload.UID || !current.DeletionTimestamp.IsZero() ||
+			current.ResourceVersion != workload.ResourceVersion || current.Status.HostID != workload.Status.HostID ||
+			current.Status.WorkloadID != workload.Status.WorkloadID {
+			return condition.ErrStatusUnknown(fmt.Errorf("workload changed before start; retrying"))
+		}
+	}
+	// Reusing this host/UID must wait for its old stop to be confirmed.
+	// Serialization also keeps a delayed replay from overlapping the start.
+	releaseStopLock, ok := r.stopLocks.acquire(pendingStopName(workload.Status.HostID, string(workload.UID)), 1)
+	if !ok {
+		condition.ForceRequeue(ctx)
+		return condition.ErrStatusUnknown(fmt.Errorf("a pending stop for this workload is being replayed on host %s; retrying", workload.Status.HostID))
+	}
+	defer releaseStopLock()
+	if err := r.waitForPendingStop(ctx, workload); err != nil {
 		return err
 	}
-	spec.Annotations, err = r.replicaAnnotations(ctx, workload)
+	if err := r.releaseHostOnPublishedPortClash(ctx, workload, host); err != nil {
+		return err
+	}
+	spec, err := r.startSpec(ctx, workload, host)
 	if err != nil {
 		return err
 	}
@@ -672,11 +1068,50 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 		}
 		return err
 	}
+	if err := r.acknowledgeStartedIdentityLease(ctx, workload, workloadID, spec.Identity, resp.GetWorkloadStatus()); err != nil {
+		return err
+	}
 	r.startWaits.Delete(workload.UID)
 
 	workload.Status.WorkloadID = workloadID
 	condition.ForceStatusUpdate(ctx)
 	return condition.ErrSkipReconciliation()
+}
+
+// placementOwnerForHost records the verified owner before the first start and
+// returns its wire representation (for hosts that advertise support) along
+// with the controller names needed for replica grouping annotations.
+func (r *WorkloadReconciler) placementOwnerForHost(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev2.WorkloadOwner, ownerAnnotations, error) {
+	owner, names, err := r.workloadOwner(ctx, workload, host)
+	if errors.Is(err, errOwnerUnverified) {
+		if !errors.Is(err, errSetNotRecorded) {
+			r.warn(workload, reasonOwnerUnverified, err)
+		}
+		return nil, ownerAnnotations{}, condition.ErrWithReason(reasonOwnerUnverified, err)
+	} else if err != nil {
+		return nil, ownerAnnotations{}, err
+	}
+	// Only the object read by this name holds it, so a new UID means the old
+	// owner is gone and its replacement adopted this Workload.
+	if placed := workload.Status.Owner; placed != nil && (placed.Kind != owner.Kind || placed.Name != owner.Name) {
+		err := fmt.Errorf("this workload is owned by %s %s, but it was first placed for %s %s; recreate the Workload to run it for its new owner",
+			owner.Kind, owner.Name, placed.Kind, placed.Name)
+		r.warn(workload, reasonOwnerChanged, err)
+		return nil, ownerAnnotations{}, condition.ErrWithReason(reasonOwnerChanged, err)
+	}
+	// Recorded before any host is asked, so what the host consults during
+	// the start, such as an identity issuer, reads the owner it was sent.
+	if placed := workload.Status.Owner; placed == nil || *placed != *owner {
+		workload.Status.Owner = owner
+		condition.ForceStatusUpdate(ctx)
+		condition.RequireOptimisticLock(ctx)
+		condition.ForceRequeue(ctx)
+		return nil, ownerAnnotations{}, condition.ErrNoop()
+	}
+	if host == nil || host.Labels[hostAcceptsOwnerLabel] != "true" {
+		return nil, names, nil
+	}
+	return &runtimev2.WorkloadOwner{Kind: owner.Kind, Name: owner.Name, Uid: string(owner.UID)}, names, nil
 }
 
 // placedID is the id under which host's answer to a start places the workload.
@@ -750,24 +1185,59 @@ func heldState(ctx context.Context, host *WashHostClient, workloadID string) (ru
 	return status.GetWorkloadState(), nil
 }
 
+// checkVolumeMounts refuses a mount that names no volume in the spec. The host
+// would start the component without it, logging only a warning. Admission
+// cannot check this within its cost budget, so the operator does, before a
+// host is chosen.
+func checkVolumeMounts(spec *runtimev1alpha1.WorkloadSpec) error {
+	defined := make(map[string]bool, len(spec.Volumes))
+	for _, v := range spec.Volumes {
+		defined[v.Name] = true
+	}
+	check := func(owner string, resources *runtimev1alpha1.LocalResources) error {
+		if resources == nil {
+			return nil
+		}
+		for _, m := range resources.VolumeMounts {
+			if !defined[m.Name] {
+				return fmt.Errorf("%s mounts volume %q, which is not defined in volumes", owner, m.Name)
+			}
+		}
+		return nil
+	}
+	for _, c := range spec.Components {
+		if err := check(fmt.Sprintf("component %q", c.Name), c.LocalResources); err != nil {
+			return err
+		}
+	}
+	if spec.Service != nil {
+		return check("service", spec.Service.LocalResources)
+	}
+	return nil
+}
+
 // materializeWorkload is the Workload as the host is sent it, without its
 // annotations: every ConfigMap, Secret and registry credential it names, read
 // from its namespace.
 func (r *WorkloadReconciler) materializeWorkload(ctx context.Context, workload *runtimev1alpha1.Workload) (*runtimev2.Workload, error) {
+	if err := checkVolumeMounts(&workload.Spec); err != nil {
+		return nil, err
+	}
 	volumes := make([]*runtimev2.Volume, 0, len(workload.Spec.Volumes))
 	for _, v := range workload.Spec.Volumes {
 		vol := &runtimev2.Volume{
 			Name: v.Name,
 		}
-		switch {
-		case v.EphemeralVolume != nil:
-			vol.VolumeType = &runtimev2.Volume_EmptyDir{}
-		case v.HostPathVolume != nil:
+		// Admission allows at most one type. A volume with none is an
+		// emptyDir, said here rather than left to the host's default.
+		if v.HostPathVolume != nil {
 			vol.VolumeType = &runtimev2.Volume_HostPath{
 				HostPath: &runtimev2.HostPathVolume{
 					LocalPath: v.HostPathVolume.Path,
 				},
 			}
+		} else {
+			vol.VolumeType = &runtimev2.Volume_EmptyDir{EmptyDir: &runtimev2.EmptyDirVolume{}}
 		}
 
 		volumes = append(volumes, vol)
@@ -845,25 +1315,50 @@ func (r *WorkloadReconciler) materializeWorkload(ctx context.Context, workload *
 			ImagePullPolicy: translatePullPolicy(s.ImagePullPolicy),
 			LocalResources:  localResources,
 			MaxRestarts:     uint64(s.MaxRestarts),
+			Ports:           translateServicePorts(s.Ports),
 		}
 	}
 
+	var identity *runtimev2.WorkloadIdentity
+	if ref := workload.Spec.IdentityRef; ref != nil {
+		// Refused rather than started without an identity, for objects
+		// admitted before the CRD required a name.
+		if ref.Name == "" {
+			return nil, errors.New("identityRef must name a WorkloadIdentity")
+		}
+		identity = &runtimev2.WorkloadIdentity{IdentityRef: ref.Name}
+	}
+
+	secretRefs, err := pluginSecretRefs(workload.Spec.PluginSecretFrom)
+	if err != nil {
+		return nil, err
+	}
+
 	return &runtimev2.Workload{
-		Namespace: workload.Namespace,
-		Name:      workload.Name,
-		WitWorld:  witWorld,
-		Volumes:   volumes,
-		Service:   service,
+		Namespace:     workload.Namespace,
+		Name:          workload.Name,
+		WitWorld:      witWorld,
+		Volumes:       volumes,
+		Service:       service,
+		Identity:      identity,
+		PluginSecrets: secretRefs,
 	}, nil
 }
 
-// replicaAnnotations is workload's annotations for the host, with the names of
-// its WorkloadReplicaSet and WorkloadDeployment taken from its controlling
-// owners rather than from anything written on it. The host groups replicas,
-// and matches plugin secret grants, by those names.
-func (r *WorkloadReconciler) replicaAnnotations(ctx context.Context, workload *runtimev1alpha1.Workload) (map[string]string, error) {
-	annotations := make(map[string]string, len(workload.Annotations)+2)
-	for k, v := range workload.Annotations {
+type ownerAnnotations struct {
+	daemonSet  string
+	replicaSet string
+	deployment string
+}
+
+// annotationsForOwner copies workload's annotations for the host, replacing
+// any controller grouping annotations with the verified names from owners.
+// The host groups replicas, and matches plugin secret grants written by name,
+// by those names. Grants that name an owner's kind match the owner sent
+// alongside instead.
+func annotationsForOwner(source map[string]string, owners ownerAnnotations) map[string]string {
+	annotations := make(map[string]string, len(source)+2)
+	for k, v := range source {
 		switch k {
 		case workloadDeploymentNameAnnotation, workloadDaemonSetNameAnnotation,
 			workloadReplicaSetNameAnnotation, workloadReplicaSetLegacyAnnotation:
@@ -871,37 +1366,138 @@ func (r *WorkloadReconciler) replicaAnnotations(ctx context.Context, workload *r
 		}
 		annotations[k] = v
 	}
-
-	owner := metav1.GetControllerOf(workload)
-	if owner == nil || owner.APIVersion != runtimev1alpha1.GroupVersion.String() {
-		return annotations, nil
+	if owners.daemonSet != "" {
+		annotations[workloadDaemonSetNameAnnotation] = owners.daemonSet
 	}
-	key := client.ObjectKey{Namespace: workload.Namespace, Name: owner.Name}
-	switch owner.Kind {
+	if owners.replicaSet != "" {
+		annotations[workloadReplicaSetNameAnnotation] = owners.replicaSet
+	}
+	if owners.deployment != "" {
+		annotations[workloadDeploymentNameAnnotation] = owners.deployment
+	}
+	return annotations
+}
+
+var errOwnerUnverified = errors.New("owner unverified")
+
+// errSetNotRecorded is a set its deployment has not recorded yet, as while a
+// rollout's status write lands. It holds placement without a warning.
+var errSetNotRecorded = errors.New("set not recorded")
+
+// inThisAPI reports whether ref names an object of this API group, at any
+// version.
+func inThisAPI(ref *metav1.OwnerReference) bool {
+	if ref == nil {
+		return false
+	}
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
+	return err == nil && gv.Group == runtimev1alpha1.GroupVersion.Group
+}
+
+func unverified(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{errOwnerUnverified}, args...)...)
+}
+
+// workloadOwner is what grants name workload by: its controller, read back by
+// UID, whose current template workload's spec must be, or workload itself.
+// A set stands for its deployment only while the deployment records it. A
+// failed check wraps errOwnerUnverified; any other error is a failed read.
+func (r *WorkloadReconciler) workloadOwner(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev1alpha1.WorkloadOwner, ownerAnnotations, error) {
+	ref := metav1.GetControllerOf(workload)
+	if !inThisAPI(ref) {
+		return &runtimev1alpha1.WorkloadOwner{Kind: workloadKind, Name: workload.Name, UID: workload.UID}, ownerAnnotations{}, nil
+	}
+	// Placement authorizes grants from the current controller chain.
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	key := client.ObjectKey{Namespace: workload.Namespace, Name: ref.Name}
+	gone := func(err error) error {
+		return cmp.Or(err, unverified("%s %s, which controls this Workload, is gone or was replaced", ref.Kind, ref.Name))
+	}
+	switch ref.Kind {
 	case workloadDaemonSetKind:
 		var daemonSet runtimev1alpha1.WorkloadDaemonSet
-		if found, err := r.getOwner(ctx, key, owner, &daemonSet); !found {
-			return annotations, err
+		if found, err := getOwner(ctx, reader, key, ref, &daemonSet); !found {
+			return nil, ownerAnnotations{}, gone(err)
 		}
-		annotations[workloadDaemonSetNameAnnotation] = daemonSet.Name
-	case "WorkloadReplicaSet":
+		template := daemonSet.Spec.Template.DeepCopy()
+		if err := resolveDaemonSetTemplate(ctx, reader, &daemonSet, template); err != nil {
+			return nil, ownerAnnotations{}, err
+		}
+		want := template.Spec.DeepCopy()
+		want.HostID = workload.Spec.HostID
+		if workload.Annotations[workloadDaemonSetGenerationAnnotation] != template.Hash() || !apiequality.Semantic.DeepEqual(workload.Spec, *want) {
+			return nil, ownerAnnotations{}, unverified("this Workload is not what WorkloadDaemonSet %s makes from its current template", daemonSet.Name)
+		}
+		// hostId is the one field an instance chooses for itself.
+		if host != nil {
+			current := &runtimev1alpha1.Host{}
+			if err := reader.Get(ctx, client.ObjectKeyFromObject(host), current); err != nil {
+				if apierrors.IsNotFound(err) {
+					return nil, ownerAnnotations{}, condition.ErrStatusUnknown(fmt.Errorf("host %s is gone or being deleted", workload.Status.HostID))
+				}
+				return nil, ownerAnnotations{}, err
+			}
+			if !current.DeletionTimestamp.IsZero() {
+				return nil, ownerAnnotations{}, condition.ErrStatusUnknown(fmt.Errorf("host %s is gone or being deleted", workload.Status.HostID))
+			}
+			host = current
+		}
+		if host == nil || host.HostID != workload.Spec.HostID || host.HostID != workload.Status.HostID ||
+			!labels.SelectorFromSet(template.Spec.HostSelector).Matches(labels.Set(host.Labels)) {
+			return nil, ownerAnnotations{}, unverified("host %s is not one WorkloadDaemonSet %s selects", workload.Spec.HostID, daemonSet.Name)
+		}
+		return &runtimev1alpha1.WorkloadOwner{Kind: workloadDaemonSetKind, Name: daemonSet.Name, UID: daemonSet.UID},
+			ownerAnnotations{daemonSet: daemonSet.Name}, nil
+	case workloadReplicaSetKind:
 		var replicaSet runtimev1alpha1.WorkloadReplicaSet
-		if found, err := r.getOwner(ctx, key, owner, &replicaSet); !found {
-			return annotations, err
+		if found, err := getOwner(ctx, reader, key, ref, &replicaSet); !found {
+			return nil, ownerAnnotations{}, gone(err)
 		}
-		annotations[workloadReplicaSetNameAnnotation] = replicaSet.Name
-		deployment := metav1.GetControllerOf(&replicaSet)
-		if deployment != nil && deployment.APIVersion == runtimev1alpha1.GroupVersion.String() && deployment.Kind == "WorkloadDeployment" {
-			annotations[workloadDeploymentNameAnnotation] = deployment.Name
+		if workload.Annotations[workloadReplicaSetGenerationAnnotation] != replicaSet.Spec.Template.Hash() ||
+			!apiequality.Semantic.DeepEqual(workload.Spec, replicaSet.Spec.Template.Spec) {
+			return nil, ownerAnnotations{}, unverified("this Workload is not what WorkloadReplicaSet %s makes from its template", replicaSet.Name)
 		}
+		deploymentRef := metav1.GetControllerOf(&replicaSet)
+		if !inThisAPI(deploymentRef) || deploymentRef.Kind != workloadDeploymentKind {
+			return &runtimev1alpha1.WorkloadOwner{Kind: workloadReplicaSetKind, Name: replicaSet.Name, UID: replicaSet.UID},
+				ownerAnnotations{replicaSet: replicaSet.Name}, nil
+		}
+		var deployment runtimev1alpha1.WorkloadDeployment
+		key.Name = deploymentRef.Name
+		if found, err := getOwner(ctx, reader, key, deploymentRef, &deployment); !found {
+			return nil, ownerAnnotations{}, cmp.Or(err, unverified("WorkloadDeployment %s, which controls WorkloadReplicaSet %s, is gone or was replaced", deploymentRef.Name, replicaSet.Name))
+		}
+		for _, set := range []*runtimev1alpha1.WorkloadReplicaSetReference{deployment.Status.CurrentReplicaSet, deployment.Status.PreviousReplicaSet} {
+			if set == nil || set.Name != replicaSet.Name {
+				continue
+			}
+			if set.UID != replicaSet.UID || set.TemplateDigest != replicaSet.Spec.Template.Digest() {
+				return nil, ownerAnnotations{}, unverified("WorkloadReplicaSet %s is not the set WorkloadDeployment %s recorded under that name, or its template changed since", replicaSet.Name, deployment.Name)
+			}
+			return &runtimev1alpha1.WorkloadOwner{Kind: workloadDeploymentKind, Name: deployment.Name, UID: deployment.UID},
+				ownerAnnotations{replicaSet: replicaSet.Name, deployment: deployment.Name}, nil
+		}
+		// %.0w wraps errSetNotRecorded without printing it.
+		return nil, ownerAnnotations{}, fmt.Errorf("%w: %.0wWorkloadDeployment %s does not name WorkloadReplicaSet %s as its current or previous set",
+			errOwnerUnverified, errSetNotRecorded, deployment.Name, replicaSet.Name)
+	default:
+		return &runtimev1alpha1.WorkloadOwner{Kind: workloadKind, Name: workload.Name, UID: workload.UID}, ownerAnnotations{}, nil
 	}
-	return annotations, nil
+}
+
+func (r *WorkloadReconciler) warn(workload *runtimev1alpha1.Workload, reason string, err error) {
+	if r.Recorder != nil {
+		r.Recorder.Eventf(workload, nil, corev1.EventTypeWarning, reason, "Place", "%s", err.Error())
+	}
 }
 
 // getOwner reads the object owner names into obj. It reports false, with no
 // error, when the object is gone or has been replaced under the same name.
-func (r *WorkloadReconciler) getOwner(ctx context.Context, key client.ObjectKey, owner *metav1.OwnerReference, obj client.Object) (bool, error) {
-	err := r.Get(ctx, key, obj)
+func getOwner(ctx context.Context, reader client.Reader, key client.ObjectKey, owner *metav1.OwnerReference, obj client.Object) (bool, error) {
+	err := reader.Get(ctx, key, obj)
 	switch {
 	case apierrors.IsNotFound(err):
 		return false, nil
@@ -929,21 +1525,28 @@ func (r *WorkloadReconciler) reconcileSync(ctx context.Context, workload *runtim
 		return fmt.Errorf("host %s is being deleted", workload.Status.HostID)
 	}
 
-	client := NewWashHostClient(r.Bus, workload.Status.HostID)
-	req := &runtimev2.WorkloadStatusRequest{
-		WorkloadId: workload.Status.WorkloadID,
+	var status *runtimev2.WorkloadStatus
+	if r.statusBatches != nil {
+		if status, err = r.statusBatches.status(ctx, r, workload); err != nil {
+			return err
+		}
+	}
+	if status == nil {
+		queryCtx, cancel := context.WithTimeout(ctx, workloadStatusTimeout)
+		defer cancel()
+		resp, err := NewWashHostClient(r.Bus, workload.Status.HostID).Status(queryCtx,
+			&runtimev2.WorkloadStatusRequest{WorkloadId: workload.Status.WorkloadID})
+		if err != nil {
+			return err
+		}
+		status = resp.GetWorkloadStatus()
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, workloadStatusTimeout)
-	defer cancel()
-
-	resp, err := client.Status(ctx, req)
-	if err != nil {
-		return err
-	}
-	status := resp.GetWorkloadStatus()
 	if state := status.GetWorkloadState(); state == runtimev2.WorkloadState_WORKLOAD_STATE_RUNNING ||
 		state == runtimev2.WorkloadState_WORKLOAD_STATE_COMPLETED {
+		if state == runtimev2.WorkloadState_WORKLOAD_STATE_RUNNING {
+			return r.renewIdentityLease(ctx, workload)
+		}
 		return nil
 	}
 
@@ -970,6 +1573,7 @@ func (r *WorkloadReconciler) reconcileReady(_ context.Context, workload *runtime
 func (r *WorkloadReconciler) finalize(ctx context.Context, workload *runtimev1alpha1.Workload) error {
 	r.pinnedWaits.Delete(workload.UID)
 	r.startWaits.Delete(workload.UID)
+	r.forgetPlacement(workload)
 	// Don't gate on Placement: it is recorded only after the start returns, so a
 	// Workload deleted mid-start would skip the stop and stay running on the host.
 	// HostID is set before any start is sent.
@@ -977,10 +1581,42 @@ func (r *WorkloadReconciler) finalize(ctx context.Context, workload *runtimev1al
 		// nothing to do, no start was ever sent
 		return nil
 	}
+	// A failed stop has already established that this host is unreachable.
+	// withHostBudget, the only way cleanup reaches here, applies the give-up
+	// policy the stop below would (hostUnavailable) without paying that
+	// timeout once for every remaining replica. Persist each unconfirmed stop
+	// before allowing the Workload to disappear.
+	if dropped, _ := ctx.Value(stalledVerdictKey{}).(bool); dropped {
+		return r.recordPendingStop(ctx, workload)
+	}
 	// Deletion gives up sooner than eviction, on any host not heartbeating:
 	// waiting for its Host to be reaped could block the deletion for good.
-	_, err := r.stopOnHost(ctx, workload, workloadStopTimeout, hostUnavailable)
+	answered, err := r.stopOnHost(ctx, workload, workloadStopTimeout, hostUnavailable)
+	if answered {
+		r.cleanupStalls.answered(workload.Status.HostID)
+	} else if stopShowsHostStalled(ctx, err) {
+		r.cleanupStalls.failed(workload.Status.HostID)
+	}
+	if !answered && err == nil {
+		return r.recordPendingStop(ctx, workload)
+	}
 	return err
+}
+
+// stalledCleanupGivesUp reports whether a deletion on a stalled host can be
+// dropped without another stop: the same hostUnavailable policy finalize's
+// stop applies after its timeout. Callers check cleanupStalls first.
+func (r *WorkloadReconciler) stalledCleanupGivesUp(ctx context.Context, workload *runtimev1alpha1.Workload) (bool, error) {
+	host, err := r.lookupHostByID(ctx, workload.Status.HostID)
+	if err != nil {
+		return false, err
+	}
+	if !hostUnavailable(host) {
+		return false, nil
+	}
+	ctrl.LoggerFrom(ctx).Info("dropping workload on a stalled, unavailable host without another stop",
+		"hostID", workload.Status.HostID, "workloadID", string(workload.GetUID()))
+	return true, nil
 }
 
 // hostUnavailable reports whether host is gone or not heartbeating.
@@ -994,9 +1630,27 @@ func hostFailed(host *runtimev1alpha1.Host) bool {
 	return host == nil || host.Status.GetCondition(condition.TypeReady).Status == condition.ConditionFalse
 }
 
-// stopOnHost stops the workload on the host it was placed on. A stop that
-// fails is returned for a retry unless giveUp says the host is past waiting
-// for; answered is false when it gave up on the host that way.
+// hostLookupError marks a stopOnHost failure to read the Host after a failed
+// stop, which says nothing about the host itself.
+type hostLookupError struct{ err error }
+
+func (e hostLookupError) Error() string { return "look up host after a failed stop: " + e.err.Error() }
+func (e hostLookupError) Unwrap() error { return e.err }
+
+// stopShowsHostStalled reports whether a stopOnHost call that did not get an
+// answer counts against the host. A cancelled reconcile or a failed Host
+// lookup does not: neither is evidence the host stopped answering.
+func stopShowsHostStalled(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var lookup hostLookupError
+	return !errors.As(err, &lookup)
+}
+
+// stopOnHost stops the workload on the host it was placed on. A transport
+// failure retries unless giveUp says the host is past waiting for. Explicit
+// rejections always retry and count as answers rather than host stalls.
 func (r *WorkloadReconciler) stopOnHost(ctx context.Context, workload *runtimev1alpha1.Workload, timeout time.Duration, giveUp func(*runtimev1alpha1.Host) bool) (answered bool, err error) {
 	workloadID := string(workload.GetUID())
 
@@ -1008,13 +1662,16 @@ func (r *WorkloadReconciler) stopOnHost(ctx context.Context, workload *runtimev1
 	stopCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if _, err = client.Stop(stopCtx, req); err == nil {
-		return true, nil
+	response, err := client.Stop(stopCtx, req)
+	if response != nil {
+		// An explicit rejection is an answer, so it must retain the finalizer
+		// for retry without suppressing the rest of this host's stop calls.
+		return true, err
 	}
 	// A host that may be running the workload is asked again.
 	host, lookupErr := r.lookupHostByID(ctx, workload.Status.HostID)
 	if lookupErr != nil {
-		return false, lookupErr
+		return false, hostLookupError{lookupErr}
 	}
 	if !giveUp(host) {
 		return false, fmt.Errorf("stop workload on host %s: %w", workload.Status.HostID, err)
@@ -1029,8 +1686,25 @@ func (r *WorkloadReconciler) stopOnHost(ctx context.Context, workload *runtimev1
 // the behavior.
 func (r *WorkloadReconciler) newReconciler() *condition.ConditionedReconciler[*runtimev1alpha1.Workload] {
 	reconciler := condition.NewConditionedReconciler(r.Client, r.Scheme(), &runtimev1alpha1.Workload{}, workloadReconcileInterval)
-	reconciler.ReadyRequeueInterval(r.ReadyRequeueInterval)
+	reconciler.ReadyRequeueIntervalFor(func(workload *runtimev1alpha1.Workload) time.Duration {
+		if r.IdentityLeases != nil && workload.Spec.IdentityRef != nil {
+			return min(r.ReadyRequeueInterval, workloadidentity.RenewInterval)
+		}
+		return r.ReadyRequeueInterval
+	})
 	reconciler.OptimisticStatusWrites()
+	if r.IdentityLeases != nil {
+		reader := client.Reader(r.Client)
+		if r.APIReader != nil {
+			reader = r.APIReader
+		}
+		// A sequence reservation advances status during this pass. Rebase
+		// only onto that exact write; any concurrent change still requeues.
+		reconciler.RetryStatusConflicts(reader, func(fresh, desired *runtimev1alpha1.Workload) bool {
+			return fresh.ResourceVersion == desired.ResourceVersion
+		})
+	}
+	reconciler.BatchStatusUpdates()
 	reconciler.SetFinalizer(workloadFinalizerName, r.finalize)
 	reconciler.SetCondition(runtimev1alpha1.WorkloadConditionConfig, r.reconcileConfig)
 	reconciler.SetCondition(runtimev1alpha1.WorkloadConditionHostSelection, r.reconcileHostSelection)
@@ -1045,11 +1719,29 @@ func (r *WorkloadReconciler) newReconciler() *condition.ConditionedReconciler[*r
 // +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloads/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloads/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",namespace=system,resources=configmaps,verbs=create;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;get;list;patch;update;watch
 
 func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	r.reconciler = r.newReconciler()
+	r.APIReader = mgr.GetAPIReader()
+	if r.Concurrency <= 0 {
+		r.Concurrency = DefaultWorkloadConcurrency
+	}
+	if r.CleanupConcurrency <= 0 {
+		r.CleanupConcurrency = DefaultCleanupConcurrency
+	}
+	r.statusBatches = &statusBatches{}
+	r.liveWake = make(chan event.GenericEvent, slotWakeBuffer)
+	r.cleanupWake = make(chan event.GenericEvent, slotWakeBuffer)
+	r.startWake = make(chan event.GenericEvent, slotWakeBuffer)
+	r.replayWake = make(chan event.GenericEvent, slotWakeBuffer)
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &runtimev1alpha1.Workload{}, statusBucketIndex, statusBucketValue); err != nil {
+		return err
+	}
+	reconciler := r.newReconciler()
+	cleanup := reconciler.SeparateFinalizer()
+	r.reconciler = r.routeStarts(r.withHostBudget(reconciler, false), false)
 
 	// Index Hosts by HostID for lookupHostByID. WorkloadRouteReconciler reads
 	// it too.
@@ -1100,11 +1792,90 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&runtimev1alpha1.Workload{},
+		workloadPublishedPortIndex,
+		publishedPortIndexValue,
+	); err != nil {
+		return err
+	}
+
+	if err := ctrl.NewControllerManagedBy(mgr).
 		For(&runtimev1alpha1.Workload{}).
 		Watches(&runtimev1alpha1.Host{},
 			enqueueSpread(r.workloadsForHost, hostArrivalSpread),
 			builder.WithPredicates(hostPlacementChanged, ignoreDeletes)).
+		WatchesRawSource(source.Channel(r.liveWake, &handler.EnqueueRequestForObject{})).
 		Named("workload-replica").
-		Complete(r)
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.Concurrency}).
+		Complete(r); err != nil {
+		return err
+	}
+	if err := ctrl.NewControllerManagedBy(mgr).
+		For(&runtimev1alpha1.Workload{}, builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+			return !obj.GetDeletionTimestamp().IsZero()
+		}))).
+		WatchesRawSource(source.Channel(r.cleanupWake, &handler.EnqueueRequestForObject{})).
+		Named("workload-cleanup").
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.CleanupConcurrency}).
+		Complete(r.withHostBudget(cleanup, true)); err != nil {
+		return err
+	}
+	if err := ctrl.NewControllerManagedBy(mgr).
+		For(&runtimev1alpha1.Workload{}, builder.WithPredicates(predicate.NewPredicateFuncs(needsStart))).
+		Watches(&runtimev1alpha1.Host{},
+			enqueueSpread(r.workloadsForHost, hostArrivalSpread),
+			builder.WithPredicates(hostPlacementChanged, ignoreDeletes)).
+		Watches(&runtimev1alpha1.WorkloadDeployment{},
+			handler.EnqueueRequestsFromMapFunc(r.unplacedReplicasOf),
+			builder.WithPredicates(recordedSetsChanged)).
+		WatchesRawSource(source.Channel(r.startWake, &handler.EnqueueRequestForObject{})).
+		Named("workload-start").
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.Concurrency, NewQueue: newStartQueue}).
+		Complete(r.routeStarts(r.withHostBudget(reconciler, false), true)); err != nil {
+		return err
+	}
+	return r.setupStopReplay(mgr)
+}
+
+// recordedSetsChanged passes a WorkloadDeployment whose status names a set it
+// did not name before.
+var recordedSetsChanged = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		old, okOld := e.ObjectOld.(*runtimev1alpha1.WorkloadDeployment)
+		updated, okNew := e.ObjectNew.(*runtimev1alpha1.WorkloadDeployment)
+		return okOld && okNew && (!apiequality.Semantic.DeepEqual(old.Status.CurrentReplicaSet, updated.Status.CurrentReplicaSet) ||
+			!apiequality.Semantic.DeepEqual(old.Status.PreviousReplicaSet, updated.Status.PreviousReplicaSet))
+	},
+}
+
+// unplacedReplicasOf is the unplaced Workloads of the sets obj records, which
+// placement refuses until the deployment records their set. The index is
+// registered by WorkloadReplicaSetReconciler.
+func (r *WorkloadReconciler) unplacedReplicasOf(ctx context.Context, obj client.Object) []reconcile.Request {
+	deployment, ok := obj.(*runtimev1alpha1.WorkloadDeployment)
+	if !ok {
+		return nil
+	}
+	var requests []reconcile.Request
+	for _, set := range []*runtimev1alpha1.WorkloadReplicaSetReference{deployment.Status.CurrentReplicaSet, deployment.Status.PreviousReplicaSet} {
+		if set == nil || set.UID == "" {
+			continue
+		}
+		var workloads runtimev1alpha1.WorkloadList
+		if err := r.List(ctx, &workloads, client.InNamespace(deployment.Namespace), client.MatchingFields{workloadReplicaSetOwnerIndex: string(set.UID)}); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "listing the replicas of a recorded set", "replicaSet", set.Name)
+			continue
+		}
+		for i := range workloads.Items {
+			if w := &workloads.Items[i]; needsStart(w) {
+				requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: w.Namespace, Name: w.Name}})
+			}
+		}
+	}
+	return requests
 }

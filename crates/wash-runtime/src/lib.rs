@@ -3,6 +3,14 @@
 #![cfg_attr(all(test, coverage_nightly), allow(unstable_features))]
 #![doc = include_str!("../README.md")]
 
+// These optional dependencies are consumed by the benchmark executables.
+#[cfg(feature = "bench-mimalloc")]
+use mimalloc as _;
+#[cfg(all(feature = "bench-jemalloc", not(target_env = "msvc")))]
+use tikv_jemallocator as _;
+
+pub mod cache;
+pub mod duration;
 pub mod engine;
 /// Setting a named environment variable in a test without racing the others.
 #[cfg(test)]
@@ -97,6 +105,8 @@ mod test {
         let req = WorkloadStartRequest {
             workload_id: uuid::Uuid::new_v4().to_string(),
             workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "test".to_string(),
                 name: "test-workload".to_string(),
                 annotations: HashMap::new(),

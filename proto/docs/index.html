@@ -264,6 +264,26 @@
                 </li>
               
                 <li>
+                  <a href="#wasmcloud.runtime.v2.MtlsDestination"><span class="badge">M</span>MtlsDestination</a>
+                </li>
+              
+                <li>
+                  <a href="#wasmcloud.runtime.v2.PeerTrustDomains"><span class="badge">M</span>PeerTrustDomains</a>
+                </li>
+              
+                <li>
+                  <a href="#wasmcloud.runtime.v2.PluginSecretRef"><span class="badge">M</span>PluginSecretRef</a>
+                </li>
+              
+                <li>
+                  <a href="#wasmcloud.runtime.v2.PluginSecretRef.KeysEntry"><span class="badge">M</span>PluginSecretRef.KeysEntry</a>
+                </li>
+              
+                <li>
+                  <a href="#wasmcloud.runtime.v2.Port"><span class="badge">M</span>Port</a>
+                </li>
+              
+                <li>
                   <a href="#wasmcloud.runtime.v2.Service"><span class="badge">M</span>Service</a>
                 </li>
               
@@ -287,6 +307,14 @@
                   <a href="#wasmcloud.runtime.v2.Workload.AnnotationsEntry"><span class="badge">M</span>Workload.AnnotationsEntry</a>
                 </li>
               
+                <li>
+                  <a href="#wasmcloud.runtime.v2.WorkloadIdentity"><span class="badge">M</span>WorkloadIdentity</a>
+                </li>
+              
+                <li>
+                  <a href="#wasmcloud.runtime.v2.WorkloadOwner"><span class="badge">M</span>WorkloadOwner</a>
+                </li>
+              
               
                 <li>
                   <a href="#wasmcloud.runtime.v2.ImagePullPolicy"><span class="badge">E</span>ImagePullPolicy</a>
@@ -305,6 +333,14 @@
           <li>
             <a href="#wasmcloud%2fruntime%2fv2%2fworkload_service.proto">wasmcloud/runtime/v2/workload_service.proto</a>
             <ul>
+              
+                <li>
+                  <a href="#wasmcloud.runtime.v2.WorkloadIdentityRenewRequest"><span class="badge">M</span>WorkloadIdentityRenewRequest</a>
+                </li>
+              
+                <li>
+                  <a href="#wasmcloud.runtime.v2.WorkloadIdentityRenewResponse"><span class="badge">M</span>WorkloadIdentityRenewResponse</a>
+                </li>
               
                 <li>
                   <a href="#wasmcloud.runtime.v2.WorkloadStartRequest"><span class="badge">M</span>WorkloadStartRequest</a>
@@ -340,6 +376,25 @@
                 <li>
                   <a href="#wasmcloud.runtime.v2.WorkloadService"><span class="badge">S</span>WorkloadService</a>
                 </li>
+              
+            </ul>
+          </li>
+        
+          
+          <li>
+            <a href="#wasmcloud%2fruntime%2fv2%2fworkload_status_batch.proto">wasmcloud/runtime/v2/workload_status_batch.proto</a>
+            <ul>
+              
+                <li>
+                  <a href="#wasmcloud.runtime.v2.WorkloadStatusBatchRequest"><span class="badge">M</span>WorkloadStatusBatchRequest</a>
+                </li>
+              
+                <li>
+                  <a href="#wasmcloud.runtime.v2.WorkloadStatusBatchResponse"><span class="badge">M</span>WorkloadStatusBatchResponse</a>
+                </li>
+              
+              
+              
               
             </ul>
           </li>
@@ -603,6 +658,16 @@ operator passes via `--environment` to `wash host`. The
 runtime-operator records this verbatim on the resulting Host CRD&#39;s
 `spec.environment` field, and the scheduler uses it to enforce
 per-tenant isolation. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>workload_identity</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>Whether the host understands Workload.identity: it starts a workload that
+names one only once it can admit that identity, and refuses it otherwise.
+A host that predates the field leaves it false and would ignore the
+identity, so the operator does not place such a workload on it. </p></td>
                 </tr>
               
             </tbody>
@@ -1046,6 +1111,182 @@ open this door alone. </p></td>
 
         
       
+        <h3 id="wasmcloud.runtime.v2.MtlsDestination">MtlsDestination</h3>
+        <p>An exact HTTPS host and port the X.509-SVID is presented to. The server is</p><p>verified against the host's roots, by host name, unless server_spiffe_id is</p><p>set.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>host</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>port</td>
+                  <td><a href="#uint32">uint32</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>server_spiffe_id</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Verify the server by its X.509-SVID against the host&#39;s trust bundles
+instead: spiffe://&lt;trust domain&gt; admits any ID in that trust domain, and
+an ID with a path admits that ID alone. The host name is not checked. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="wasmcloud.runtime.v2.PeerTrustDomains">PeerTrustDomains</h3>
+        <p>A list of SPIFFE trust domains, set even when empty.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>trust_domains</td>
+                  <td><a href="#string">string</a></td>
+                  <td>repeated</td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="wasmcloud.runtime.v2.PluginSecretRef">PluginSecretRef</h3>
+        <p>A workload's reference to an entry of the host's plugin-backed `secrets:`</p><p>catalog.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>name</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>The catalog entry. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>keys</td>
+                  <td><a href="#wasmcloud.runtime.v2.PluginSecretRef.KeysEntry">PluginSecretRef.KeysEntry</a></td>
+                  <td>repeated</td>
+                  <td><p>Secret key -&gt; the entry&#39;s key it takes. Empty takes every key of the
+entry under its own name. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="wasmcloud.runtime.v2.PluginSecretRef.KeysEntry">PluginSecretRef.KeysEntry</h3>
+        <p></p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>key</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>value</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="wasmcloud.runtime.v2.Port">Port</h3>
+        <p>A port a workload's service listens on inside the workload's virtual</p><p>network, and whether the host exposes it on a real address.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>name</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Names this port within the workload. Appears in logs and in the error
+when two declarations claim the same real port. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>port</td>
+                  <td><a href="#uint32">uint32</a></td>
+                  <td></td>
+                  <td><p>The port the service binds on 127.0.0.1 inside its virtual network. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>protocol</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>&#34;TCP&#34; (the default) or &#34;UDP&#34;. A UDP port may be declared, so the
+workload&#39;s own components reach it, but only TCP can be published. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>publish</td>
+                  <td><a href="#uint32">uint32</a></td>
+                  <td></td>
+                  <td><p>Real port the host binds, splicing accepted connections into the
+service&#39;s listener. 0 declares the port without exposing it. Needs a
+host that allows publishing. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
         <h3 id="wasmcloud.runtime.v2.Service">Service</h3>
         <p></p>
 
@@ -1089,6 +1330,15 @@ open this door alone. </p></td>
                   <td><a href="#wasmcloud.runtime.v2.ImagePullPolicy">ImagePullPolicy</a></td>
                   <td></td>
                   <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>ports</td>
+                  <td><a href="#wasmcloud.runtime.v2.Port">Port</a></td>
+                  <td>repeated</td>
+                  <td><p>Ports the service listens on inside the workload&#39;s virtual network, and
+which of them the host exposes on a real address. Empty, the service is
+reachable only by the workload&#39;s own components. </p></td>
                 </tr>
               
             </tbody>
@@ -1258,6 +1508,37 @@ The &#39;config&#39; on each host_interface may carry Workload Specific configur
                   <td><p> </p></td>
                 </tr>
               
+                <tr>
+                  <td>identity</td>
+                  <td><a href="#wasmcloud.runtime.v2.WorkloadIdentity">WorkloadIdentity</a></td>
+                  <td></td>
+                  <td><p>The identity the workload runs as. Unset runs it with none. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>owner</td>
+                  <td><a href="#wasmcloud.runtime.v2.WorkloadOwner">WorkloadOwner</a></td>
+                  <td></td>
+                  <td><p>The object that controls the workload&#39;s replicas, as the control plane
+verified it. Egress credential, broker and kind-qualified secret grants
+match a workload by its namespace and this owner. Unset leaves the
+workload matching none of them; a secret grant by name alone still
+matches the workload&#39;s grouping name. Hosts that read this field label
+their heartbeats runtime.wasmcloud.dev/accepts-workload-owner=true, and
+the control plane sends it to no other host, since an older host refuses
+a request with a field it does not know. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>plugin_secrets</td>
+                  <td><a href="#wasmcloud.runtime.v2.PluginSecretRef">PluginSecretRef</a></td>
+                  <td>repeated</td>
+                  <td><p>Entries of the host&#39;s plugin-backed `secrets:` catalog whose values this
+workload receives through its `wasmcloud:secrets` imports. The host
+authorizes and resolves them when it binds the workload; a request never
+carries the values. </p></td>
+                </tr>
+              
             </tbody>
           </table>
 
@@ -1284,6 +1565,133 @@ The &#39;config&#39; on each host_interface may carry Workload Specific configur
               
                 <tr>
                   <td>value</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="wasmcloud.runtime.v2.WorkloadIdentity">WorkloadIdentity</h3>
+        <p>What the control plane grants a workload's identity. The host generates</p><p>every key itself and asks its issuer for SVIDs, presenting the scheduling</p><p>lease; nothing here is a credential the workload can use. The identity is</p><p>resolved in the workload's namespace.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>identity_ref</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>The named WorkloadIdentity the workload runs as, if it names one. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>approved_digests</td>
+                  <td><a href="#string">string</a></td>
+                  <td>repeated</td>
+                  <td><p>Digests every component, and the service if any, must have to start with
+this identity: sha256:&lt;lowercase hex&gt; of the component&#39;s wasm bytes as the
+host compiles them. For an OCI artifact that is the digest of its
+uncompressed wasm layer, not of its manifest. Required. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>scheduling_lease</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Opaque proof that this host may run the workload, passed to the issuer.
+Required. Replaced with WorkloadIdentityRenew before it expires. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>scheduling_lease_expires_at</td>
+                  <td><a href="#int64">int64</a></td>
+                  <td></td>
+                  <td><p>When the scheduling lease expires, in seconds since the Unix epoch. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>jwt_audiences</td>
+                  <td><a href="#string">string</a></td>
+                  <td>repeated</td>
+                  <td><p>Audiences the host keeps a JWT-SVID for, one SVID per audience. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>mtls_destinations</td>
+                  <td><a href="#wasmcloud.runtime.v2.MtlsDestination">MtlsDestination</a></td>
+                  <td>repeated</td>
+                  <td><p>HTTPS destinations the host presents the X.509-SVID to. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>ingress_hosts</td>
+                  <td><a href="#string">string</a></td>
+                  <td>repeated</td>
+                  <td><p>Exact host names the host&#39;s HTTPS ingress presents the X.509-SVID for,
+picked by SNI. Requests on such a connection must route to this workload. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>signed_lease</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Compact Ed25519 JWS authenticating the host, workload, namespace,
+identity and owner, approved digests, iat, exp and increasing seq.
+Required by hosts with a lease verifier unless legacy leases are enabled. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>peer_trust_domains</td>
+                  <td><a href="#wasmcloud.runtime.v2.PeerTrustDomains">PeerTrustDomains</a></td>
+                  <td></td>
+                  <td><p>Peer trust domains whose callers the host&#39;s HTTPS ingress accepts for
+this workload, besides the host&#39;s own. Unset accepts every trust domain
+the host holds a bundle for. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="wasmcloud.runtime.v2.WorkloadOwner">WorkloadOwner</h3>
+        <p>The controller a workload belongs to, in the workload's namespace: for</p><p>example kind WorkloadDeployment, its name, and its UID. A workload with no</p><p>controller is its own owner. Kinds keep names apart, so a Workload and a</p><p>WorkloadDeployment of the same name are different owners, and the UID keeps</p><p>an object recreated under the same name apart from the one it replaced.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>kind</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>name</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>uid</td>
                   <td><a href="#string">string</a></td>
                   <td></td>
                   <td><p> </p></td>
@@ -1405,6 +1813,83 @@ Then the host removes the workload from its internal state.</p></td>
       </div>
       <p></p>
 
+      
+        <h3 id="wasmcloud.runtime.v2.WorkloadIdentityRenewRequest">WorkloadIdentityRenewRequest</h3>
+        <p>Replace a running workload's scheduling lease. Hosts with a lease verifier</p><p>authenticate the signature and claims before changing any stored state.</p><p>Renewals must have a higher signed seq and cannot shorten the current lease.</p><p>Legacy unsigned leases require the host's explicit migration setting when a</p><p>verifier is configured.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>workload_id</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>scheduling_lease</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>scheduling_lease_expires_at</td>
+                  <td><a href="#int64">int64</a></td>
+                  <td></td>
+                  <td><p>In seconds since the Unix epoch. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>identity_ref</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>The WorkloadIdentity.identity_ref the workload started with, so a renewal
+meant for another identity under the same workload_id is refused. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>signed_lease</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Same compact JWS format as WorkloadIdentity.signed_lease. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="wasmcloud.runtime.v2.WorkloadIdentityRenewResponse">WorkloadIdentityRenewResponse</h3>
+        <p></p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>error</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Empty when the lease was replaced; otherwise why it was not. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
       
         <h3 id="wasmcloud.runtime.v2.WorkloadStartRequest">WorkloadStartRequest</h3>
         <p></p>
@@ -1630,10 +2115,80 @@ Then the host removes the workload from its internal state.</p></td>
                 <td><p></p></td>
               </tr>
             
+              <tr>
+                <td>WorkloadIdentityRenew</td>
+                <td><a href="#wasmcloud.runtime.v2.WorkloadIdentityRenewRequest">WorkloadIdentityRenewRequest</a></td>
+                <td><a href="#wasmcloud.runtime.v2.WorkloadIdentityRenewResponse">WorkloadIdentityRenewResponse</a></td>
+                <td><p></p></td>
+              </tr>
+            
           </tbody>
         </table>
 
         
+    
+      
+      <div class="file-heading">
+        <h2 id="wasmcloud/runtime/v2/workload_status_batch.proto">wasmcloud/runtime/v2/workload_status_batch.proto</h2><a href="#title">Top</a>
+      </div>
+      <p></p>
+
+      
+        <h3 id="wasmcloud.runtime.v2.WorkloadStatusBatchRequest">WorkloadStatusBatchRequest</h3>
+        <p>NATS subject: runtime.host.<host-id>.workload.status.batch.</p><p>A complete response covers exactly the requested IDs. Each lookup uses the</p><p>same authorization hook as workload.status. This is a bounded collection of</p><p>observations, not an atomic snapshot of all workloads on a host.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>workload_ids</td>
+                  <td><a href="#string">string</a></td>
+                  <td>repeated</td>
+                  <td><p>Between 1 and 128 IDs, each at most 128 bytes. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="wasmcloud.runtime.v2.WorkloadStatusBatchResponse">WorkloadStatusBatchResponse</h3>
+        <p></p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>workloads</td>
+                  <td><a href="#wasmcloud.runtime.v2.WorkloadStatus">WorkloadStatus</a></td>
+                  <td>repeated</td>
+                  <td><p>In request order. A missing workload has NOT_FOUND state; an absent entry
+makes the response incomplete and must not be interpreted as healthy. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+
+      
+
+      
+
+      
     
 
     <h2 id="scalar-value-types">Scalar Value Types</h2>

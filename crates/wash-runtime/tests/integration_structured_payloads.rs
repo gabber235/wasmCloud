@@ -253,6 +253,8 @@ async fn exercise(registration: Registration) -> Result<()> {
             .initialize_workload(
                 "structured",
                 Workload {
+                    owner: None,
+                    plugin_secrets: Vec::new(),
                     name: "structured".into(),
                     namespace: "test".into(),
                     annotations: HashMap::new(),
@@ -270,7 +272,8 @@ async fn exercise(registration: Registration) -> Result<()> {
                         ..Default::default()
                     }],
                 },
-            )?
+            )
+            .await?
             .resolve(
                 Some(&HashMap::from([
                     (plugin_trait.id(), plugin_trait),

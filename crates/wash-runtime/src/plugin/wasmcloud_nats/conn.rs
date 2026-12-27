@@ -145,15 +145,32 @@ pub struct ConnectionRegistry {
     workloads: RwLock<HashMap<String, WorkloadConns>>,
 }
 
+/// Whether `config` means to use TLS, so a server the plaintext INFO advertises
+/// is never taken: async-nats dials an advertised `ws://` one without TLS
+/// whatever it is told to require. A `tls://` server upgrades only after that
+/// plaintext INFO, so it counts even with no CA or certificate.
+fn requires_tls(config: &NatsConfig) -> bool {
+    config.tls.ca.is_some()
+        || config.tls.cert.is_some()
+        || config.tls.first
+        || config.servers.iter().any(|server| {
+            server
+                .split_once("://")
+                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("tls"))
+        })
+}
+
 /// Builds connect options from a workload's config.
 ///
 /// `reconnects` is bumped from the event callback, which is the only place the
-/// client reports having come back.
+/// client reports having come back. `grant_tls` is the trust the plugin's
+/// `allowedHosts` declared for these servers; it requires TLS on every one.
 async fn build_options(
     config: &NatsConfig,
     reconnects: tokio::sync::watch::Sender<u64>,
     denials: tokio::sync::broadcast::Sender<String>,
     ignore_discovered_servers: bool,
+    grant_tls: Option<&crate::plugin::TlsTrust>,
 ) -> anyhow::Result<async_nats::ConnectOptions> {
     // The signing callback stays here, host-side, and rereads any credential
     // file on every connect.
@@ -188,11 +205,13 @@ async fn build_options(
             .add_client_certificate(cert.clone(), key.clone())
             .require_tls(true);
     }
-    // Only operator-declared servers are checked against an egress policy. A
-    // server the plaintext INFO advertises may also be `ws://`, which
-    // async-nats dials without TLS whatever it is told to require.
-    let tls_required = config.tls.ca.is_some() || config.tls.cert.is_some() || config.tls.first;
-    if ignore_discovered_servers || tls_required {
+    if let Some(trust) = grant_tls {
+        opts = opts
+            .tls_client_config(trust.connection_config())
+            .require_tls(true);
+    }
+    // Only operator-declared servers are checked against an egress policy.
+    if ignore_discovered_servers || requires_tls(config) || grant_tls.is_some() {
         opts = opts.ignore_discovered_servers();
     }
 
@@ -223,18 +242,25 @@ pub(crate) async fn connect(
     reconnects: tokio::sync::watch::Sender<u64>,
     denials: tokio::sync::broadcast::Sender<String>,
     ignore_discovered_servers: bool,
+    grant_tls: Option<&crate::plugin::TlsTrust>,
 ) -> anyhow::Result<async_nats::jetstream::Context> {
-    let client = build_options(config, reconnects, denials, ignore_discovered_servers)
-        .await?
-        .connect(config.servers.clone())
-        .await
-        .with_context(|| {
-            format!(
-                "failed to connect to NATS at {} using {} auth",
-                config.servers.join(","),
-                config.auth.kind()
-            )
-        })?;
+    let client = build_options(
+        config,
+        reconnects,
+        denials,
+        ignore_discovered_servers,
+        grant_tls,
+    )
+    .await?
+    .connect(config.servers.clone())
+    .await
+    .with_context(|| {
+        format!(
+            "failed to connect to NATS at {} using {} auth",
+            config.servers.join(","),
+            config.auth.kind()
+        )
+    })?;
     Ok(match &config.jetstream_domain {
         Some(domain) => async_nats::jetstream::with_domain(client, domain),
         None => async_nats::jetstream::new(client),
@@ -399,8 +425,9 @@ impl ConnectionRegistry {
         config: &NatsConfig,
         lattice_prefixes: Vec<String>,
         ignore_discovered_servers: bool,
+        grant_tls: Option<&crate::plugin::TlsTrust>,
     ) -> anyhow::Result<Arc<ConnHandle>> {
-        let key = config.connection_key();
+        let key = config.connection_key().with_grant_tls(grant_tls);
 
         if let Some(existing) = self
             .workloads
@@ -424,6 +451,7 @@ impl ConnectionRegistry {
             reconnects.clone(),
             subscription_denials.clone(),
             ignore_discovered_servers,
+            grant_tls,
         )
         .await?;
         let client = jetstream.client();
@@ -690,7 +718,7 @@ mod tests {
         let registry = ConnectionRegistry::default();
         let (first, _handle) = tokio::try_join!(
             accept_connect(&listener),
-            registry.acquire("wl", UNNAMED_BINDING, &config, Vec::new(), true),
+            registry.acquire("wl", UNNAMED_BINDING, &config, Vec::new(), true, None),
         )?;
         assert_eq!(first["auth_token"], "first");
 
@@ -730,6 +758,7 @@ mod tests {
                 tokio::sync::watch::channel(0).0,
                 tokio::sync::broadcast::channel(1).0,
                 false,
+                None,
             ),
         );
         let received = received?;
@@ -764,11 +793,30 @@ mod tests {
                 tokio::sync::watch::channel(0).0,
                 tokio::sync::broadcast::channel(1).0,
                 false,
+                None,
             ),
         )?;
         let pool = jetstream.client().server_pool().await?;
         assert_eq!(pool.len(), 1);
         assert!(pool.iter().all(|s| !s.is_discovered));
+        Ok(())
+    }
+
+    /// A `tls://` server with no CA or certificate reads INFO in plaintext
+    /// before it upgrades, so its binding ignores advertised servers too.
+    #[test]
+    fn a_tls_url_requires_tls() -> anyhow::Result<()> {
+        let config = |servers: &str| {
+            NatsConfig::from_map(
+                &[("servers".to_string(), servers.to_string())]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        assert!(requires_tls(&config("tls://localhost:4222")?));
+        assert!(requires_tls(&config("TLS://localhost:4222")?));
+        assert!(requires_tls(&config("nats://a:4222,tls://b:4222")?));
+        assert!(!requires_tls(&config("nats://localhost:4222")?));
         Ok(())
     }
 
@@ -797,7 +845,7 @@ mod tests {
         let registry = ConnectionRegistry::default();
         let (first, _handle) = tokio::try_join!(
             accept_connect(&listener),
-            registry.acquire("wl", UNNAMED_BINDING, &config, Vec::new(), true),
+            registry.acquire("wl", UNNAMED_BINDING, &config, Vec::new(), true, None),
         )?;
         assert_eq!(first["jwt"], "first.jwt");
         assert_eq!(first["auth_token"], "first.jwt");

@@ -396,6 +396,9 @@ impl serde::Serialize for HostHeartbeat {
         if !self.environment.is_empty() {
             len += 1;
         }
+        if self.workload_identity {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.HostHeartbeat", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -459,6 +462,9 @@ impl serde::Serialize for HostHeartbeat {
         if !self.environment.is_empty() {
             struct_ser.serialize_field("environment", &self.environment)?;
         }
+        if self.workload_identity {
+            struct_ser.serialize_field("workloadIdentity", &self.workload_identity)?;
+        }
         struct_ser.end()
     }
 }
@@ -498,6 +504,8 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
             "http_port",
             "httpPort",
             "environment",
+            "workload_identity",
+            "workloadIdentity",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -520,6 +528,7 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
             Exports,
             HttpPort,
             Environment,
+            WorkloadIdentity,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -559,6 +568,7 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
                             "exports" => Ok(GeneratedField::Exports),
                             "httpPort" | "http_port" => Ok(GeneratedField::HttpPort),
                             "environment" => Ok(GeneratedField::Environment),
+                            "workloadIdentity" | "workload_identity" => Ok(GeneratedField::WorkloadIdentity),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -596,6 +606,7 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
                 let mut exports__ = None;
                 let mut http_port__ = None;
                 let mut environment__ = None;
+                let mut workload_identity__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -720,6 +731,12 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
                             }
                             environment__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::WorkloadIdentity => {
+                            if workload_identity__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("workloadIdentity"));
+                            }
+                            workload_identity__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(HostHeartbeat {
@@ -741,6 +758,7 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
                     exports: exports__.unwrap_or_default(),
                     http_port: http_port__.unwrap_or_default(),
                     environment: environment__.unwrap_or_default(),
+                    workload_identity: workload_identity__.unwrap_or_default(),
                 })
             }
         }
@@ -1339,6 +1357,482 @@ impl<'de> serde::Deserialize<'de> for LocalResources {
         deserializer.deserialize_struct("wasmcloud.runtime.v2.LocalResources", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for MtlsDestination {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.host.is_empty() {
+            len += 1;
+        }
+        if self.port != 0 {
+            len += 1;
+        }
+        if !self.server_spiffe_id.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.MtlsDestination", len)?;
+        if !self.host.is_empty() {
+            struct_ser.serialize_field("host", &self.host)?;
+        }
+        if self.port != 0 {
+            struct_ser.serialize_field("port", &self.port)?;
+        }
+        if !self.server_spiffe_id.is_empty() {
+            struct_ser.serialize_field("serverSpiffeId", &self.server_spiffe_id)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for MtlsDestination {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "host",
+            "port",
+            "server_spiffe_id",
+            "serverSpiffeId",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Host,
+            Port,
+            ServerSpiffeId,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "host" => Ok(GeneratedField::Host),
+                            "port" => Ok(GeneratedField::Port),
+                            "serverSpiffeId" | "server_spiffe_id" => Ok(GeneratedField::ServerSpiffeId),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = MtlsDestination;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.MtlsDestination")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<MtlsDestination, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut host__ = None;
+                let mut port__ = None;
+                let mut server_spiffe_id__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Host => {
+                            if host__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("host"));
+                            }
+                            host__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Port => {
+                            if port__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("port"));
+                            }
+                            port__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::ServerSpiffeId => {
+                            if server_spiffe_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("serverSpiffeId"));
+                            }
+                            server_spiffe_id__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(MtlsDestination {
+                    host: host__.unwrap_or_default(),
+                    port: port__.unwrap_or_default(),
+                    server_spiffe_id: server_spiffe_id__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.MtlsDestination", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for PeerTrustDomains {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.trust_domains.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.PeerTrustDomains", len)?;
+        if !self.trust_domains.is_empty() {
+            struct_ser.serialize_field("trustDomains", &self.trust_domains)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for PeerTrustDomains {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "trust_domains",
+            "trustDomains",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            TrustDomains,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "trustDomains" | "trust_domains" => Ok(GeneratedField::TrustDomains),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = PeerTrustDomains;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.PeerTrustDomains")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<PeerTrustDomains, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut trust_domains__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::TrustDomains => {
+                            if trust_domains__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("trustDomains"));
+                            }
+                            trust_domains__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(PeerTrustDomains {
+                    trust_domains: trust_domains__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.PeerTrustDomains", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for PluginSecretRef {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if !self.keys.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.PluginSecretRef", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if !self.keys.is_empty() {
+            struct_ser.serialize_field("keys", &self.keys)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for PluginSecretRef {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "keys",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Keys,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "keys" => Ok(GeneratedField::Keys),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = PluginSecretRef;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.PluginSecretRef")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<PluginSecretRef, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut keys__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Keys => {
+                            if keys__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("keys"));
+                            }
+                            keys__ = Some(
+                                map_.next_value::<std::collections::HashMap<_, _>>()?
+                            );
+                        }
+                    }
+                }
+                Ok(PluginSecretRef {
+                    name: name__.unwrap_or_default(),
+                    keys: keys__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.PluginSecretRef", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for Port {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.port != 0 {
+            len += 1;
+        }
+        if !self.protocol.is_empty() {
+            len += 1;
+        }
+        if self.publish != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.Port", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if self.port != 0 {
+            struct_ser.serialize_field("port", &self.port)?;
+        }
+        if !self.protocol.is_empty() {
+            struct_ser.serialize_field("protocol", &self.protocol)?;
+        }
+        if self.publish != 0 {
+            struct_ser.serialize_field("publish", &self.publish)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for Port {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "port",
+            "protocol",
+            "publish",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Port,
+            Protocol,
+            Publish,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "port" => Ok(GeneratedField::Port),
+                            "protocol" => Ok(GeneratedField::Protocol),
+                            "publish" => Ok(GeneratedField::Publish),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = Port;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.Port")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<Port, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut port__ = None;
+                let mut protocol__ = None;
+                let mut publish__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Port => {
+                            if port__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("port"));
+                            }
+                            port__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Protocol => {
+                            if protocol__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("protocol"));
+                            }
+                            protocol__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Publish => {
+                            if publish__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("publish"));
+                            }
+                            publish__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(Port {
+                    name: name__.unwrap_or_default(),
+                    port: port__.unwrap_or_default(),
+                    protocol: protocol__.unwrap_or_default(),
+                    publish: publish__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.Port", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for Service {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -1362,6 +1856,9 @@ impl serde::Serialize for Service {
         if self.image_pull_policy != 0 {
             len += 1;
         }
+        if !self.ports.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.Service", len)?;
         if !self.image.is_empty() {
             struct_ser.serialize_field("image", &self.image)?;
@@ -1382,6 +1879,9 @@ impl serde::Serialize for Service {
                 .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.image_pull_policy)))?;
             struct_ser.serialize_field("imagePullPolicy", &v)?;
         }
+        if !self.ports.is_empty() {
+            struct_ser.serialize_field("ports", &self.ports)?;
+        }
         struct_ser.end()
     }
 }
@@ -1401,6 +1901,7 @@ impl<'de> serde::Deserialize<'de> for Service {
             "imagePullSecret",
             "image_pull_policy",
             "imagePullPolicy",
+            "ports",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -1410,6 +1911,7 @@ impl<'de> serde::Deserialize<'de> for Service {
             MaxRestarts,
             ImagePullSecret,
             ImagePullPolicy,
+            Ports,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -1436,6 +1938,7 @@ impl<'de> serde::Deserialize<'de> for Service {
                             "maxRestarts" | "max_restarts" => Ok(GeneratedField::MaxRestarts),
                             "imagePullSecret" | "image_pull_secret" => Ok(GeneratedField::ImagePullSecret),
                             "imagePullPolicy" | "image_pull_policy" => Ok(GeneratedField::ImagePullPolicy),
+                            "ports" => Ok(GeneratedField::Ports),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -1460,6 +1963,7 @@ impl<'de> serde::Deserialize<'de> for Service {
                 let mut max_restarts__ = None;
                 let mut image_pull_secret__ = None;
                 let mut image_pull_policy__ = None;
+                let mut ports__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Image => {
@@ -1494,6 +1998,12 @@ impl<'de> serde::Deserialize<'de> for Service {
                             }
                             image_pull_policy__ = Some(map_.next_value::<ImagePullPolicy>()? as i32);
                         }
+                        GeneratedField::Ports => {
+                            if ports__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ports"));
+                            }
+                            ports__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(Service {
@@ -1502,6 +2012,7 @@ impl<'de> serde::Deserialize<'de> for Service {
                     max_restarts: max_restarts__.unwrap_or_default(),
                     image_pull_secret: image_pull_secret__,
                     image_pull_policy: image_pull_policy__.unwrap_or_default(),
+                    ports: ports__.unwrap_or_default(),
                 })
             }
         }
@@ -2076,6 +2587,15 @@ impl serde::Serialize for Workload {
         if !self.volumes.is_empty() {
             len += 1;
         }
+        if self.identity.is_some() {
+            len += 1;
+        }
+        if self.owner.is_some() {
+            len += 1;
+        }
+        if !self.plugin_secrets.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.Workload", len)?;
         if !self.namespace.is_empty() {
             struct_ser.serialize_field("namespace", &self.namespace)?;
@@ -2095,6 +2615,15 @@ impl serde::Serialize for Workload {
         if !self.volumes.is_empty() {
             struct_ser.serialize_field("volumes", &self.volumes)?;
         }
+        if let Some(v) = self.identity.as_ref() {
+            struct_ser.serialize_field("identity", v)?;
+        }
+        if let Some(v) = self.owner.as_ref() {
+            struct_ser.serialize_field("owner", v)?;
+        }
+        if !self.plugin_secrets.is_empty() {
+            struct_ser.serialize_field("pluginSecrets", &self.plugin_secrets)?;
+        }
         struct_ser.end()
     }
 }
@@ -2112,6 +2641,10 @@ impl<'de> serde::Deserialize<'de> for Workload {
             "wit_world",
             "witWorld",
             "volumes",
+            "identity",
+            "owner",
+            "plugin_secrets",
+            "pluginSecrets",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -2122,6 +2655,9 @@ impl<'de> serde::Deserialize<'de> for Workload {
             Service,
             WitWorld,
             Volumes,
+            Identity,
+            Owner,
+            PluginSecrets,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -2149,6 +2685,9 @@ impl<'de> serde::Deserialize<'de> for Workload {
                             "service" => Ok(GeneratedField::Service),
                             "witWorld" | "wit_world" => Ok(GeneratedField::WitWorld),
                             "volumes" => Ok(GeneratedField::Volumes),
+                            "identity" => Ok(GeneratedField::Identity),
+                            "owner" => Ok(GeneratedField::Owner),
+                            "pluginSecrets" | "plugin_secrets" => Ok(GeneratedField::PluginSecrets),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -2174,6 +2713,9 @@ impl<'de> serde::Deserialize<'de> for Workload {
                 let mut service__ = None;
                 let mut wit_world__ = None;
                 let mut volumes__ = None;
+                let mut identity__ = None;
+                let mut owner__ = None;
+                let mut plugin_secrets__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Namespace => {
@@ -2214,6 +2756,24 @@ impl<'de> serde::Deserialize<'de> for Workload {
                             }
                             volumes__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::Identity => {
+                            if identity__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("identity"));
+                            }
+                            identity__ = map_.next_value()?;
+                        }
+                        GeneratedField::Owner => {
+                            if owner__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("owner"));
+                            }
+                            owner__ = map_.next_value()?;
+                        }
+                        GeneratedField::PluginSecrets => {
+                            if plugin_secrets__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("pluginSecrets"));
+                            }
+                            plugin_secrets__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(Workload {
@@ -2223,10 +2783,653 @@ impl<'de> serde::Deserialize<'de> for Workload {
                     service: service__,
                     wit_world: wit_world__,
                     volumes: volumes__.unwrap_or_default(),
+                    identity: identity__,
+                    owner: owner__,
+                    plugin_secrets: plugin_secrets__.unwrap_or_default(),
                 })
             }
         }
         deserializer.deserialize_struct("wasmcloud.runtime.v2.Workload", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for WorkloadIdentity {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.identity_ref.is_empty() {
+            len += 1;
+        }
+        if !self.approved_digests.is_empty() {
+            len += 1;
+        }
+        if !self.scheduling_lease.is_empty() {
+            len += 1;
+        }
+        if self.scheduling_lease_expires_at != 0 {
+            len += 1;
+        }
+        if !self.jwt_audiences.is_empty() {
+            len += 1;
+        }
+        if !self.mtls_destinations.is_empty() {
+            len += 1;
+        }
+        if !self.ingress_hosts.is_empty() {
+            len += 1;
+        }
+        if !self.signed_lease.is_empty() {
+            len += 1;
+        }
+        if self.peer_trust_domains.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.WorkloadIdentity", len)?;
+        if !self.identity_ref.is_empty() {
+            struct_ser.serialize_field("identityRef", &self.identity_ref)?;
+        }
+        if !self.approved_digests.is_empty() {
+            struct_ser.serialize_field("approvedDigests", &self.approved_digests)?;
+        }
+        if !self.scheduling_lease.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("schedulingLease", pbjson::private::base64::encode(&self.scheduling_lease).as_str())?;
+        }
+        if self.scheduling_lease_expires_at != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("schedulingLeaseExpiresAt", ToString::to_string(&self.scheduling_lease_expires_at).as_str())?;
+        }
+        if !self.jwt_audiences.is_empty() {
+            struct_ser.serialize_field("jwtAudiences", &self.jwt_audiences)?;
+        }
+        if !self.mtls_destinations.is_empty() {
+            struct_ser.serialize_field("mtlsDestinations", &self.mtls_destinations)?;
+        }
+        if !self.ingress_hosts.is_empty() {
+            struct_ser.serialize_field("ingressHosts", &self.ingress_hosts)?;
+        }
+        if !self.signed_lease.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("signedLease", pbjson::private::base64::encode(&self.signed_lease).as_str())?;
+        }
+        if let Some(v) = self.peer_trust_domains.as_ref() {
+            struct_ser.serialize_field("peerTrustDomains", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "identity_ref",
+            "identityRef",
+            "approved_digests",
+            "approvedDigests",
+            "scheduling_lease",
+            "schedulingLease",
+            "scheduling_lease_expires_at",
+            "schedulingLeaseExpiresAt",
+            "jwt_audiences",
+            "jwtAudiences",
+            "mtls_destinations",
+            "mtlsDestinations",
+            "ingress_hosts",
+            "ingressHosts",
+            "signed_lease",
+            "signedLease",
+            "peer_trust_domains",
+            "peerTrustDomains",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            IdentityRef,
+            ApprovedDigests,
+            SchedulingLease,
+            SchedulingLeaseExpiresAt,
+            JwtAudiences,
+            MtlsDestinations,
+            IngressHosts,
+            SignedLease,
+            PeerTrustDomains,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "identityRef" | "identity_ref" => Ok(GeneratedField::IdentityRef),
+                            "approvedDigests" | "approved_digests" => Ok(GeneratedField::ApprovedDigests),
+                            "schedulingLease" | "scheduling_lease" => Ok(GeneratedField::SchedulingLease),
+                            "schedulingLeaseExpiresAt" | "scheduling_lease_expires_at" => Ok(GeneratedField::SchedulingLeaseExpiresAt),
+                            "jwtAudiences" | "jwt_audiences" => Ok(GeneratedField::JwtAudiences),
+                            "mtlsDestinations" | "mtls_destinations" => Ok(GeneratedField::MtlsDestinations),
+                            "ingressHosts" | "ingress_hosts" => Ok(GeneratedField::IngressHosts),
+                            "signedLease" | "signed_lease" => Ok(GeneratedField::SignedLease),
+                            "peerTrustDomains" | "peer_trust_domains" => Ok(GeneratedField::PeerTrustDomains),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = WorkloadIdentity;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.WorkloadIdentity")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<WorkloadIdentity, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut identity_ref__ = None;
+                let mut approved_digests__ = None;
+                let mut scheduling_lease__ = None;
+                let mut scheduling_lease_expires_at__ = None;
+                let mut jwt_audiences__ = None;
+                let mut mtls_destinations__ = None;
+                let mut ingress_hosts__ = None;
+                let mut signed_lease__ = None;
+                let mut peer_trust_domains__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::IdentityRef => {
+                            if identity_ref__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("identityRef"));
+                            }
+                            identity_ref__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ApprovedDigests => {
+                            if approved_digests__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("approvedDigests"));
+                            }
+                            approved_digests__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::SchedulingLease => {
+                            if scheduling_lease__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("schedulingLease"));
+                            }
+                            scheduling_lease__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::SchedulingLeaseExpiresAt => {
+                            if scheduling_lease_expires_at__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("schedulingLeaseExpiresAt"));
+                            }
+                            scheduling_lease_expires_at__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::JwtAudiences => {
+                            if jwt_audiences__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("jwtAudiences"));
+                            }
+                            jwt_audiences__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::MtlsDestinations => {
+                            if mtls_destinations__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("mtlsDestinations"));
+                            }
+                            mtls_destinations__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::IngressHosts => {
+                            if ingress_hosts__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ingressHosts"));
+                            }
+                            ingress_hosts__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::SignedLease => {
+                            if signed_lease__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("signedLease"));
+                            }
+                            signed_lease__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::PeerTrustDomains => {
+                            if peer_trust_domains__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("peerTrustDomains"));
+                            }
+                            peer_trust_domains__ = map_.next_value()?;
+                        }
+                    }
+                }
+                Ok(WorkloadIdentity {
+                    identity_ref: identity_ref__.unwrap_or_default(),
+                    approved_digests: approved_digests__.unwrap_or_default(),
+                    scheduling_lease: scheduling_lease__.unwrap_or_default(),
+                    scheduling_lease_expires_at: scheduling_lease_expires_at__.unwrap_or_default(),
+                    jwt_audiences: jwt_audiences__.unwrap_or_default(),
+                    mtls_destinations: mtls_destinations__.unwrap_or_default(),
+                    ingress_hosts: ingress_hosts__.unwrap_or_default(),
+                    signed_lease: signed_lease__.unwrap_or_default(),
+                    peer_trust_domains: peer_trust_domains__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.WorkloadIdentity", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for WorkloadIdentityRenewRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.workload_id.is_empty() {
+            len += 1;
+        }
+        if !self.scheduling_lease.is_empty() {
+            len += 1;
+        }
+        if self.scheduling_lease_expires_at != 0 {
+            len += 1;
+        }
+        if !self.identity_ref.is_empty() {
+            len += 1;
+        }
+        if !self.signed_lease.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.WorkloadIdentityRenewRequest", len)?;
+        if !self.workload_id.is_empty() {
+            struct_ser.serialize_field("workloadId", &self.workload_id)?;
+        }
+        if !self.scheduling_lease.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("schedulingLease", pbjson::private::base64::encode(&self.scheduling_lease).as_str())?;
+        }
+        if self.scheduling_lease_expires_at != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("schedulingLeaseExpiresAt", ToString::to_string(&self.scheduling_lease_expires_at).as_str())?;
+        }
+        if !self.identity_ref.is_empty() {
+            struct_ser.serialize_field("identityRef", &self.identity_ref)?;
+        }
+        if !self.signed_lease.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("signedLease", pbjson::private::base64::encode(&self.signed_lease).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for WorkloadIdentityRenewRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "workload_id",
+            "workloadId",
+            "scheduling_lease",
+            "schedulingLease",
+            "scheduling_lease_expires_at",
+            "schedulingLeaseExpiresAt",
+            "identity_ref",
+            "identityRef",
+            "signed_lease",
+            "signedLease",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            WorkloadId,
+            SchedulingLease,
+            SchedulingLeaseExpiresAt,
+            IdentityRef,
+            SignedLease,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "workloadId" | "workload_id" => Ok(GeneratedField::WorkloadId),
+                            "schedulingLease" | "scheduling_lease" => Ok(GeneratedField::SchedulingLease),
+                            "schedulingLeaseExpiresAt" | "scheduling_lease_expires_at" => Ok(GeneratedField::SchedulingLeaseExpiresAt),
+                            "identityRef" | "identity_ref" => Ok(GeneratedField::IdentityRef),
+                            "signedLease" | "signed_lease" => Ok(GeneratedField::SignedLease),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = WorkloadIdentityRenewRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.WorkloadIdentityRenewRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<WorkloadIdentityRenewRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut workload_id__ = None;
+                let mut scheduling_lease__ = None;
+                let mut scheduling_lease_expires_at__ = None;
+                let mut identity_ref__ = None;
+                let mut signed_lease__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::WorkloadId => {
+                            if workload_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("workloadId"));
+                            }
+                            workload_id__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::SchedulingLease => {
+                            if scheduling_lease__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("schedulingLease"));
+                            }
+                            scheduling_lease__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::SchedulingLeaseExpiresAt => {
+                            if scheduling_lease_expires_at__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("schedulingLeaseExpiresAt"));
+                            }
+                            scheduling_lease_expires_at__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::IdentityRef => {
+                            if identity_ref__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("identityRef"));
+                            }
+                            identity_ref__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::SignedLease => {
+                            if signed_lease__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("signedLease"));
+                            }
+                            signed_lease__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(WorkloadIdentityRenewRequest {
+                    workload_id: workload_id__.unwrap_or_default(),
+                    scheduling_lease: scheduling_lease__.unwrap_or_default(),
+                    scheduling_lease_expires_at: scheduling_lease_expires_at__.unwrap_or_default(),
+                    identity_ref: identity_ref__.unwrap_or_default(),
+                    signed_lease: signed_lease__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.WorkloadIdentityRenewRequest", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for WorkloadIdentityRenewResponse {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.error.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.WorkloadIdentityRenewResponse", len)?;
+        if !self.error.is_empty() {
+            struct_ser.serialize_field("error", &self.error)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for WorkloadIdentityRenewResponse {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "error",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Error,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "error" => Ok(GeneratedField::Error),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = WorkloadIdentityRenewResponse;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.WorkloadIdentityRenewResponse")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<WorkloadIdentityRenewResponse, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut error__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Error => {
+                            if error__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("error"));
+                            }
+                            error__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(WorkloadIdentityRenewResponse {
+                    error: error__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.WorkloadIdentityRenewResponse", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for WorkloadOwner {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.kind.is_empty() {
+            len += 1;
+        }
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if !self.uid.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.WorkloadOwner", len)?;
+        if !self.kind.is_empty() {
+            struct_ser.serialize_field("kind", &self.kind)?;
+        }
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if !self.uid.is_empty() {
+            struct_ser.serialize_field("uid", &self.uid)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for WorkloadOwner {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "kind",
+            "name",
+            "uid",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Kind,
+            Name,
+            Uid,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "kind" => Ok(GeneratedField::Kind),
+                            "name" => Ok(GeneratedField::Name),
+                            "uid" => Ok(GeneratedField::Uid),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = WorkloadOwner;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.WorkloadOwner")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<WorkloadOwner, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut kind__ = None;
+                let mut name__ = None;
+                let mut uid__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Kind => {
+                            if kind__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Uid => {
+                            if uid__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("uid"));
+                            }
+                            uid__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(WorkloadOwner {
+                    kind: kind__.unwrap_or_default(),
+                    name: name__.unwrap_or_default(),
+                    uid: uid__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.WorkloadOwner", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for WorkloadStartRequest {
@@ -2643,6 +3846,189 @@ impl<'de> serde::Deserialize<'de> for WorkloadStatus {
             }
         }
         deserializer.deserialize_struct("wasmcloud.runtime.v2.WorkloadStatus", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for WorkloadStatusBatchRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.workload_ids.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.WorkloadStatusBatchRequest", len)?;
+        if !self.workload_ids.is_empty() {
+            struct_ser.serialize_field("workloadIds", &self.workload_ids)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for WorkloadStatusBatchRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "workload_ids",
+            "workloadIds",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            WorkloadIds,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "workloadIds" | "workload_ids" => Ok(GeneratedField::WorkloadIds),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = WorkloadStatusBatchRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.WorkloadStatusBatchRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<WorkloadStatusBatchRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut workload_ids__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::WorkloadIds => {
+                            if workload_ids__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("workloadIds"));
+                            }
+                            workload_ids__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(WorkloadStatusBatchRequest {
+                    workload_ids: workload_ids__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.WorkloadStatusBatchRequest", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for WorkloadStatusBatchResponse {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.workloads.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.WorkloadStatusBatchResponse", len)?;
+        if !self.workloads.is_empty() {
+            struct_ser.serialize_field("workloads", &self.workloads)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for WorkloadStatusBatchResponse {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "workloads",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Workloads,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "workloads" => Ok(GeneratedField::Workloads),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = WorkloadStatusBatchResponse;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.WorkloadStatusBatchResponse")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<WorkloadStatusBatchResponse, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut workloads__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Workloads => {
+                            if workloads__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("workloads"));
+                            }
+                            workloads__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(WorkloadStatusBatchResponse {
+                    workloads: workloads__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.WorkloadStatusBatchResponse", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for WorkloadStatusRequest {

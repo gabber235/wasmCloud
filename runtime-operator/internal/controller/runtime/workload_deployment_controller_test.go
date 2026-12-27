@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,6 +24,7 @@ import (
 const (
 	testNamespace      = "wasmcloud-system"
 	testDeploymentName = "messaging-echo"
+	testDeploymentUID  = "wd-uid"
 	testReplicaSetName = "messaging-echo-current"
 	testPrevSetName    = "messaging-echo-prev"
 )
@@ -51,7 +53,7 @@ func readyDeployment(prevSetName string) *runtimev1alpha1.WorkloadDeployment {
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: testNamespace,
 			Name:      testDeploymentName,
-			UID:       "wd-uid",
+			UID:       testDeploymentUID,
 		},
 		Spec: runtimev1alpha1.WorkloadDeploymentSpec{
 			WorkloadReplicaSetSpec: runtimev1alpha1.WorkloadReplicaSetSpec{
@@ -60,11 +62,11 @@ func readyDeployment(prevSetName string) *runtimev1alpha1.WorkloadDeployment {
 			DeployPolicy: runtimev1alpha1.WorkloadDeployPolicyRollingUpdate,
 		},
 		Status: runtimev1alpha1.WorkloadDeploymentStatus{
-			CurrentReplicaSet: &corev1.LocalObjectReference{Name: testReplicaSetName},
+			CurrentReplicaSet: &runtimev1alpha1.WorkloadReplicaSetReference{Name: testReplicaSetName},
 		},
 	}
 	if prevSetName != "" {
-		wd.Status.PreviousReplicaSet = &corev1.LocalObjectReference{Name: prevSetName}
+		wd.Status.PreviousReplicaSet = &runtimev1alpha1.WorkloadReplicaSetReference{Name: prevSetName}
 	}
 	wd.Status.SetConditions(
 		condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionSync),
@@ -95,7 +97,7 @@ func baseReplicaSet(name string) *runtimev1alpha1.WorkloadReplicaSet {
 				Kind:       "WorkloadDeployment",
 				Name:       testDeploymentName,
 				Controller: ptrTrue(),
-				UID:        "wd-uid",
+				UID:        testDeploymentUID,
 			}},
 		},
 		Spec: runtimev1alpha1.WorkloadReplicaSetSpec{
@@ -151,28 +153,30 @@ func newScaleReconciler(t *testing.T, objs ...client.Object) *WorkloadDeployment
 func newScaleReconcilerWith(t *testing.T, funcs interceptor.Funcs, objs ...client.Object) *WorkloadDeploymentReconciler {
 	t.Helper()
 	s := newScaleTestScheme(t)
-
-	// Mirror SetupWithManager's index, reconcileScale's List() call uses
-	// it to find sibling ReplicaSets to clean up.
-	deploymentGvk, err := gvkForType(&runtimev1alpha1.WorkloadDeployment{}, s)
-	if err != nil {
-		t.Fatalf("gvk: %v", err)
-	}
-
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(objs...).
-		WithIndex(&runtimev1alpha1.WorkloadReplicaSet{}, workloadDeploymentOwnerIndex,
-			func(obj client.Object) []string {
-				if ownerUID, ok := controllerUID(obj, deploymentGvk); ok {
-					return []string{ownerUID}
-				}
-				return nil
-			}).
+		WithIndex(&runtimev1alpha1.WorkloadReplicaSet{}, workloadDeploymentOwnerIndex, replicaSetOwnerIndex(t, s)).
 		WithInterceptorFuncs(funcs).
 		Build()
 
 	return &WorkloadDeploymentReconciler{Client: c, Scheme: s}
+}
+
+// replicaSetOwnerIndex mirrors SetupWithManager's index; reconcileScale's
+// List() call uses it to find sibling ReplicaSets to clean up.
+func replicaSetOwnerIndex(t *testing.T, s *runtime.Scheme) client.IndexerFunc {
+	t.Helper()
+	deploymentGvk, err := gvkForType(&runtimev1alpha1.WorkloadDeployment{}, s)
+	if err != nil {
+		t.Fatalf("gvk: %v", err)
+	}
+	return func(obj client.Object) []string {
+		if ownerUID, ok := controllerUID(obj, deploymentGvk); ok {
+			return []string{ownerUID}
+		}
+		return nil
+	}
 }
 
 // Deleting and re-applying a Deployment reuses its name. The old ReplicaSets
@@ -576,7 +580,7 @@ func TestDeploymentCreateIsIdempotentAcrossStatusWriteRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := r.reconcileDeploy(t.Context(), original.DeepCopy()); err == nil ||
-		!strings.Contains(err.Error(), "different ownership or spec") {
+		!strings.Contains(err.Error(), "not controlled by this deployment") {
 		t.Fatalf("unowned ReplicaSet adopted, got %v", err)
 	}
 }
@@ -647,5 +651,199 @@ func TestStaleDeploymentCannotRetireNewCurrentReplicaSet(t *testing.T) {
 	}
 	if err := r.Get(t.Context(), client.ObjectKeyFromObject(newSet), &runtimev1alpha1.WorkloadReplicaSet{}); err != nil {
 		t.Fatalf("current set was retired: %v", err)
+	}
+}
+
+// A deployment records the set it made by UID and template digest, on the
+// first create and on a retry that finds the set already made.
+func TestDeploymentRecordsItsSetByUIDAndDigest(t *testing.T) {
+	original := readyDeployment("")
+	original.Status.CurrentReplicaSet = nil
+	original.Status.SetConditions(
+		condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionArtifact),
+		condition.UnknownCondition(runtimev1alpha1.WorkloadDeploymentConditionSync, "Pending", "not deployed"),
+	)
+	r := newScaleReconciler(t)
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			obj.SetUID("made-set-uid")
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	for range 2 {
+		wd := original.DeepCopy()
+		if err := r.reconcileDeploy(t.Context(), wd); !errors.Is(err, condition.ErrSkipReconciliation()) {
+			t.Fatalf("rollout = %v", err)
+		}
+		sets := &runtimev1alpha1.WorkloadReplicaSetList{}
+		if err := r.List(t.Context(), sets); err != nil || len(sets.Items) != 1 {
+			t.Fatalf("sets = %d, %v", len(sets.Items), err)
+		}
+		set := &sets.Items[0]
+		got := wd.Status.CurrentReplicaSet
+		if got.Name != set.Name || got.UID != "made-set-uid" || got.TemplateDigest != set.Spec.Template.Digest() {
+			t.Fatalf("recorded %+v for set %s", got, set.Name)
+		}
+	}
+}
+
+func TestDeployPreservesRecordedReplicaSetIdentity(t *testing.T) {
+	for _, previous := range []bool{false, true} {
+		for _, changed := range []string{"UID", "template digest"} {
+			t.Run(fmt.Sprintf("previous=%t/%s", previous, changed), func(t *testing.T) {
+				wd := readyDeployment("")
+				wd.Status.SetConditions(
+					condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionArtifact),
+					condition.UnknownCondition(runtimev1alpha1.WorkloadDeploymentConditionSync, "Pending", "deploying"),
+				)
+				set := baseReplicaSet(deploymentReplicaSetName(wd, wd.Spec.Template.Digest()))
+				set.UID = "existing-set-uid"
+				ref := recorded(set)
+				if changed == "UID" {
+					ref.UID = "recorded-set-uid"
+				} else {
+					ref.TemplateDigest = "recorded-digest"
+				}
+				if previous {
+					wd.Status.PreviousReplicaSet = ref
+				} else {
+					wd.Status.CurrentReplicaSet = ref
+				}
+				before := wd.DeepCopy()
+				r := newScaleReconciler(t, set)
+				err := r.reconcileDeploy(t.Context(), wd)
+				if err == nil || !strings.Contains(err.Error(), "differs from the set this deployment recorded") {
+					t.Fatalf("deploy returned %v", err)
+				}
+				if diff := cmp.Diff(before.Status, wd.Status); diff != "" {
+					t.Fatalf("deploy rewrote the recorded set (-before +after): %s", diff)
+				}
+			})
+		}
+	}
+}
+
+// A status that names its set only is completed only from a set holding the
+// deployment's own template.
+func TestSyncCompletesASetRecordedByNameOnly(t *testing.T) {
+	scheme := newScaleTestScheme(t)
+	for _, tc := range []struct {
+		name   string
+		edit   func(*runtimev1alpha1.WorkloadReplicaSet)
+		filled bool
+	}{
+		{name: "own template", filled: true},
+		{name: "edited labels", edit: func(rs *runtimev1alpha1.WorkloadReplicaSet) {
+			rs.Spec.Template.Labels = map[string]string{"template": "edited"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wd := readyDeployment("")
+			wd.Status.SetConditions(condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionArtifact))
+			rs := baseReplicaSet(testReplicaSetName)
+			rs.UID = "current-set-uid"
+			if tc.edit != nil {
+				tc.edit(rs)
+			}
+			r := &WorkloadDeploymentReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(rs).Build(), Scheme: scheme}
+			err := r.reconcileSync(t.Context(), wd)
+			if tc.filled && err != nil {
+				t.Fatal(err)
+			}
+			if !tc.filled && (err == nil || !strings.Contains(err.Error(), "template hash mismatch")) {
+				t.Fatalf("sync of an edited set = %v, want a template hash mismatch", err)
+			}
+			got := wd.Status.CurrentReplicaSet
+			if filled := got.UID == "current-set-uid" && got.TemplateDigest == rs.Spec.Template.Digest(); filled != tc.filled {
+				t.Fatalf("recorded %+v, want filled %v", got, tc.filled)
+			}
+			if !tc.filled && (got.UID != "" || got.TemplateDigest != "") {
+				t.Fatalf("an edited set was recorded: %+v", got)
+			}
+		})
+	}
+}
+
+// A current set that is no longer the one recorded refuses every replica, so
+// Sync says so instead of staying healthy.
+func TestSyncReportsASetThatIsNoLongerTheOneRecorded(t *testing.T) {
+	scheme := newScaleTestScheme(t)
+	for _, tc := range []struct {
+		name string
+		edit func(*runtimev1alpha1.WorkloadReplicaSet)
+		want string
+	}{
+		{name: "recorded"},
+		{name: "made again", edit: func(rs *runtimev1alpha1.WorkloadReplicaSet) { rs.UID = "another-set-uid" },
+			want: "is not the set this deployment recorded"},
+		{name: "edited labels", edit: func(rs *runtimev1alpha1.WorkloadReplicaSet) {
+			rs.Spec.Template.Labels = map[string]string{"edited": "by-hand"}
+		}, want: "template hash mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wd := readyDeployment("")
+			wd.Status.SetConditions(condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionArtifact))
+			rs := baseReplicaSet(testReplicaSetName)
+			rs.UID = "recorded-set-uid"
+			wd.Status.CurrentReplicaSet.UID = rs.UID
+			wd.Status.CurrentReplicaSet.TemplateDigest = rs.Spec.Template.Digest()
+			if tc.edit != nil {
+				tc.edit(rs)
+			}
+			r := &WorkloadDeploymentReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(rs).Build(), Scheme: scheme}
+			err := r.reconcileSync(t.Context(), wd)
+			if tc.edit == nil {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("sync returned %v", err)
+			}
+		})
+	}
+}
+
+func TestScaleRefusesUnrecordedCurrentReplicaSet(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*runtimev1alpha1.WorkloadReplicaSet)
+	}{
+		{name: "changed UID", edit: func(rs *runtimev1alpha1.WorkloadReplicaSet) { rs.UID = "replaced-uid" }},
+		{name: "edited template", edit: func(rs *runtimev1alpha1.WorkloadReplicaSet) {
+			rs.Spec.Template.Labels = map[string]string{"tampered": "by-hand"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := baseReplicaSet("prev-rs")
+			prev.UID = "prev-uid"
+			rs := baseReplicaSet(testReplicaSetName)
+			rs.UID = "recorded-uid"
+			zero := int32(0)
+			rs.Spec.Replicas = &zero
+			rs.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
+
+			wd := readyDeployment(prev.Name)
+			wd.Status.CurrentReplicaSet = recorded(rs)
+			wd.Status.PreviousReplicaSet = recorded(prev)
+			tc.edit(rs)
+
+			r := newScaleReconciler(t, rs, prev)
+			err := r.reconcileScale(t.Context(), wd)
+			if !condition.IsStatusUnknown(err) || !strings.Contains(err.Error(), "differs from the set this deployment recorded") {
+				t.Fatalf("scale returned %v", err)
+			}
+			var gotRS runtimev1alpha1.WorkloadReplicaSet
+			if err := r.Get(t.Context(), client.ObjectKeyFromObject(rs), &gotRS); err != nil {
+				t.Fatal(err)
+			}
+			if gotRS.Spec.Replicas == nil || *gotRS.Spec.Replicas != 0 {
+				t.Fatalf("unrecorded current ReplicaSet was scaled to %v", gotRS.Spec.Replicas)
+			}
+			if err := r.Get(t.Context(), client.ObjectKeyFromObject(prev), &runtimev1alpha1.WorkloadReplicaSet{}); err != nil {
+				t.Fatalf("previous ReplicaSet was deleted: %v", err)
+			}
+		})
 	}
 }

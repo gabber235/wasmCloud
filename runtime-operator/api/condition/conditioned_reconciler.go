@@ -2,12 +2,15 @@ package condition
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -36,6 +39,33 @@ func ErrStatusUnknown(e error) error {
 // distinguish "we're waiting on something" from a hard error.
 func IsStatusUnknown(err error) bool {
 	return errors.Is(err, errStatusUnknown)
+}
+
+// reasonedError fails a condition with its own reason.
+// +kubebuilder:object:generate=false
+type reasonedError struct {
+	reason ConditionReason
+	err    error
+}
+
+func (e *reasonedError) Error() string { return e.err.Error() }
+
+func (e *reasonedError) Unwrap() error { return e.err }
+
+// ErrWithReason fails a condition with reason rather than "Reconcile", so a
+// failure that needs its own remedy can be told from the rest.
+func ErrWithReason(reason ConditionReason, err error) error {
+	return &reasonedError{reason: reason, err: err}
+}
+
+// ErrorConditionFor is the condition condType takes for err: its
+// ErrWithReason reason, else "Reconcile".
+func ErrorConditionFor(condType ConditionType, err error) Condition {
+	var reasoned *reasonedError
+	if errors.As(err, &reasoned) {
+		return ErrorCondition(condType, reasoned.reason, err)
+	}
+	return ErrorCondition(condType, "Reconcile", err)
 }
 
 // ErrNoop is an error that indicates no changes should be made to the status.
@@ -142,12 +172,18 @@ type ConditionedReconciler[T ConditionedType] struct {
 	conditions    []conditionPair[T]
 	finalizerFunc func(context.Context, T) error
 	finalizerName string
+	// separateFinalizer leaves deletion to a controller with its own workers.
+	separateFinalizer bool
 	// trackGeneration stamps each condition with the generation it was
 	// computed for. See TrackGeneration.
 	trackGeneration        bool
 	batchStatusUpdates     bool
-	readyRequeueInterval   time.Duration
+	readyRequeueInterval   func(T) time.Duration
 	optimisticStatusWrites bool
+	// conflictReader and conflictRebase let a status patch rejected by the
+	// optimistic lock be reapplied to the same object. See RetryStatusConflicts.
+	conflictReader client.Reader
+	conflictRebase func(fresh, desired T) bool
 }
 
 // restampOnly reports whether next differs from current in its generation
@@ -184,6 +220,12 @@ func (r *ConditionedReconciler[T]) BatchStatusUpdates() {
 // Events and condition transitions still queue the object immediately.
 // A nonpositive interval retains the existing periodic schedule.
 func (r *ConditionedReconciler[T]) ReadyRequeueInterval(interval time.Duration) {
+	r.ReadyRequeueIntervalFor(func(T) time.Duration { return interval })
+}
+
+// ReadyRequeueIntervalFor selects the healthy polling interval per object.
+// A nonpositive result uses the ordinary periodic schedule.
+func (r *ConditionedReconciler[T]) ReadyRequeueIntervalFor(interval func(T) time.Duration) {
 	r.readyRequeueInterval = interval
 }
 
@@ -191,6 +233,36 @@ func (r *ConditionedReconciler[T]) ReadyRequeueInterval(interval time.Duration) 
 // status after another write advanced its resource version.
 func (r *ConditionedReconciler[T]) OptimisticStatusWrites() {
 	r.optimisticStatusWrites = true
+}
+
+// statusConflictAttempts bounds how often a conflicted status patch is
+// reapplied in one pass before the pass is requeued.
+const statusConflictAttempts = 3
+
+// errStaleVerdict is the conflict reported when a rebase refuses a fresh read:
+// another writer changed what the pass's conclusions were drawn from.
+var errStaleVerdict = apierrors.NewConflict(schema.GroupResource{}, "",
+	errors.New("a concurrent write invalidated this pass's conclusions"))
+
+// RetryStatusConflicts turns on OptimisticStatusWrites and, when the lock
+// rejects a status patch, rereads the object through reader (uncached) instead
+// of discarding the pass. If the object is the same one (same UID), rebase
+// reconciles the pass's desired status with the fresh read, for fields another
+// writer may own, and the pass's changes are patched again under the fresh
+// resource version. A replaced or deleted object is never written.
+//
+// rebase returns false when the fresh read invalidates what the pass concluded
+// (a verdict computed from a field the other writer just changed). The pass is
+// then dropped and requeued, as with plain OptimisticStatusWrites, and its
+// post-hooks do not run.
+//
+// Use it when another writer updates the same object often, so a conflict is
+// expected rather than a sign that the pass's conclusions are stale. rebase
+// may be nil when the pass owns every field it writes.
+func (r *ConditionedReconciler[T]) RetryStatusConflicts(reader client.Reader, rebase func(fresh, desired T) bool) {
+	r.optimisticStatusWrites = true
+	r.conflictReader = reader
+	r.conflictRebase = rebase
 }
 
 // AddPreHook adds a function to be called before the conditions are evaluated.
@@ -221,6 +293,28 @@ func (r *ConditionedReconciler[T]) SetFinalizer(finalizer string, fn func(contex
 	r.finalizerFunc = fn
 }
 
+// SeparateFinalizer keeps cleanup from occupying the workers that reconcile live
+// objects. Reconcile still installs the finalizer, but leaves deleting objects to
+// the returned reconciler. Register it with a separate controller that watches
+// both deletion transitions and objects already deleting at startup. Like the
+// other configuration methods, call this before starting either controller.
+func (r *ConditionedReconciler[T]) SeparateFinalizer() reconcile.Reconciler {
+	r.separateFinalizer = true
+	return reconcile.Func(r.reconcileFinalizer)
+}
+
+func (r *ConditionedReconciler[T]) reconcileFinalizer(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+	obj := r.obj.DeepCopyObject().(T)
+	if err := r.client.Get(ctx, req.NamespacedName, obj); err != nil {
+		return reconcile.Result{}, client.IgnoreNotFound(err)
+	}
+	if obj.GetDeletionTimestamp().IsZero() || r.finalizerName == "" {
+		return reconcile.Result{}, nil
+	}
+	_, err := HandleFinalizer(ctx, r.client, obj, r.finalizerName, r.finalizerFunc)
+	return reconcile.Result{}, err
+}
+
 type ctxKey string
 
 type ReconcilerContext struct {
@@ -228,6 +322,8 @@ type ReconcilerContext struct {
 	ForceRequeue      bool
 	OptimisticLock    bool
 	ReconcileInterval time.Duration
+	// generation stamps the condition being reconciled. See StampGeneration.
+	generation int64
 }
 
 const ctxKeyReconcilerContext = ctxKey("reconciler-context")
@@ -258,12 +354,21 @@ func ForceRequeue(ctx context.Context) {
 	GetReconcilerContext(ctx).ForceRequeue = true
 }
 
+// StampGeneration stamps the condition being reconciled with the generation it
+// holds for, in place of TrackGeneration's stamp. ErrNoop keeps the old stamp.
+func StampGeneration(ctx context.Context, generation int64) {
+	GetReconcilerContext(ctx).generation = generation
+}
+
 // Reconcile reconciles the object with the given request.
 // implements the `AnyConditionedReconciler` and `reconcile.Reconciler` interfaces.
 func (r *ConditionedReconciler[T]) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	obj := r.obj.DeepCopyObject().(T)
 	if err := r.client.Get(ctx, req.NamespacedName, obj); err != nil {
 		return reconcile.Result{}, client.IgnoreNotFound(err)
+	}
+	if r.separateFinalizer && !obj.GetDeletionTimestamp().IsZero() {
+		return reconcile.Result{}, nil
 	}
 
 	// NOTE(lxf): this means we only auto-initialize conditions if finalizer name is set.
@@ -285,6 +390,10 @@ func (r *ConditionedReconciler[T]) Reconcile(ctx context.Context, req reconcile.
 		}
 	}
 
+	return r.reconcileConditions(ctx, obj)
+}
+
+func (r *ConditionedReconciler[T]) reconcileConditions(ctx context.Context, obj T) (reconcile.Result, error) {
 	originalObject := obj.DeepCopyObject().(T)
 
 	reconcilerCtx := &ReconcilerContext{
@@ -308,13 +417,16 @@ func (r *ConditionedReconciler[T]) Reconcile(ctx context.Context, req reconcile.
 	conditions := obj.ConditionedStatus()
 	for _, condEntry := range r.conditions {
 		currentCondition := conditions.GetCondition(condEntry.condition)
+		reconcilerCtx.generation = 0
 
 		stamp := func(c Condition) Condition {
-			if !r.trackGeneration {
-				return c
+			switch {
+			case reconcilerCtx.generation != 0:
+				c.ObservedGeneration = reconcilerCtx.generation
+			case r.trackGeneration:
+				c.ObservedGeneration = obj.GetGeneration()
 			}
-			c.ObservedGeneration = obj.GetGeneration()
-			// A restamp is not a transition.
+			// A restamp, or a dropped stamp, is not a transition.
 			if restampOnly(currentCondition, c) {
 				c.LastTransitionTime = currentCondition.LastTransitionTime
 			}
@@ -335,7 +447,7 @@ func (r *ConditionedReconciler[T]) Reconcile(ctx context.Context, req reconcile.
 				conditions.SetConditions(stamp(ReadyCondition(condEntry.condition)))
 				break
 			} else {
-				conditions.SetConditions(stamp(ErrorCondition(condEntry.condition, "Reconcile", condErr)))
+				conditions.SetConditions(stamp(ErrorConditionFor(condEntry.condition, condErr)))
 				batch = false
 			}
 		} else {
@@ -345,7 +457,7 @@ func (r *ConditionedReconciler[T]) Reconcile(ctx context.Context, req reconcile.
 		// A condition that only took the new generation still needs writing,
 		// but it has not changed state, so the pass goes on and every condition
 		// takes the new generation in one reconcile rather than one each.
-		if next := conditions.GetCondition(condEntry.condition); r.trackGeneration && restampOnly(currentCondition, next) {
+		if next := conditions.GetCondition(condEntry.condition); restampOnly(currentCondition, next) {
 			reconcilerCtx.ForceUpdate = true
 			continue
 		}
@@ -377,7 +489,7 @@ func (r *ConditionedReconciler[T]) Reconcile(ctx context.Context, req reconcile.
 	}
 
 	for _, hook := range r.afterHooks {
-		if err := hook(ctx, obj); err != nil {
+		if err := hook(condCtx, obj); err != nil {
 			if errors.Is(err, errStatusSkip) {
 				// If the post-hook returns ErrSkipReconciliation, we skip the remaining hooks.
 				break
@@ -395,11 +507,13 @@ func (r *ConditionedReconciler[T]) Reconcile(ctx context.Context, req reconcile.
 }
 
 func (r *ConditionedReconciler[T]) periodicInterval(obj T, fallback time.Duration) time.Duration {
-	if r.readyRequeueInterval > 0 && obj.GetDeletionTimestamp().IsZero() {
+	if r.readyRequeueInterval != nil && obj.GetDeletionTimestamp().IsZero() {
 		ready := obj.ConditionedStatus().GetCondition(TypeReady)
 		if ready.Status == ConditionTrue &&
 			(ready.ObservedGeneration == 0 || ready.ObservedGeneration == obj.GetGeneration()) {
-			return r.readyRequeueInterval
+			if interval := r.readyRequeueInterval(obj); interval > 0 {
+				return interval
+			}
 		}
 	}
 	return fallback
@@ -416,8 +530,56 @@ func (r *ConditionedReconciler[T]) patchStatus(ctx context.Context, original, ob
 	if string(data) == "{}" {
 		return nil
 	}
-	if optimisticLock {
-		patch = client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
+	if !optimisticLock {
+		return r.client.Status().Patch(ctx, obj, patch)
 	}
-	return r.client.Status().Patch(ctx, obj, patch)
+	err = r.client.Status().Patch(ctx, obj, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
+	if !apierrors.IsConflict(err) || r.conflictReader == nil {
+		return err
+	}
+	for range statusConflictAttempts {
+		if err = r.reapplyStatus(ctx, original, obj); !apierrors.IsConflict(err) || errors.Is(err, errStaleVerdict) {
+			return err
+		}
+	}
+	return err
+}
+
+// reapplyStatus patches the pass's status changes onto a fresh read of the
+// same object, locked to that read's resource version.
+func (r *ConditionedReconciler[T]) reapplyStatus(ctx context.Context, original, obj T) error {
+	fresh := original.DeepCopyObject().(T)
+	if err := r.conflictReader.Get(ctx, client.ObjectKeyFromObject(original), fresh); err != nil {
+		return err
+	}
+	if fresh.GetUID() != original.GetUID() {
+		// A same-name replacement: what this pass concluded is about another
+		// object. Report it as the conflict it is so the pass is requeued.
+		return apierrors.NewConflict(schema.GroupResource{Group: fresh.GetObjectKind().GroupVersionKind().Group},
+			fresh.GetName(), errors.New("object was replaced during reconcile"))
+	}
+	if r.conflictRebase != nil && !r.conflictRebase(fresh, obj) {
+		return errStaleVerdict
+	}
+	data, err := client.MergeFrom(original).Data(obj)
+	if err != nil {
+		return err
+	}
+	var body map[string]any
+	if err := json.Unmarshal(data, &body); err != nil {
+		return err
+	}
+	if len(body) == 0 {
+		return nil
+	}
+	metadata, _ := body["metadata"].(map[string]any)
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
+	metadata["resourceVersion"] = fresh.GetResourceVersion()
+	body["metadata"] = metadata
+	if data, err = json.Marshal(body); err != nil {
+		return err
+	}
+	return r.client.Status().Patch(ctx, obj, client.RawPatch(types.MergePatchType, data))
 }

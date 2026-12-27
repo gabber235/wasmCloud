@@ -421,10 +421,34 @@ fn is_unknown_service(name: &str) -> bool {
 /// `OTEL_SERVICE_NAME` nor `OTEL_RESOURCE_ATTRIBUTES` supplied a value. That
 /// sentinel is the only thing separating "nobody named it" from a real name.
 fn default_service_name(detected: &Resource) -> Option<KeyValue> {
-    let named = detected
+    (!names_a_service(detected))
+        .then(|| KeyValue::new(resource::SERVICE_NAME.to_string(), env!("CARGO_PKG_NAME")))
+}
+
+fn names_a_service(detected: &Resource) -> bool {
+    detected
         .get(&Key::from_static_str(resource::SERVICE_NAME))
-        .is_some_and(|value| !is_unknown_service(&value.as_str()));
-    (!named).then(|| KeyValue::new(resource::SERVICE_NAME.to_string(), env!("CARGO_PKG_NAME")))
+        .is_some_and(|value| !is_unknown_service(&value.as_str()))
+}
+
+/// The resource for telemetry the host exports on a workload's behalf. It reads
+/// the same environment as the host's own, so a collector can route on the same
+/// attributes. `service.name` is `configured`, else the environment's, else
+/// `fallback`.
+#[cfg(feature = "wasi-otel")]
+pub(crate) fn workload_resource(configured: Option<&str>, fallback: &'static str) -> Resource {
+    if let Some(name) = configured {
+        return Resource::builder()
+            .with_service_name(name.to_owned())
+            .build();
+    }
+
+    let detected = Resource::builder().build();
+    if names_a_service(&detected) {
+        return detected;
+    }
+
+    Resource::builder().with_service_name(fallback).build()
 }
 
 /// The resource every provider this process builds carries.

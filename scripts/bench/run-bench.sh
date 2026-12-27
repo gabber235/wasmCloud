@@ -5,7 +5,7 @@
 #
 # Benchmark families share this script:
 #   - criterion benches (http_invoke, service_http, wasmtime_baseline,
-#     wasmtime_serve, ids) write to $CARGO_TARGET_DIR/criterion/.
+#     wasmtime_serve, ids, loopback_lease) write to $CARGO_TARGET_DIR/criterion/.
 #   - density benches (scale_density) write a list of
 #     bench_tools::density::Report to $CARGO_TARGET_DIR/density/<bench>.json,
 #     which `bench-tools jsonl` and `summary` read.
@@ -32,6 +32,15 @@ set -euo pipefail
 # "no bench target named X" error if anything else is passed, so we
 # avoid maintaining the bench list in two places.
 bench="${1:?bench name required}"
+
+samples=1
+if [[ "$bench" == gungraun* ]]; then
+  samples="${WASMCLOUD_BENCH_SAMPLES:-3}"
+  if ! [[ "$samples" =~ ^[1-9][0-9]*$ ]]; then
+    echo "WASMCLOUD_BENCH_SAMPLES must be a positive integer" >&2
+    exit 1
+  fi
+fi
 
 # Benches that take arguments after the bench name: memory_pressure's runner
 # flags, and scale_density's flavour filters and presets. Any other bench
@@ -66,7 +75,7 @@ fi
 # does not replace Rust's older bundled wasm32-wasip2 linker.
 export CARGO_TARGET_WASM32_WASIP2_LINKER="${CARGO_TARGET_WASM32_WASIP2_LINKER:-/usr/local/bin/wasm-component-ld}"
 linker_version="not needed"
-if [[ "$bench" != memory_pressure ]] && ! linker_version=$("$CARGO_TARGET_WASM32_WASIP2_LINKER" --version); then
+if [[ "$bench" != memory_pressure && -z "${WASMCLOUD_BENCH_FIXED_FIXTURES:-}" ]] && ! linker_version=$("$CARGO_TARGET_WASM32_WASIP2_LINKER" --version); then
   echo "cannot run the fixture linker at ${CARGO_TARGET_WASM32_WASIP2_LINKER}; run ansible-playbook provision.yml --tags wasm-component-ld" >&2
   exit 1
 fi
@@ -95,6 +104,7 @@ log="${CARGO_TARGET_DIR}/run-${bench}-${GITHUB_RUN_ID:-local}.log"
   echo "ref:    ${WASMCLOUD_BENCH_REF:-${GITHUB_REF_NAME:-?}}"
   echo "ts:     $(date -u +%FT%TZ)"
   echo "linker: ${linker_version} (${CARGO_TARGET_WASM32_WASIP2_LINKER})"
+  rustc --version --verbose
   echo
 } | tee "$log"
 
@@ -115,7 +125,13 @@ touch "$marker"
 # xtask dir because compare-bench.sh checks out arbitrary refs: refs that
 # predate the xtask crate build their fixtures during `cargo bench`
 # themselves, so the explicit step is skipped for them.
-if [[ "$bench" != memory_pressure ]] && [ -d xtask ]; then
+if [ -n "${WASMCLOUD_BENCH_FIXED_FIXTURES:-}" ]; then
+  mkdir -p crates/wash-runtime/tests/wasm
+  for fixture in http_handler_p2 http_handler_p3 svc_http_proxy http_sleeper; do
+    cp "${WASMCLOUD_BENCH_FIXED_FIXTURES}/${fixture}.wasm" "crates/wash-runtime/tests/wasm/${fixture}.wasm"
+    sha256sum "crates/wash-runtime/tests/wasm/${fixture}.wasm" | tee -a "$log"
+  done
+elif [[ "$bench" != memory_pressure ]] && [ -d xtask ]; then
   echo "building wasm test fixtures via xtask" | tee -a "$log"
   cargo xtask build-fixtures 2>&1 | tee -a "$log"
 fi
@@ -139,14 +155,16 @@ if [[ "$bench" == gungraun* ]]; then
   fi
 fi
 
-# gungraun: pin to the isolated CPU. The criterion-style benches are
+# gungraun: pin execution to the isolated CPU through Cargo's runner, so
+# compilation can use the non-isolated cores. The criterion-style benches are
 # multi-threaded (tokio + hyper) and would lose throughput under taskset,
 # so they run unpinned across the non-isolated cores.
 prefix=()
 if [[ "$bench" == gungraun* ]]; then
   if [ -x "$(command -v taskset)" ]; then
-    prefix=(taskset -c "$isolated_cpu")
-    echo "pinning $bench to CPU $isolated_cpu via taskset" | tee -a "$log"
+    runner_target=$(rustc --print host-tuple | tr '[:lower:]-' '[:upper:]_')
+    prefix=(env "CARGO_TARGET_${runner_target}_RUNNER=taskset -c $isolated_cpu")
+    echo "pinning $bench execution to CPU $isolated_cpu via Cargo's runner" | tee -a "$log"
   else
     echo "::warning::taskset not installed; running $bench unpinned" | tee -a "$log"
   fi
@@ -186,8 +204,40 @@ if [[ "$bench" == memory_pressure ]]; then
   cargo run -p bench-tools --quiet -- memory-pressure --target-dir "$CARGO_TARGET_DIR" "${@:2}" 2>&1 \
     | tee -a "$log"
 else
-  "${prefix[@]}" cargo bench -p wash-runtime "${features[@]}" --bench "$bench" -- "${@:2}" 2>&1 \
-    | tee -a "$log"
+  sample_root=""
+  if [[ "$bench" == gungraun* ]]; then
+    sample_root=$(mktemp -d "${CARGO_TARGET_DIR}/.gungraun-samples.XXXXXX")
+    # Retain completed samples for diagnosis if a later process fails.
+    trap 'if [ -n "$sample_root" ] && [ -d "$sample_root" ]; then
+      rm -rf "${CARGO_TARGET_DIR}/gungraun"
+      mv "$sample_root" "${CARGO_TARGET_DIR}/gungraun"
+    fi' EXIT
+  fi
+  for sample in $(seq 1 "$samples"); do
+    if [ -n "$sample_root" ]; then
+      echo "instruction sample ${sample}/${samples}" | tee -a "$log"
+    fi
+    "${prefix[@]}" cargo bench -p wash-runtime "${features[@]}" --bench "$bench" -- "${@:2}" 2>&1 \
+      | tee -a "$log"
+    if [ -n "$sample_root" ]; then
+      mv "${CARGO_TARGET_DIR}/gungraun" "${sample_root}/sample-${sample}"
+    fi
+  done
+  if [ -n "$sample_root" ]; then
+    mv "$sample_root" "${CARGO_TARGET_DIR}/gungraun"
+    sample_root=""
+  fi
+fi
+
+# The hashes logged above describe the measured guests only if nothing in
+# `cargo bench` (such as an older build.rs) rebuilt them in place.
+if [ -n "${WASMCLOUD_BENCH_FIXED_FIXTURES:-}" ]; then
+  for fixture in http_handler_p2 http_handler_p3 svc_http_proxy http_sleeper; do
+    if ! cmp -s "${WASMCLOUD_BENCH_FIXED_FIXTURES}/${fixture}.wasm" "crates/wash-runtime/tests/wasm/${fixture}.wasm"; then
+      echo "::error::${fixture}.wasm changed during cargo bench; this ref rebuilt the shared guest" | tee -a "$log"
+      exit 1
+    fi
+  done
 fi
 
 echo "WASMCLOUD_BENCH_LOG=${log}" >> "${GITHUB_OUTPUT:-/dev/null}"

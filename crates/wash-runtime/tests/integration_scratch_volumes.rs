@@ -22,6 +22,17 @@ use common::http_only_host_interfaces;
 
 const HTTP_SLEEPER_WASM: &[u8] = include_bytes!("wasm/http_sleeper.wasm");
 
+fn scratch_root() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("scratch-test-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir()?)
+}
+
 /// Every file and directory under `dir` except host lock files.
 fn scratch_entries(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
@@ -41,6 +52,8 @@ fn workload_with_scratch(name: &str) -> WorkloadStartRequest {
     WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: name.to_string(),
             annotations: HashMap::new(),
@@ -70,7 +83,7 @@ fn workload_with_scratch(name: &str) -> WorkloadStartRequest {
 
 #[tokio::test]
 async fn stopped_workloads_leave_no_scratch() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = scratch_root()?;
     let engine = Engine::builder().with_scratch_root(root.path()).build()?;
     let ingress = Ingress::new(DynamicRouter::default(), "127.0.0.1:0".parse()?).await?;
     let host = HostBuilder::new()
@@ -113,9 +126,11 @@ async fn stopped_workloads_leave_no_scratch() -> Result<()> {
 /// next host on the same root removes it, and leaves a live host's alone.
 #[tokio::test]
 async fn a_restarted_host_sweeps_what_a_crashed_one_left() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = scratch_root()?;
     let live = Engine::builder().with_scratch_root(root.path()).build()?;
-    let live_workload = live.initialize_workload("live", workload_with_scratch("live").workload);
+    let live_workload = live
+        .initialize_workload("live", workload_with_scratch("live").workload)
+        .await;
     assert!(live_workload.is_ok());
 
     let crashed = root.path().join("host-crashed");

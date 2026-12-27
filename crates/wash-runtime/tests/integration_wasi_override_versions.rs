@@ -99,6 +99,8 @@ async fn compatible_partial_overrides_preserve_other_host_functions() -> Result<
             .initialize_workload(
                 "clock-version",
                 Workload {
+                    owner: None,
+                    plugin_secrets: Vec::new(),
                     name: "clock-version".into(),
                     namespace: "test".into(),
                     annotations: HashMap::new(),
@@ -111,7 +113,8 @@ async fn compatible_partial_overrides_preserve_other_host_functions() -> Result<
                         ..Default::default()
                     }],
                 },
-            )?
+            )
+            .await?
             .resolve(
                 Some(&HashMap::from([(plugin.id(), plugin)])),
                 &Default::default(),

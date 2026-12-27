@@ -151,3 +151,37 @@ func TestNatsEmbeddedServerStartupTimeout(t *testing.T) {
 		t.Fatal("expired startup did not return an error")
 	}
 }
+
+// Draining after the connection has closed reports the failure but still
+// stops the handler, so shutdown does not hang on a dead bus.
+func TestNatsSubscriptionDrainAfterConnectionClosed(t *testing.T) {
+	opts := &server.Options{Host: "127.0.0.1", Port: server.RANDOM_PORT, NoLog: true, NoSigs: true}
+	s, err := NatsEmbeddedServer(opts, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Shutdown(); s.WaitForShutdown() })
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := NewNatsBus(nc).Subscribe("drain.test", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub.Handle(func(*Message) {})
+	nc.Close()
+
+	// Drain returns only once the handler goroutine has exited, so its
+	// returning at all shows the handler stopped.
+	drained := make(chan error, 1)
+	go func() { drained <- sub.Drain() }()
+	select {
+	case err := <-drained:
+		if err == nil {
+			t.Error("drained a subscription on a closed connection without an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Drain hung on a closed connection")
+	}
+}
