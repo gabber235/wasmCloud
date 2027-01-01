@@ -705,6 +705,8 @@ runtime:
   # value under `drainDelaySeconds` + 5s cuts the shutdown short and leaves the
   # unbinding to the operator's unreachable-host path instead.
   terminationGracePeriodSeconds: 15
+  # -- Host groups, one Deployment each. values.schema.json refuses a key on an
+  # entry that the chart does not read, such as a misspelled `pluginSecret`.
   hostGroups:
     - name: default
       # -- Namespace to deploy this host group's Deployment, Service, generated
@@ -823,10 +825,20 @@ runtime:
         type: ClusterIP
       webgpu:
         enabled: false
+      # -- Link `wasi:tls` (client connections) for this host group's
+      # components and host component plugins (`--wasi-tls`). Handshakes
+      # trust the public webpki roots only (a plugin `tls` grant sets its
+      # own): `httpClientCaPaths`, `httpClientTrustRoots` and `trustBundles`
+      # do not apply. Off by default: a component importing it does not
+      # link, so calls into it fail and a service fails to start; a declared
+      # `wasi:tls` host interface is refused at deploy; and a plugin
+      # importing it fails to load.
+      wasiTls:
+        enabled: false
       # -- Additional wasm proposals to enable on this host group's engine,
       # rendered as `--wasm-proposal=<name>` args. Accepted names:
-      # component-model-async, gc, exception-handling, wide-arithmetic,
-      # threads, tail-call.
+      # component-model-async, component-model-map, component-model-threading,
+      # gc, exception-handling, wide-arithmetic, threads, tail-call.
       wasmProposals: []
       # -- Every plugin this host group serves and how the operator configures
       # it, native or component.

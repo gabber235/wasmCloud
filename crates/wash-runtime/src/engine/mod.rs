@@ -172,10 +172,6 @@ fn add_wasi_to_linker(linker: &mut Linker<SharedCtx>) -> anyhow::Result<()> {
     )?;
     wasmtime_wasi::p3::random::add_to_linker(linker)?;
 
-    // wasi:tls@0.3.0-draft (p3).
-    #[cfg(feature = "wasi-tls")]
-    wasmtime_wasi_tls::p3::add_to_linker(linker)?;
-
     Ok(())
 }
 
@@ -229,6 +225,8 @@ pub mod process_memory;
 mod scratch;
 pub(crate) mod store;
 pub(crate) mod store_settings;
+#[cfg(feature = "wasi-tls")]
+pub(crate) mod tls;
 pub(crate) mod trap_remediation;
 mod value;
 pub(crate) mod volumes;
@@ -407,6 +405,9 @@ pub struct Engine {
     /// TLS provider override for `wasi:tls` client connections.
     #[cfg(feature = "wasi-tls")]
     pub(crate) tls_provider: Option<SharedTlsProvider>,
+    /// Whether this engine links `wasi:tls`. See [`EngineBuilder::with_wasi_tls`].
+    #[cfg(feature = "wasi-tls")]
+    wasi_tls: bool,
     /// Linear memory the pooling allocator actually admits per memory, read
     /// back from the installed [`PoolingAllocationConfig`]. `None` when
     /// pooling is off, i.e. when no ceiling is enforced.
@@ -450,7 +451,8 @@ impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Engine");
         #[cfg(feature = "wasi-tls")]
-        s.field("tls_provider", &self.tls_provider.is_some());
+        s.field("tls_provider", &self.tls_provider.is_some())
+            .field("wasi_tls", &self.wasi_tls);
         s.finish_non_exhaustive()
     }
 }
@@ -1281,7 +1283,8 @@ impl Engine {
         .with_annotations(&annotations_arc)
         .with_owner(owner)
         .with_plugin_secrets(plugin_secrets)
-        .with_stream_payloads(Arc::clone(&self.stream_payloads));
+        .with_stream_payloads(Arc::clone(&self.stream_payloads))
+        .with_wasi_tls(self.wasi_tls_enabled());
 
         #[cfg(feature = "wasi-tls")]
         let workload = workload.maybe_with_tls_provider(self.tls_provider.clone());
@@ -1800,7 +1803,8 @@ impl Engine {
             return Ok(Arc::clone(linker));
         }
         let mut linker: Linker<SharedCtx> = Linker::new(&self.inner);
-        add_wasi_to_linker(&mut linker).context("failed to add WASI to linker")?;
+        self.add_wasi(&mut linker)
+            .context("failed to add WASI to linker")?;
         if with_http {
             wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
                 .map_err(anyhow::Error::from)
@@ -1833,9 +1837,11 @@ impl Engine {
             .await
             .context("failed to compile host component plugin")?
             .component;
+        self.refuse_disabled_wasi_tls(&component)?;
 
         let mut linker: Linker<SharedCtx> = Linker::new(&self.inner);
-        add_wasi_to_linker(&mut linker).context("failed to add WASI to plugin linker")?;
+        self.add_wasi(&mut linker)
+            .context("failed to add WASI to plugin linker")?;
         if uses_wasi_http(&component) {
             wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
                 .map_err(anyhow::Error::from)
@@ -1846,6 +1852,58 @@ impl Engine {
         }
 
         Ok((component, linker))
+    }
+
+    /// Whether this engine links `wasi:tls` into component and plugin stores.
+    #[cfg(feature = "wasi-tls")]
+    pub(crate) fn wasi_tls_enabled(&self) -> bool {
+        self.wasi_tls
+    }
+
+    /// Whether this engine links `wasi:tls` into component and plugin stores:
+    /// never, in a build without the `wasi-tls` feature.
+    #[cfg(not(feature = "wasi-tls"))]
+    pub(crate) fn wasi_tls_enabled(&self) -> bool {
+        false
+    }
+
+    /// Adds WASI to `linker`, including `wasi:tls` when this engine enables it.
+    fn add_wasi(&self, linker: &mut Linker<SharedCtx>) -> anyhow::Result<()> {
+        add_wasi_to_linker(linker)?;
+
+        // wasi:tls@0.3.0-draft (p3).
+        #[cfg(feature = "wasi-tls")]
+        if self.wasi_tls {
+            wasmtime_wasi_tls::p3::add_to_linker(linker)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a host component plugin importing a `wasi:tls` version this
+    /// build links while the engine has `wasi:tls` turned off. The plugin
+    /// would fail to instantiate anyway; this names the setting to change.
+    ///
+    /// Workload items are not checked, since a plugin or another component
+    /// may serve their import. One nothing serves does not link, as for any
+    /// import: every call into a component fails, a service fails to start,
+    /// and binding warns with the setting to change.
+    fn refuse_disabled_wasi_tls(&self, component: &Component) -> anyhow::Result<()> {
+        if self.wasi_tls_enabled() {
+            return Ok(());
+        }
+        // Checked by prefix first, so only a `wasi:tls` import is parsed.
+        let ty = component.component_type();
+        let Some((import, _)) = ty.imports(&self.inner).find(|(import, _)| {
+            import.starts_with("wasi:tls/")
+                && crate::wit::WitInterface::from(*import).is_host_builtin()
+        }) else {
+            return Ok(());
+        };
+        bail!(
+            "component imports `{import}`, but wasi:tls is not enabled on this host; \
+             enable it with `wash host --wasi-tls`, `dev.wasi_tls` for `wash dev`, \
+             `wasiTls.enabled` on a Helm host group, or `EngineBuilder::with_wasi_tls`"
+        )
     }
 }
 
@@ -1884,6 +1942,11 @@ pub enum WasmProposal {
     /// which is what lets a component whose WIT uses `map` types be validated
     /// and instantiated. Enabled by default, like [`Self::ComponentModelAsync`].
     ComponentModelMap,
+    /// Component model cooperative threading (`context.get`/`context.set`
+    /// beyond slot 0 and `thread.*` canonical builtins). Enables
+    /// `wasm_component_model_threading`. Off by default, matching wasmtime;
+    /// required by `wasm32-wasip3` C components using wasi-sdk >= 35.
+    ComponentModelThreading,
     /// Garbage collection (with its `wasm_function_references` prerequisite).
     /// Enabled by default in wasmtime >= 47; accepted for compatibility.
     Gc,
@@ -1912,6 +1975,9 @@ impl WasmProposal {
             }
             WasmProposal::ComponentModelMap => {
                 cfg.wasm_component_model_map(true);
+            }
+            WasmProposal::ComponentModelThreading => {
+                cfg.wasm_component_model_threading(true);
             }
             // GC (with its `wasm_function_references` prerequisite), exception
             // handling, and wide arithmetic are all enabled by default in
@@ -1942,8 +2008,8 @@ impl std::fmt::Display for ParseWasmProposalError {
         write!(
             f,
             "unknown wasm proposal {:?}; expected one of: component-model-async, \
-             component-model-map, gc, exception-handling, wide-arithmetic, threads, \
-             tail-call",
+             component-model-map, component-model-threading, gc, \
+             exception-handling, wide-arithmetic, threads, tail-call",
             self.0
         )
     }
@@ -1961,6 +2027,7 @@ impl FromStr for WasmProposal {
         match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "component-model-async" => Ok(Self::ComponentModelAsync),
             "component-model-map" => Ok(Self::ComponentModelMap),
+            "component-model-threading" => Ok(Self::ComponentModelThreading),
             "gc" => Ok(Self::Gc),
             "exception-handling" => Ok(Self::ExceptionHandling),
             "wide-arithmetic" => Ok(Self::WideArithmetic),
@@ -2017,6 +2084,10 @@ pub struct EngineBuilder {
     /// Optional TLS provider override for wasi:tls client connections.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
+    /// Whether to link `wasi:tls`, if the caller said. When unset, linked
+    /// only if a TLS provider is set.
+    #[cfg(feature = "wasi-tls")]
+    wasi_tls: Option<bool>,
 }
 
 /// The memory count [`EngineBuilder`] was given, and how.
@@ -2446,11 +2517,29 @@ impl EngineBuilder {
         self
     }
 
+    /// Whether to link `wasi:tls` into component and host component plugin
+    /// stores.
+    ///
+    /// Off by default, unless [`with_tls_provider`](Self::with_tls_provider)
+    /// sets a provider. While off, a host component plugin importing
+    /// `wasi:tls` is refused when it loads. A workload item importing it
+    /// does not link, as for any import nothing serves: every call into a
+    /// component fails, and a service fails to start. A declared
+    /// `wasi:tls` host interface is left for a plugin to serve.
+    #[cfg(feature = "wasi-tls")]
+    pub fn with_wasi_tls(mut self, enabled: bool) -> Self {
+        self.wasi_tls = Some(enabled);
+        self
+    }
+
     /// Override the TLS provider used for `wasi:tls` client connections.
     ///
     /// Use this to plug in an alternative TLS backend, install a custom root
     /// certificate store (corporate CAs, certificate pinning), or integrate
-    /// with HSM-backed key material.
+    /// with HSM-backed key material. Setting one links `wasi:tls` unless
+    /// [`with_wasi_tls(false)`](Self::with_wasi_tls) turns it off, a
+    /// combination [`build`](Self::build) refuses since nothing would use
+    /// the provider.
     #[cfg(feature = "wasi-tls")]
     pub fn with_tls_provider(mut self, provider: SharedTlsProvider) -> Self {
         self.tls_provider = Some(provider);
@@ -2469,19 +2558,29 @@ impl EngineBuilder {
     /// A new `Engine` instance configured with the builder's settings.
     ///
     /// # Errors
-    /// Returns an error if the wasmtime engine creation fails.
+    /// Returns an error if the wasmtime engine creation fails, or if a TLS
+    /// provider is set while `wasi:tls` is turned off.
     pub fn build(mut self) -> anyhow::Result<Engine> {
         #[cfg(feature = "wasi-tls")]
-        {
+        let wasi_tls = {
             crate::init_crypto();
-            if self.tls_provider.is_none() {
-                tracing::warn!(
-                    "wasi-tls is enabled but no TLS provider was set; \
-                     falling back to wasmtime-wasi-tls default — \
-                     set one via EngineBuilder::with_tls_provider"
+            let has_provider = self.tls_provider.is_some();
+            anyhow::ensure!(
+                self.wasi_tls != Some(false) || !has_provider,
+                "a TLS provider was set with `EngineBuilder::with_tls_provider`, but \
+                 `with_wasi_tls(false)` turns off the wasi:tls connections it is for"
+            );
+            let enabled = self.wasi_tls.unwrap_or(has_provider);
+            // The usual case for `wash host --wasi-tls`, which sets no
+            // provider, so not worth a warning on every start.
+            if enabled && !has_provider {
+                tracing::debug!(
+                    "wasi:tls is enabled with no TLS provider set; \
+                     using the default rustls provider with the public webpki roots"
                 );
             }
-        }
+            enabled
+        };
 
         // Start from the caller-supplied base config (or wasmtime's default) and
         // layer the builder-managed settings on top of it.
@@ -2954,6 +3053,8 @@ impl EngineBuilder {
             process_memory,
             #[cfg(feature = "wasi-tls")]
             tls_provider: self.tls_provider,
+            #[cfg(feature = "wasi-tls")]
+            wasi_tls,
             installed_heap_memory,
             pool_totals,
         })
@@ -4004,7 +4105,126 @@ mod tests {
             "component-model-map".parse(),
             Ok(WasmProposal::ComponentModelMap)
         );
+        assert_eq!(
+            "component-model-threading".parse(),
+            Ok(WasmProposal::ComponentModelThreading)
+        );
+        assert_eq!(
+            "COMPONENT_MODEL_THREADING".parse(),
+            Ok(WasmProposal::ComponentModelThreading)
+        );
         assert!("nonsense".parse::<WasmProposal>().is_err());
+    }
+
+    // Component-model cooperative threading (`context.set 1` / `context.get 1`,
+    // emitted by wasi-sdk >= 35 for `wasm32-wasip3` C components) stays opt-in
+    // like wasmtime and is enabled specifically by
+    // `WasmProposal::ComponentModelThreading` (not `WasmProposal::Threads`),
+    // both with and without the pooling allocator.
+    #[tokio::test]
+    async fn component_model_threading_is_opt_in_and_enables_context_slots() -> anyhow::Result<()> {
+        let bytes = wat::parse_str(
+            r#"(component
+                 (core func $set (canon context.set i32 1))
+                 (core func $get (canon context.get i32 1))
+                 (core module $m
+                   (import "" "set" (func $set (param i32)))
+                   (import "" "get" (func $get (result i32)))
+                   (func (export "roundtrip") (param i32) (result i32)
+                     local.get 0
+                     call $set
+                     call $get)
+                 )
+                 (core instance $i (instantiate $m
+                   (with "" (instance
+                     (export "set" (func $set))
+                     (export "get" (func $get))
+                   ))
+                 ))
+                 (func (export "roundtrip") (param "v" u32) (result u32)
+                   (canon lift (core func $i "roundtrip")))
+               )"#,
+        )?;
+
+        for (label, builder) in [
+            (
+                "default unpooled",
+                Engine::builder()
+                    .with_pooling_allocator(false)
+                    .without_max_process_memory(),
+            ),
+            (
+                "default pooled",
+                Engine::builder()
+                    .with_pooling_allocator(true)
+                    .with_max_memories(4)
+                    .without_max_process_memory(),
+            ),
+            (
+                "core threads proposal only",
+                Engine::builder()
+                    .with_pooling_allocator(false)
+                    .without_max_process_memory()
+                    .with_wasm_proposal(WasmProposal::Threads),
+            ),
+        ] {
+            let engine = builder.build()?;
+            let Err(err) = Component::new(engine.inner(), &bytes) else {
+                panic!(
+                    "{label}: component using context.set 1 should not compile without proposal"
+                );
+            };
+            let rendered = format!("{err:#}");
+            assert!(
+                rendered.contains("`context.set` immediate must be zero: 1"),
+                "{label}: unexpected error: {rendered}"
+            );
+        }
+
+        for (label, builder) in [
+            (
+                "unpooled",
+                Engine::builder()
+                    .with_pooling_allocator(false)
+                    .without_max_process_memory()
+                    .with_wasm_proposal(WasmProposal::ComponentModelThreading),
+            ),
+            (
+                "pooled",
+                Engine::builder()
+                    .with_pooling_allocator(true)
+                    .with_max_memories(4)
+                    .without_max_process_memory()
+                    .with_wasm_proposal(WasmProposal::ComponentModelThreading),
+            ),
+            (
+                "custom base config",
+                Engine::builder()
+                    .with_config(wasmtime::Config::default())
+                    .without_max_process_memory()
+                    .with_wasm_proposal(WasmProposal::ComponentModelThreading),
+            ),
+        ] {
+            let engine = builder.build()?;
+            let component = Component::new(engine.inner(), &bytes)
+                .unwrap_or_else(|err| panic!("{label}: component should compile: {err:#}"));
+            let linker: Linker<()> = Linker::new(engine.inner());
+            let mut store = wasmtime::Store::new(engine.inner(), ());
+            store.epoch_deadline_async_yield_and_update(1);
+            let instance = linker
+                .instantiate_async(&mut store, &component)
+                .await
+                .unwrap_or_else(|err| panic!("{label}: component should instantiate: {err:#}"));
+            let roundtrip = instance
+                .get_typed_func::<(u32,), (u32,)>(&mut store, "roundtrip")
+                .unwrap_or_else(|err| panic!("{label}: roundtrip export missing: {err:#}"));
+            let (value,) = roundtrip
+                .call_async(&mut store, (42,))
+                .await
+                .unwrap_or_else(|err| panic!("{label}: roundtrip call failed: {err:#}"));
+            assert_eq!(value, 42, "{label}: context slot 1 roundtrip mismatch");
+        }
+        Ok(())
     }
 
     // A component whose type section uses `map<k, v>` fails validation unless
@@ -4351,6 +4571,73 @@ mod tests {
         };
         assert!(format!("{err:#}").contains("max-process-memory"), "{err:#}");
         assert_eq!(guard.refused_starts(), refused + 1);
+    }
+
+    /// `wasi:tls` is linked only when the engine turns it on. Off, a plugin
+    /// importing it is refused with the flag to set, and a plugin importing
+    /// an unrelated `tls` package is left to the linker.
+    #[cfg(feature = "wasi-tls")]
+    #[tokio::test]
+    async fn wasi_tls_plugin_imports_need_the_engine_to_link_it() {
+        let importing = |name: &str| {
+            wat::parse_str(format!(r#"(component (import "{name}" (instance)))"#))
+                .expect("component should assemble")
+        };
+        let tls = importing("wasi:tls/client@0.3.0-draft");
+
+        let disabled = Engine::builder().build().expect("engine should build");
+        assert!(!disabled.wasi_tls_enabled(), "off by default");
+        let Err(err) = disabled.prepare_host_component(&tls).await else {
+            panic!("a wasi:tls import should be refused while wasi:tls is off");
+        };
+        assert!(format!("{err:#}").contains("--wasi-tls"), "{err:#}");
+        disabled
+            .prepare_host_component(&importing("other:tls/client@0.3.0-draft"))
+            .await
+            .map(drop)
+            .expect("only wasi:tls is refused");
+
+        let enabled = Engine::builder()
+            .with_wasi_tls(true)
+            .build()
+            .expect("engine should build");
+        assert!(enabled.wasi_tls_enabled());
+        enabled
+            .prepare_host_component(&tls)
+            .await
+            .map(drop)
+            .expect("an engine with wasi:tls on accepts the import");
+    }
+
+    /// A provider is only for `wasi:tls`, so one set while `wasi:tls` is
+    /// turned off is refused, whichever order the two were set in.
+    #[cfg(feature = "wasi-tls")]
+    #[test]
+    fn a_tls_provider_with_wasi_tls_off_is_refused() {
+        let provider = || ctx::SharedTlsProvider::new(tls::DefaultTlsProvider::default());
+        for builder in [
+            Engine::builder()
+                .with_tls_provider(provider())
+                .with_wasi_tls(false),
+            Engine::builder()
+                .with_wasi_tls(false)
+                .with_tls_provider(provider()),
+        ] {
+            let Err(err) = builder.build() else {
+                panic!("a provider with wasi:tls off should be refused");
+            };
+            assert!(
+                format!("{err:#}").contains("with_wasi_tls(false)"),
+                "{err:#}"
+            );
+        }
+        assert!(
+            Engine::builder()
+                .with_tls_provider(provider())
+                .build()
+                .expect("a provider alone builds")
+                .wasi_tls_enabled()
+        );
     }
 
     /// Starts of one digest share a compile, and with it the admission check

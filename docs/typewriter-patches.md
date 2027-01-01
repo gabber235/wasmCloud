@@ -1,13 +1,13 @@
-# Typewriter patches on wasmCloud 2.14.0
+# Typewriter patches on wasmCloud 2.15.0
 
-Base: upstream `v2.14.0`, commit `d1ffd08c4`.
+Base: upstream `v2.15.0`, commit `1d441896e`.
 
-One version change on top: Wasmtime 48.0.12 instead of 48.0.11, for RUSTSEC-2026-0691, 0692 and 0693. Drop it once upstream has it.
+No version changes on top. Upstream has Wasmtime 48.0.12, so the fork's own bump is gone.
 Previous published fork: tag `typewriter-v2.12.2-1` (base `v2.12.2`, commit `a8da8ac34`).
 
 The fork provides native `wasmcloud:nats@0.1.4`, upstream's interface without additions, and accepts compatible `0.1.0` imports through upstream interface matching. Typewriter components import Core NATS and JetStream and export `core-handler`.
 
-The carry is a merge of `v2.14.0` into the previous fork followed by focused commits, the same method as the earlier carries.
+The carry is a merge of `v2.15.0` into the fork on 2.14.0, the same method as the earlier carries. No patch was added, dropped or rewritten for 2.15.0.
 
 ## Disposition of the 2.12.2 patches
 
@@ -87,7 +87,7 @@ Publish host and component images before changing their GitOps references. Local
 
 ## Fork binaries
 
-Run the `fork-release` GitHub Actions workflow on `main` with a new tag such as `typewriter-v2.14.0-1`. The upstream version must match the workspace version, and the final integer identifies the fork revision. The workflow takes its Rust version from `rust-toolchain.toml`. Existing tags and releases cannot be replaced by this workflow.
+Run the `fork-release` GitHub Actions workflow on `main` with a new tag such as `typewriter-v2.15.0-1`. The upstream version must match the workspace version, and the final integer identifies the fork revision. The workflow takes its Rust version from `rust-toolchain.toml`. Existing tags and releases cannot be replaced by this workflow.
 
 The workflow builds macOS arm64 and Linux arm64 and amd64 binaries with the default Cargo features. Linux targets glibc 2.17, and each Linux binary is run in a stock Debian Bookworm container as a glibc compatibility check. CLI and runtime tests, ingress lifetime tests, and NATS routing tests must pass before publication.
 

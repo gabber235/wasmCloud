@@ -5,6 +5,7 @@ package runtime_operator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"time"
 
@@ -81,7 +82,7 @@ type EmbeddedOperatorConfig struct {
 	AllowSharedHosts bool
 	// PublishedPortRanges lists the real ports each namespace's Workloads
 	// may publish. A namespace it does not list may publish none.
-	PublishedPortRanges runtime_controllers.PublishedPortRanges
+	PublishedPortRanges PublishedPortRanges
 }
 
 // CacheOptions returns the cache settings for a manager hosting the operator.
@@ -150,6 +151,9 @@ func NewEmbeddedOperator(
 	// namespaced Role for Host CRUD binds there.
 	if cfg.Namespace == "" {
 		return nil, errors.New("EmbeddedOperatorConfig.Namespace is required")
+	}
+	if err := cfg.PublishedPortRanges.Validate(); err != nil {
+		return nil, fmt.Errorf("EmbeddedOperatorConfig.PublishedPortRanges: %w", err)
 	}
 
 	switch {
