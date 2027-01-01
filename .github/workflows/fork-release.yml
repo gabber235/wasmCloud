@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "New fork release tag, for example typewriter-v2.14.0-1"
+        description: "New fork release tag, for example typewriter-v2.15.0-1"
         required: true
         type: string
 

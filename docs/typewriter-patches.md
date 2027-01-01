@@ -87,7 +87,7 @@ Publish host and component images before changing their GitOps references. Local
 
 ## Fork binaries
 
-Run the `fork-release` GitHub Actions workflow on `main` with a new tag such as `typewriter-v2.14.0-1`. The upstream version must match the workspace version, and the final integer identifies the fork revision. The workflow takes its Rust version from `rust-toolchain.toml`. Existing tags and releases cannot be replaced by this workflow.
+Run the `fork-release` GitHub Actions workflow on `main` with a new tag such as `typewriter-v2.15.0-1`. The upstream version must match the workspace version, and the final integer identifies the fork revision. The workflow takes its Rust version from `rust-toolchain.toml`. Existing tags and releases cannot be replaced by this workflow.
 
 The workflow builds macOS arm64 and Linux arm64 and amd64 binaries with the default Cargo features. Linux targets glibc 2.17, and each Linux binary is run in a stock Debian Bookworm container as a glibc compatibility check. CLI and runtime tests, ingress lifetime tests, and NATS routing tests must pass before publication.
 
