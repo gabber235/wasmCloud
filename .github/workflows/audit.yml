@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - release-*.*.x
   merge_group:
   push:
     branches:
@@ -107,7 +108,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-audit
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         env:
           # Authenticate the action's GitHub API calls so they aren't throttled
           # by the 60/hr anonymous per-IP limit shared across hosted runners.
@@ -135,24 +136,26 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-deny
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: cargo-deny@0.20.2
       - name: Check dependency licenses
         run: node .github/scripts/check-dependency-licenses.mjs
+      - name: Check banned dependencies
+        run: cargo deny --workspace --config deny.toml --locked check bans
       - name: Checkout fuzz source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: fuzz-source
           persist-credentials: false
-      - name: Check fuzz dependency licenses
+      - name: Check fuzz dependency licenses and bans
         run: |
           cargo run --locked -p xtask -- fuzz prepare --source fuzz-source --language rust
           cargo metadata --manifest-path fuzz-source/fuzz/Cargo.toml --format-version 1 > /dev/null
           cargo run --locked -p xtask -- fuzz verify-lock --source fuzz-source
-          cargo deny --manifest-path fuzz-source/fuzz/Cargo.toml --workspace --config deny.toml --locked check licenses
+          cargo deny --manifest-path fuzz-source/fuzz/Cargo.toml --workspace --config deny.toml --locked check licenses bans
 
   # OSV, which also carries the OpenSSF malicious-packages feed, over every
   # lockfile in the repository: Cargo, Go and npm. Runs on every change, so a
@@ -170,15 +173,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: runtime-operator/go.mod
-          cache: false
-      # Fetched through the Go module proxy and verified against the Go
-      # checksum database, like any other module.
+      # Installs the prebuilt binary from the GitHub release rather than
+      # building it with go install, which makes hundreds of module proxy and
+      # checksum database requests and fails when any one of them does. The
+      # version and SHA-256 are pinned in .github/tool-versions.env and kept
+      # current by tools-bump.yml.
       - name: Install osv-scanner
-        run: GOBIN="$RUNNER_TEMP" go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.0
+        run: |
+          source .github/tool-versions.env
+          binary="${RUNNER_TEMP}/osv-scanner"
+          curl -fsSL --retry 3 -o "${binary}" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${binary}" | sha256sum --check --strict
+          chmod +x "${binary}"
       - name: Scan every lockfile
         run: |
           # osv-scanner exits 1 when it has findings, which osv-gate.mjs

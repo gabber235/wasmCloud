@@ -731,6 +731,14 @@ pub struct HostCommand {
     #[arg(long = "wasi-webgpu", default_value_t = false)]
     pub wasi_webgpu: bool,
 
+    /// Enable WASI TLS support (`wasi:tls`, client connections) for components
+    /// and host component plugins. Without a plugin `tls` grant, handshakes
+    /// trust the public webpki roots only, not `--http-client-ca-path` or
+    /// `--http-client-trust-roots`
+    #[cfg(feature = "wasi-tls")]
+    #[arg(long = "wasi-tls", default_value_t = false)]
+    pub wasi_tls: bool,
+
     /// PostgreSQL connection URL for the wasmcloud:postgres plugin
     /// (e.g. postgres://user:pass@bouncer:6432?sslmode=require&pool_size=10&max_result_bytes=67108864)
     #[arg(
@@ -1032,8 +1040,9 @@ pub struct HostCommand {
 
     /// Enable additional wasm proposals on the engine. Accepts a comma-separated
     /// list and/or repeated flags, e.g. `--wasm-proposal gc,threads`. Accepted
-    /// names: component-model-async, component-model-map, gc,
-    /// exception-handling, wide-arithmetic, threads, tail-call.
+    /// names: component-model-async, component-model-map,
+    /// component-model-threading, gc, exception-handling, wide-arithmetic,
+    /// threads, tail-call.
     #[arg(
         long = "wasm-proposal",
         env = "WASH_WASM_PROPOSALS",
@@ -1712,6 +1721,14 @@ impl HostCommand {
         }
         for proposal in &self.wasm_proposals {
             engine_builder = engine_builder.with_wasm_proposal(*proposal);
+        }
+        // Off unless `--wasi-tls` asks for it.
+        #[cfg(feature = "wasi-tls")]
+        {
+            engine_builder = engine_builder.with_wasi_tls(self.wasi_tls);
+            if self.wasi_tls {
+                tracing::info!("WASI TLS support enabled");
+            }
         }
         // One registry for the whole host: a workload's HTTP pool, its raw
         // sockets, and its inbound published ports all draw on the allowance
@@ -3015,7 +3032,7 @@ mod shutdown_tests {
 mod policy_mode_tests {
     use clap::Parser;
 
-    use super::{GuestMemoryMode, HostCommand, SocketEgressMode};
+    use super::{GuestMemoryMode, HostCommand, SocketEgressMode, WasmProposal};
 
     #[derive(Debug, Parser)]
     struct TestCli {
@@ -3086,6 +3103,23 @@ mod policy_mode_tests {
         let host = parse(&["--guest-memory-mode=count", "--socket-egress=count"]);
         assert_eq!(host.guest_memory_mode, GuestMemoryMode::Count);
         assert_eq!(host.socket_egress, SocketEgressMode::Count);
+    }
+
+    #[test]
+    fn wasm_proposal_flag_accepts_component_model_threading() {
+        let host = parse(&["--wasm-proposal=component-model-threading"]);
+        assert_eq!(host.wasm_proposals, [WasmProposal::ComponentModelThreading]);
+
+        let host = parse(&["--wasm-proposal", "gc,component-model-threading"]);
+        assert_eq!(
+            host.wasm_proposals,
+            [WasmProposal::Gc, WasmProposal::ComponentModelThreading]
+        );
+
+        let err = TestCli::try_parse_from(["wash-host", "--wasm-proposal=nonsense"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("component-model-threading"), "{err}");
     }
 }
 
@@ -3416,28 +3450,20 @@ host:
         std::fs::write(wash_dir.join("config.yaml"), body).expect("write config");
     }
 
-    /// CliContext::builder().build() changes the process cwd; this puts it
-    /// back before the tempdir drops.
-    struct RestoreCwd(std::path::PathBuf);
-
-    impl Drop for RestoreCwd {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
-    }
-
+    /// Builds a context without moving the process cwd: tests run in parallel
+    /// and share one cwd, so changing it races with every other test.
     async fn non_interactive_ctx(
         project: &std::path::Path,
         user_config: Option<std::path::PathBuf>,
-    ) -> (CliContext, RestoreCwd) {
-        let restore = RestoreCwd(std::env::current_dir().expect("get cwd"));
+    ) -> CliContext {
         let mut builder = CliContext::builder()
             .non_interactive(true)
+            .keep_working_dir()
             .project_dir(project.to_path_buf());
         if let Some(path) = user_config {
             builder = builder.config(path);
         }
-        (builder.build().await.expect("build context"), restore)
+        builder.build().await.expect("build context")
     }
 
     #[test]
@@ -3462,7 +3488,7 @@ host:
     async fn a_non_interactive_run_refuses_project_plugins_with_host_access() {
         let dir = tempfile::tempdir().unwrap();
         write_project(dir.path(), PROJECT_CONFIG);
-        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        let ctx = non_interactive_ctx(dir.path(), None).await;
         let err = confirm_project_plugins(&ctx, dir.path()).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("reads-home"), "{message}");
@@ -3476,7 +3502,7 @@ host:
             dir.path(),
             "host:\n  plugins:\n    - id: compute-only\n      file: ./plugin.wasm\n",
         );
-        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        let ctx = non_interactive_ctx(dir.path(), None).await;
         let err = confirm_project_plugins(&ctx, dir.path()).unwrap_err();
         assert!(format!("{err:#}").contains("compute-only"), "{err:#}");
     }
@@ -3488,7 +3514,7 @@ host:
             dir.path(),
             "host:\n  plugins:\n    - id: wasmcloud-nats\n      allowedHosts: [\"nats.example.com\"]\n",
         );
-        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        let ctx = non_interactive_ctx(dir.path(), None).await;
         confirm_project_plugins(&ctx, dir.path()).unwrap();
     }
 
@@ -3497,14 +3523,14 @@ host:
         let dir = tempfile::tempdir().unwrap();
         write_project(dir.path(), PROJECT_CONFIG);
         let user_config = dir.path().join(".wash/config.yaml");
-        let (ctx, _restore) = non_interactive_ctx(dir.path(), Some(user_config)).await;
+        let ctx = non_interactive_ctx(dir.path(), Some(user_config)).await;
         confirm_project_plugins(&ctx, dir.path()).unwrap();
     }
 
     #[tokio::test]
     async fn a_directory_without_project_config_is_not_asked_about() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        let ctx = non_interactive_ctx(dir.path(), None).await;
         confirm_project_plugins(&ctx, dir.path()).unwrap();
     }
 }

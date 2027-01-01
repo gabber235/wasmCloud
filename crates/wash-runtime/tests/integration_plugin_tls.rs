@@ -37,7 +37,13 @@ use common::{component_workload_request, http_incoming_handler_interface};
 
 const TLS_PLUGIN_WASM: &[u8] = include_bytes!("wasm/tls_plugin_p3.wasm");
 const CALLER_WASM: &[u8] = include_bytes!("wasm/tls_plugin_caller_p3.wasm");
-const NO_TLS_PLUGIN_WASM: &[u8] = include_bytes!("wasm/kv_plugin.wasm");
+/// A plugin that imports nothing, so has no HTTP or TLS client.
+const NO_TLS_PLUGIN_WAT: &str = r#"(component
+    (core module $m (func (export "ping")))
+    (core instance $m (instantiate $m))
+    (func $ping (canon lift (core func $m "ping")))
+    (instance $api (export "ping" (func $ping)))
+    (export "test:no-tls/api@0.1.0" (instance $api)))"#;
 const HTTP_PLUGIN_WASM: &[u8] = include_bytes!("wasm/http_egress_plugin.wasm");
 const HTTP_CALLER_WASM: &[u8] = include_bytes!("wasm/http_egress_plugin_caller.wasm");
 const PLUGIN_ID: &str = "tls-plugin";
@@ -261,9 +267,11 @@ async fn start_host_with_plugin(
     caller_wasm: &'static [u8],
     interface: WitInterface,
 ) -> Result<(SocketAddr, impl HostApi)> {
-    let engine = Engine::builder()
-        .with_socket_policy(loopback_policy())
-        .build()?;
+    let engine = Engine::builder().with_socket_policy(loopback_policy());
+    // `tls-plugin-p3` imports `wasi:tls/client`.
+    #[cfg(feature = "wasi-tls")]
+    let engine = engine.with_wasi_tls(true);
+    let engine = engine.build()?;
     let ingress = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse()?)
         .build()
         .await?;
@@ -392,7 +400,7 @@ async fn a_plugin_that_cannot_apply_declared_tls_fails_to_load() -> Result<()> {
     let engine = Engine::builder().build()?;
     let Err(err) = ComponentHostPlugin::builder()
         .id("no-tls-plugin")
-        .wasm(NO_TLS_PLUGIN_WASM)
+        .wasm(&wat::parse_str(NO_TLS_PLUGIN_WAT)?)
         .engine(engine)
         .tls_policy(tls_policy(&pki, pki.ca_grant()))
         .build()
